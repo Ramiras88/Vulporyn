@@ -1,0 +1,31 @@
+# Design phase: allow only reviewed documents and assets. Extend before adding Rust sources.
+/*
+!/branding/
+/branding/*
+!/.gitignore
+!/README.md
+!/branding/Vulporyn-Jade.png
+!/branding/Vulporyn-Frost.png
+!/branding/Vulporyn-Iris.png
+!/branding/Vulporyn-Amber.png
+!/branding/Vulporyn-themes.png
+
+# Never commit credentials, local configuration or diagnostic bundles.
+.env*
+*.conf
+*.ovpn
+*.pem
+*.key
+*.ppk
+*.pfx
+id_rsa*
+id_ed25519*
+.ssh/
+*.log
+*.jsonl
+*.zip
+*.dmp
+*.sqlite*
+*.db
+diagnostics/
+target/
