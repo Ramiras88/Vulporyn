@@ -1,6 +1,9 @@
 # Design phase: allow only reviewed documents and assets. Extend before adding Rust sources.
 /*
 !/branding/
+!/sketches/
+/sketches/*
+!/sketches/Vulporyn.html
 /branding/*
 !/.gitignore
 !/README.md
