@@ -1,0 +1,5 @@
+c  Vulporyn · взять отмеченные или текущий объект
+    bash "$VP_TOOLS/mc-bridge.sh" copy %d %s
+
+v  Vulporyn · скопировать сюда
+    bash "$VP_TOOLS/mc-bridge.sh" paste %d

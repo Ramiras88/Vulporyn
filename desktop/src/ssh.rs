@@ -1,0 +1,446 @@
+use std::{
+    env,
+    net::{Ipv4Addr, Ipv6Addr},
+    path::PathBuf,
+};
+#[cfg(test)]
+#[path = "ssh_tests.rs"]
+mod tests;
+#[derive(Clone)]
+pub struct Target {
+    user: String,
+    host: String,
+    port: u16,
+    auth: i32,
+    key: String,
+}
+impl Target {
+    pub fn parse(addr: &str, auth: i32, key: &str) -> Option<Self> {
+        let (user, dest) = addr.split_once('@')?;
+        if !(0..=3).contains(&auth)
+            || user.is_empty()
+            || user.len() > 128
+            || user.starts_with('-')
+            || !user
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+        {
+            return None;
+        }
+        let (host, tail) = if let Some(v) = dest.strip_prefix('[') {
+            let (h, t) = v.split_once(']')?;
+            h.parse::<Ipv6Addr>().ok()?;
+            (h, t)
+        } else {
+            let (h, t) = dest.split_at(dest.find(':').unwrap_or(dest.len()));
+            if h.len() > 253
+                || h.split('.').any(|s| {
+                    s.is_empty()
+                        || s.len() > 63
+                        || s.starts_with('-')
+                        || s.ends_with('-')
+                        || !s
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+            {
+                return None;
+            }
+            if h.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+                h.parse::<Ipv4Addr>().ok()?;
+            }
+            (h, t)
+        };
+        let port = if tail.is_empty() {
+            22
+        } else {
+            let v = tail.strip_prefix(':')?;
+            if !v.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            v.parse::<u16>().ok()?
+        };
+        if port == 0 {
+            return None;
+        }
+        if auth == 2 {
+            let p = PathBuf::from(key);
+            if !matches!(
+                key.as_bytes(),
+                [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\' | b'/', ..]
+            ) || key.contains(['\n', '\r', '"', '%', '$'])
+                || !p.is_file()
+            {
+                return None;
+            }
+        }
+        Some(Self {
+            user: user.to_owned(),
+            host: host.to_ascii_lowercase(),
+            port,
+            auth,
+            key: if auth == 2 {
+                key.to_string()
+            } else {
+                String::new()
+            },
+        })
+    }
+    pub fn arguments(&self) -> Vec<String> {
+        let mut args = vec!["-F".to_owned(), "none".into(), "-tt".into()];
+        let mut opts = vec![
+            "StrictHostKeyChecking=ask",
+            "ClearAllForwardings=yes",
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            "UpdateHostKeys=no",
+            "PermitLocalCommand=no",
+            "ConnectTimeout=12",
+            "ConnectionAttempts=1",
+            "ServerAliveInterval=20",
+            "ServerAliveCountMax=3",
+            "NumberOfPasswordPrompts=2",
+        ];
+        match self.auth {
+            1 => opts.extend([
+                "PreferredAuthentications=password",
+                "IdentityAgent=none",
+                "PubkeyAuthentication=no",
+            ]),
+            2 => opts.extend([
+                "PreferredAuthentications=publickey",
+                "IdentityAgent=none",
+                "IdentitiesOnly=yes",
+            ]),
+            3 => opts.extend(["PreferredAuthentications=publickey", "IdentityFile=none"]),
+            _ => {}
+        }
+        for v in opts {
+            args.push("-o".into());
+            args.push(v.to_string());
+        }
+        if self.auth == 2 {
+            args.extend(["-i".into(), self.key.clone()]);
+        }
+        args.extend([
+            "-p".into(),
+            self.port.to_string(),
+            "-l".into(),
+            self.user.clone(),
+            "--".into(),
+            self.host.clone(),
+        ]);
+        args
+    }
+    pub fn endpoint(&self) -> String {
+        let h = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        format!("{}@{}:{}", self.user, h, self.port)
+    }
+    pub fn program() -> PathBuf {
+        PathBuf::from(env::var_os("SystemRoot").unwrap_or_default())
+            .join(r"System32\OpenSSH\ssh.exe")
+    }
+    pub fn config(
+        &self,
+    ) -> Result<(Vec<String>, std::collections::HashMap<String, String>), String> {
+        let mut args = self.arguments();
+        let mut vars = std::collections::HashMap::new();
+        let root = if let Some(tmp) = env::var_os("VULPORYN_TEST_DIR") {
+            if self.host != "127.0.0.1" || self.auth == 0 || self.auth == 3 {
+                return Err("loopback fixture only".into());
+            }
+            PathBuf::from(tmp)
+        } else {
+            PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA")?).join("Vulporyn")
+        };
+        if !root.is_absolute() || root.to_string_lossy().contains(['%', '$', '\r', '\n', '"']) {
+            return Err("Invalid storage path".into());
+        }
+        std::fs::create_dir_all(&root).map_err(|_| "storage")?;
+
+        let path = root
+            .join("known_hosts")
+            .to_string_lossy()
+            .replace('\\', "/");
+        args.splice(
+            0..0,
+            ["-o".into(), format!("UserKnownHostsFile=\"{path}\"")],
+        );
+        if self.auth == 1 {
+            vars.insert("SSH_ASKPASS_REQUIRE".into(), "force".into());
+            vars.insert(
+                "SSH_ASKPASS".into(),
+                env::current_exe()
+                    .map_err(|_| "executable path")?
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            vars.insert("VULPORYN_ASK".into(), self.endpoint());
+        } else {
+            vars.insert("SSH_ASKPASS_REQUIRE".into(), "never".into());
+        }
+        Ok((args, vars))
+    }
+}
+#[path = "manual.rs"]
+mod manual;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+extern "system" {
+    fn CommandLineToArgvW(line: *const u16, n: *mut i32) -> *mut *mut u16;
+    fn LocalFree(p: RawHandle) -> RawHandle;
+}
+extern "C" {
+    fn find_interactive_ssh(pid: u32, out: *mut u16, capacity: i32) -> RawHandle;
+}
+unsafe fn ssh_child(tab: *const super::Tab, line: &mut [u16]) -> Option<OwnedHandle> {
+    let pid = tab.as_ref()?.pty.local_pid()?;
+    let h = find_interactive_ssh(
+        pid,
+        if line.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            line.as_mut_ptr()
+        },
+        line.len() as i32,
+    );
+    if h.is_null() {
+        None
+    } else {
+        Some(OwnedHandle::from_raw_handle(h))
+    }
+}
+#[no_mangle]
+unsafe extern "C" fn manual_available(tab: *const super::Tab) -> bool {
+    ssh_child(tab, &mut []).is_some()
+}
+unsafe fn interactive(
+    tab: *const super::Tab,
+) -> Option<(Target, Vec<String>, String, OwnedHandle)> {
+    let mut line = vec![0u16; 32768];
+    let guard = ssh_child(tab, &mut line)?;
+    let mut n = 0;
+    let a = CommandLineToArgvW(line.as_ptr(), &mut n);
+    if a.is_null() {
+        return None;
+    }
+    let args = if (2..=128).contains(&n) {
+        (1..n)
+            .map(|i| wide(*a.add(i as usize)))
+            .collect::<Option<Vec<_>>>()
+    } else {
+        None
+    };
+    LocalFree(a.cast());
+    let (t, extra, alias) = manual::resolve(&args?)?;
+    Some((t, extra, alias, guard))
+}
+// Freeze the connection identity, never terminal text. upload_show copies all
+// data synchronously. Do not retain references into a tab across the UI call.
+extern "C" {
+    fn files_collect(
+        out: *mut std::ffi::c_void,
+        endpoint: *const u16,
+        argv: *const *const u16,
+        argc: i32,
+        vars: *const *const u16,
+        envc: i32,
+        guard: RawHandle,
+    ) -> bool;
+    fn upload_show(
+        owner: isize,
+        endpoint: *const u16,
+        argv: *const *const u16,
+        argc: i32,
+        vars: *const *const u16,
+        envc: i32,
+        paths: *const *const u16,
+        count: i32,
+        guard: RawHandle,
+    );
+}
+#[no_mangle]
+unsafe extern "C" fn prepare_upload(
+    tab: *const super::Tab,
+    owner: isize,
+    paths: *const *const u16,
+    count: i32,
+) -> bool {
+    if paths.is_null() || !(1..=65536).contains(&count) {
+        return false;
+    }
+    prepare_transfer(tab, owner, paths, count, std::ptr::null_mut())
+}
+#[no_mangle]
+unsafe extern "C" fn files_target(tab: *const super::Tab, out: *mut std::ffi::c_void) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    prepare_transfer(tab, 0, std::ptr::null(), 0, out)
+}
+unsafe fn prepare_transfer(
+    tab: *const super::Tab,
+    owner: isize,
+    paths: *const *const u16,
+    count: i32,
+    out: *mut std::ffi::c_void,
+) -> bool {
+    if tab.is_null() {
+        return false;
+    }
+    let (t, mut args, mut vars, label, guard) = if let Some(t) = (*tab).pty.transfer_target() {
+        let Ok((args, vars)) = t.config() else {
+            return false;
+        };
+        let label = t.endpoint();
+        let guard = {
+            extern "system" {
+                fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+            }
+            let Some(pid) = (*tab).pty.live_pid() else {
+                return false;
+            };
+            let h = OpenProcess(0x00101000, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            Some(OwnedHandle::from_raw_handle(h))
+        };
+        (t, args, vars, label, guard)
+    } else if let Some((t, extra, alias, handle)) = interactive(tab) {
+        let mut args = t.arguments();
+        args.splice(0..0, extra);
+        let label = format!("{}  ·  ssh {}", t.endpoint(), alias);
+        (
+            t,
+            args,
+            std::collections::HashMap::new(),
+            label,
+            Some(handle),
+        )
+    } else {
+        return false;
+    };
+    // The binary SFTP stream cannot be used for interactive prompts. For
+    // automatic login and encrypted keys request a separate Windows dialog.
+    if matches!(t.auth, 0 | 2) {
+        let Ok(helper) = env::current_exe() else {
+            return false;
+        };
+        vars.insert("SSH_ASKPASS_REQUIRE".into(), "force".into());
+        vars.insert("SSH_ASKPASS".into(), helper.to_string_lossy().into_owned());
+        vars.insert("VULPORYN_ASK".into(), t.endpoint());
+        if t.auth == 0 {
+            args.splice(
+                0..0,
+                [
+                    "-o".into(),
+                    "PreferredAuthentications=publickey,password".into(),
+                ],
+            );
+        }
+    }
+    let program = Target::program();
+    if !program.is_absolute() || !program.is_file() {
+        return false;
+    }
+    args.insert(0, program.to_string_lossy().into_owned());
+    let wide = |s: String| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let endpoint = wide(label);
+    let args: Vec<_> = args.into_iter().map(wide).collect();
+    let vars: Vec<_> = vars
+        .into_iter()
+        .map(|(k, v)| wide(format!("{k}={v}")))
+        .collect();
+    let av: Vec<_> = args.iter().map(|s| s.as_ptr()).collect();
+    let ev: Vec<_> = vars.iter().map(|s| s.as_ptr()).collect();
+    if !out.is_null() {
+        let Some(g) = guard.as_ref() else {
+            return false;
+        };
+        return files_collect(
+            out,
+            endpoint.as_ptr(),
+            av.as_ptr(),
+            av.len() as i32,
+            ev.as_ptr(),
+            ev.len() as i32,
+            g.as_raw_handle(),
+        );
+    }
+    upload_show(
+        owner,
+        endpoint.as_ptr(),
+        av.as_ptr(),
+        av.len() as i32,
+        ev.as_ptr(),
+        ev.len() as i32,
+        paths,
+        count,
+        guard
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |g| g.as_raw_handle()),
+    );
+    true
+}
+unsafe fn wide(p: *const u16) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    for n in 0..=4096 {
+        if *p.add(n) == 0 {
+            return String::from_utf16(std::slice::from_raw_parts(p, n)).ok();
+        }
+    }
+    None
+}
+unsafe fn parse(addr: *const u16, auth: i32, key: *const u16) -> Option<Target> {
+    Target::parse(&wide(addr)?, auth, &wide(key).unwrap_or_default())
+}
+#[no_mangle]
+unsafe extern "C" fn ssh_valid(addr: *const u16, auth: i32, key: *const u16) -> bool {
+    parse(addr, auth, key).is_some()
+}
+#[no_mangle]
+unsafe extern "C" fn ssh_new(
+    addr: *const u16,
+    auth: i32,
+    key: *const u16,
+    x: i32,
+    y: i32,
+) -> *mut super::Tab {
+    let Some(t) = parse(addr, auth, key) else {
+        return std::ptr::null_mut();
+    };
+    super::make_tab(super::Session::remote(
+        t,
+        x as usize,
+        y as usize,
+        super::notify,
+    ))
+}
+extern "C" {
+    fn credential_dialog(endpoint: *const u16, prompt: *const u16) -> i32;
+}
+pub fn askpass() {
+    if let Ok(endpoint) = env::var("VULPORYN_ASK") {
+        let Some(t) = Target::parse(&endpoint, 1, "") else {
+            std::process::exit(1)
+        };
+        let prompt = env::args_os()
+            .skip(1)
+            .map(|p| p.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if prompt.is_empty() || prompt.len() > 4096 {
+            std::process::exit(1)
+        }
+        let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+        let name = w(&t.endpoint());
+        let message = w(&prompt);
+        std::process::exit(unsafe { credential_dialog(name.as_ptr(), message.as_ptr()) })
+    }
+}

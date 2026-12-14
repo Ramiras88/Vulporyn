@@ -1,0 +1,597 @@
+// Vulporyn: synchronous C ABI, caller-thread callbacks, blocking I/O on a worker.
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define NOMINMAX
+#include <windows.h>
+#include <wincrypt.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <climits>
+#include <condition_variable>
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+using W = std::wstring;
+using S = std::string;
+using U = unsigned long long;
+using Args = const wchar_t* const*;
+namespace fs = std::filesystem;
+constexpr auto bad = L"Некорректные параметры загрузки.";
+constexpr auto local = L"Не удалось прочитать файл или папку. Проверьте доступ и отсутствие точек повторной обработки.";
+constexpr auto remote = L"Ошибка SFTP. Проверьте права доступа и свободное место.";
+constexpr auto protocol = L"Недопустимый ответ сервера SFTP.";
+constexpr auto connection = L"Соединение SFTP прервано. Проверьте вход и подтверждённый ключ сервера в known_hosts.";
+constexpr auto startup = L"Не удалось запустить изолированный процесс OpenSSH.";
+constexpr auto unsafePath = L"Путь недоступен, изменился или содержит символическую ссылку.";
+void check(bool ok, const wchar_t* why = protocol) { if (!ok) throw why; }
+struct Cancel {};
+struct Handle {
+    HANDLE h;
+    explicit Handle(HANDLE value = nullptr) : h(value) {}
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
+    explicit operator bool() const { return h && h != INVALID_HANDLE_VALUE; }
+    ~Handle() { if (*this) CloseHandle(h); }
+};
+S utf(const W& w) {
+    check(!w.empty() && w.size() <= 65535, bad);
+    int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
+    check(n > 0, bad);
+    S s(n, 0);
+    check(WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, w.data(), int(w.size()), s.data(), n, nullptr, nullptr) == n, bad);
+    return s;
+}
+W quote(const W& arg) {
+    W out = L"\"";
+    size_t slashes = 0;
+    for (auto c : arg) {
+        if (c == L'\\') { ++slashes; continue; }
+        if (c == L'"') slashes = slashes * 2 + 1;
+        out.append(slashes, L'\\'); slashes = 0; out += c;
+    }
+    return out.append(slashes * 2, L'\\') + L'"';
+}
+// Accept the trusted Target::config option grammar, not arbitrary remote commands.
+W command(Args a, int n) {
+    check(a && n >= 3, bad);
+    for (int i=0; i<n; ++i) check(a[i] && *a[i], bad);
+    check(fs::path(a[0]).is_absolute() && !_wcsicmp(fs::path(a[0]).filename().c_str(), L"ssh.exe") &&
+          W(a[n-2]) == L"--" && a[n-1][0] != L'-', bad);
+    W line = quote(a[0]) + L" -oGlobalKnownHostsFile=none -oVerifyHostKeyDNS=no";
+    bool known = false;
+    for (int i=1; i<n-2; ++i) {
+        W opt = a[i];
+        if (opt == L"-tt") continue;
+        W val;
+        if (opt.rfind(L"-o", 0)==0 && opt.size()>2) { val=opt.substr(2); opt=L"-o"; }
+        else {
+            check((opt==L"-o" || opt==L"-i" || opt==L"-p" || opt==L"-l" || opt==L"-F") && i+1<n-2, bad);
+            val=a[++i];
+        }
+        if (opt==L"-F") check(val==L"none", bad);
+        if (opt==L"-o") {
+            W key=val.substr(0,val.find_first_of(L"= \t"));
+            check(!key.empty(), bad);
+            if (!_wcsicmp(key.c_str(),L"StrictHostKeyChecking")) continue;
+            if (!_wcsicmp(key.c_str(),L"UserKnownHostsFile")) {
+                check(!known && val.size()>key.size()+1, bad);
+                W path=val.substr(key.size()+1);
+                if (path.size()>=2 && path.front()==L'"' && path.back()==L'"') path=path.substr(1,path.size()-2);
+                DWORD at=GetFileAttributesW(path.c_str());
+                check(fs::path(path).is_absolute() && at!=INVALID_FILE_ATTRIBUTES && !(at&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)),
+                      L"Сначала подтвердите ключ сервера при подключении SSH.");
+                known=true;
+            }
+        }
+        line+=L" "+opt+L" "+quote(val);
+    }
+    check(known,L"Не задан файл известных ключей SSH.");
+    return line+L" -T -s -oStrictHostKeyChecking=yes -- "+quote(a[n-1])+L" sftp";
+}
+struct Less {
+    bool operator()(const W& a,const W& b) const { return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,TRUE)==CSTR_LESS_THAN; }
+};
+// Win32-OpenSSH's compatibility layer defaults to slow synchronous stdio
+// even on overlapped handles. Match the private descriptor state emitted by
+// the bundled sftp.exe (no extra fds, async stdin/out, sync stderr). Only
+// opt in on the tested build; other versions keep ordinary anonymous pipes.
+constexpr auto fdState=L"c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE";
+bool asyncStdio(const wchar_t* exe) {
+    struct Version {
+        HMODULE dll=LoadLibraryExW(L"version.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+        ~Version(){ if(dll) FreeLibrary(dll); }
+    } v;
+    if(!v.dll) return false;
+    auto size=reinterpret_cast<decltype(&GetFileVersionInfoSizeW)>(GetProcAddress(v.dll,"GetFileVersionInfoSizeW"));
+    auto load=reinterpret_cast<decltype(&GetFileVersionInfoW)>(GetProcAddress(v.dll,"GetFileVersionInfoW"));
+    auto query=reinterpret_cast<decltype(&VerQueryValueW)>(GetProcAddress(v.dll,"VerQueryValueW"));
+    if(!size || !load || !query) return false;
+    DWORD unused=0, len=size(exe,&unused);
+    if(!len || len>1024*1024) return false;
+    std::vector<BYTE> data(len);
+    void* info=nullptr; UINT bytes=0;
+    if(!load(exe,0,len,data.data()) || !query(data.data(),L"\\",&info,&bytes) || bytes<sizeof(VS_FIXEDFILEINFO)) return false;
+    auto version=static_cast<VS_FIXEDFILEINFO*>(info);
+    return version->dwSignature==VS_FFI_SIGNATURE && version->dwFileVersionMS==MAKELONG(5,9) &&
+           version->dwFileVersionLS==MAKELONG(5,6);
+}
+W tempName();
+// Only the child ends are overlapped. A unique, local, single-instance pipe
+// must be connected by us before either handle is handed to the worker.
+void childPipe(Handle& parent,Handle& child,bool input,DWORD capacity,SECURITY_ATTRIBUTES& sa) {
+    W name=LR"(\\.\pipe\)"+tempName();
+    parent.h=CreateNamedPipeW(name.c_str(),FILE_FLAG_FIRST_PIPE_INSTANCE|(input?PIPE_ACCESS_OUTBOUND:PIPE_ACCESS_INBOUND),
+        PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,input?capacity:0,input?0:capacity,0,nullptr);
+    check(bool(parent),startup);
+    child.h=CreateFileW(name.c_str(),input?GENERIC_READ:GENERIC_WRITE,0,&sa,OPEN_EXISTING,
+                        FILE_FLAG_OVERLAPPED|SECURITY_SQOS_PRESENT|SECURITY_ANONYMOUS,nullptr);
+    check(bool(child),startup);
+}
+W environment(Args env,int count,bool async) {
+    check(count>=0 && (!count || env),bad);
+    std::map<W,W,Less> vars;
+    struct Block { LPWCH p=GetEnvironmentStringsW(); ~Block(){if(p) FreeEnvironmentStringsW(p);} } block;
+    check(block.p!=nullptr,startup);
+    auto add=[&](const W& v) {
+        auto eq=v.find(L'=',1); check(eq!=W::npos,bad);
+        vars[v.substr(0,eq)]=v;
+    };
+    for (auto p=block.p; *p; p+=wcslen(p)+1) add(p);
+    for (int i=0;i<count;++i) { check(env[i] && *env[i] && *env[i]!=L'=',bad); add(env[i]); }
+    vars.erase(fdState);
+    if(async) add(W(fdState)+L"=AAAAAAICAwA=");
+    W result;
+    for (auto& pair:vars) { result+=pair.second; result+=L'\0'; }
+    return result; // c_str adds the second NUL
+}
+struct State {
+    Handle job{CreateJobObjectW(nullptr,nullptr)};
+    Handle source; // optional duplicate: interrupt a stalled READ without losing relay cleanup
+    std::mutex callbacks;
+    std::atomic<bool> stop{false};
+    std::atomic<U> activity{GetTickCount64()};
+    std::mutex mu;
+    std::condition_variable cv;
+    W name, question;
+    U bytes=0,total=0;
+    int done=0,files=0,answer=0,result=2;
+    bool finished=false;
+    const wchar_t* message=L"Ошибка загрузки файлов.";
+    void poll() { if (stop) throw Cancel{}; activity=GetTickCount64(); }
+    int ask(const W& path) {
+        std::unique_lock<std::mutex> l(mu);
+        poll(); question=path; cv.notify_one();
+        cv.wait(l,[&]{return question.empty() || stop.load();});
+        poll(); if (!answer) throw Cancel{};
+        return answer;
+    }
+};
+struct Pipes {
+    State& st;
+    Handle input,output,process;
+    explicit Pipes(State& state):st(state) {}
+    void start(Args a,int n,Args env,int ec) {
+        W line=command(a,n);
+        bool async=asyncStdio(a[0]);
+        W block=environment(env,ec,async);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim{};
+        lim.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        check(st.job && SetInformationJobObject(st.job.h,JobObjectExtendedLimitInformation,&lim,sizeof(lim)),startup);
+        SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};
+        Handle in,out,err(CreateFileW(L"NUL",GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,0,nullptr));
+        check(bool(err),startup);
+        if(async) {
+            childPipe(input,in,true,1024*1024,sa);
+            childPipe(output,out,false,256*1024,sa);
+        } else check(CreatePipe(&in.h,&input.h,&sa,1024*1024) && CreatePipe(&output.h,&out.h,&sa,256*1024) &&
+              SetHandleInformation(input.h,HANDLE_FLAG_INHERIT,0) && SetHandleInformation(output.h,HANDLE_FLAG_INHERIT,0),startup);
+        STARTUPINFOEXW si{};
+        si.StartupInfo.cb=sizeof(si); si.StartupInfo.dwFlags=STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput=in.h; si.StartupInfo.hStdOutput=out.h; si.StartupInfo.hStdError=err.h;
+        HANDLE list[]={in.h,out.h,err.h};
+        SIZE_T size=0;
+        InitializeProcThreadAttributeList(nullptr,1,0,&size);
+        std::vector<unsigned char> data(size);
+        si.lpAttributeList=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(data.data());
+        check(InitializeProcThreadAttributeList(si.lpAttributeList,1,0,&size)!=0,startup);
+        struct Attr { LPPROC_THREAD_ATTRIBUTE_LIST p; ~Attr(){DeleteProcThreadAttributeList(p);} } attr{si.lpAttributeList};
+        check(UpdateProcThreadAttribute(attr.p,0,PROC_THREAD_ATTRIBUTE_HANDLE_LIST,list,sizeof(list),nullptr,nullptr)!=0,startup);
+        PROCESS_INFORMATION pi{};
+        st.poll();
+        check(CreateProcessW(a[0],line.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|CREATE_SUSPENDED|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,
+                             block.data(),nullptr,&si.StartupInfo,&pi)!=0,startup);
+        Handle thread(pi.hThread); process.h=pi.hProcess;
+        if (!AssignProcessToJobObject(st.job.h,process.h) || st.stop || ResumeThread(thread.h)==DWORD(-1)) {
+            TerminateProcess(process.h,1); throw startup;
+        }
+    }
+    ~Pipes() {
+        if (process) { TerminateJobObject(st.job.h,1); WaitForSingleObject(process.h,1500); }
+    }
+    void io(bool send,char* p,DWORD len) {
+        while(len) {
+            DWORD n=0;
+            BOOL ok=send ? WriteFile(input.h,p,len,&n,nullptr) : ReadFile(output.h,p,len,&n,nullptr);
+            check(ok && n,connection); p+=n; len-=n; st.activity=GetTickCount64();
+        }
+    }
+};
+
+// v3 wire types. All strings (including handles) are length-prefixed binary data.
+struct Packet {
+    S s;
+    size_t pos=0;
+    Packet& byte(unsigned x) { s.push_back(char(x)); return *this; }
+    Packet& num(unsigned x) { return byte(x>>24).byte(x>>16).byte(x>>8).byte(x); }
+    Packet& str(const S& v) { num(unsigned(v.size())); s+=v; return *this; }
+    unsigned get() { check(pos<s.size()); return static_cast<unsigned char>(s[pos++]); }
+    unsigned number() { unsigned x=0; for(int i=0;i<4;++i) x=(x<<8)|get(); return x; }
+    S text() { auto n=number(); check(n<=s.size()-pos); pos+=n; return s.substr(pos-n,n); }
+};
+constexpr unsigned STATUS=101, ATTRS=105, DIR=0040000, FILEMODE=0100000, LINK=0120000;
+constexpr auto posixRename="posix-rename@openssh.com";
+struct Sftp : Pipes {
+    using Pipes::Pipes;
+    unsigned seq=0;
+    bool replace=false;
+    void send(Packet& p) {
+        check(p.s.size()<=262144);
+        Packet hdr; hdr.num(unsigned(p.s.size())); hdr.s+=p.s;
+        io(true,hdr.s.data(),DWORD(hdr.s.size()));
+    }
+    Packet read() {
+        Packet p; p.s.resize(4); io(false,p.s.data(),4);
+        auto len=p.number(); check(len>=5 && len<=1024*1024); p.pos=0; p.s.resize(len); io(false,p.s.data(),len); return p;
+    }
+    void init() {
+        Packet p; send(p.byte(1).num(3)); p=read();
+        check(p.get()==2 && p.number()==3,L"Сервер не поддерживает SFTP версии 3.");
+        while(p.pos<p.s.size()) { S key=p.text(), value=p.text(); if(key==posixRename && value=="1") replace=true; }
+    }
+    Packet request(unsigned type,const S& arg) {
+        Packet p; p.byte(type).num(++seq).str(arg); return p;
+    }
+    Packet reply(Packet& p) {
+        send(p); auto r=read(); r.pos=1; check(r.number()==seq); return r;
+    }
+    void ok(Packet& p) {
+        auto r=reply(p); check(r.s[0]==STATUS); check(r.number()==0,remote);
+    }
+    static unsigned modeOf(Packet& r) {
+        if (r.s[0]==STATUS) { check(r.number()==2,remote); return 0; }
+        check(r.s[0]==ATTRS); auto flags=r.number(); check((flags&4)!=0,unsafePath);
+        if(flags&1) {r.number(); r.number();}
+        if(flags&2) {r.number(); r.number();}
+        unsigned mode=r.number()&0170000; check(mode!=0,unsafePath); return mode;
+    }
+    unsigned type(const W& path,bool cleanup=false) {
+        if(!cleanup) st.poll();
+        auto q=request(7,utf(path)); auto r=reply(q);return modeOf(r);
+    }
+    // Batch read-only metadata requests. Drain every response, including when
+    // a parent fails validation, before attempting any write or cleanup.
+    unsigned verify(const W& dir,bool cleanup=false,const W* target=nullptr,const W* stage=nullptr) {
+        Packet batch;unsigned first=seq+1,count=0,mode=0,expected[12]{};
+        auto flush=[&]{
+            if(!count)return;
+            io(true,batch.s.data(),DWORD(batch.s.size()));
+            std::vector<Packet> responses(count);
+            for(unsigned i=0;i<count;++i){auto r=read();r.pos=1;auto idx=r.number()-first;
+                check(idx<count&&responses[idx].s.empty());responses[idx]=std::move(r);}
+            for(unsigned i=0;i<count;++i){unsigned m=modeOf(responses[i]);
+                if(!expected[i])mode=m;
+                else check(m==expected[i],unsafePath);}
+            batch.s.clear();count=0;first=seq+1;
+        };
+        auto append=[&](const W& path,unsigned required=DIR){if(!cleanup)st.poll();if(count==12||batch.s.size()>65536)flush();
+            auto q=request(7,utf(path));batch.num(unsigned(q.s.size()));batch.s+=q.s;expected[count++]=required;};
+        append(L"/");
+        if(dir!=L"/")for(size_t i=1;;){auto end=dir.find(L'/',i);append(dir.substr(0,end));if(end==W::npos)break;i=end+1;}
+        if(stage)append(*stage,FILEMODE);
+        if(target)append(*target,0);
+        flush();return mode;
+    }
+    void mkdir(const W& path) {
+        auto p=request(14,utf(path)); ok(p.num(4).num(0700));
+    }
+    void upload(HANDLE file,U size,const W& parent,const W& target,bool overwrite);
+    template<class Produce>
+    void uploadStream(const W& parent,const W& target,bool overwrite,Produce produce);
+};
+W tempName() {
+    HCRYPTPROV prov=0;
+    check(CryptAcquireContextW(&prov,nullptr,nullptr,PROV_RSA_FULL,CRYPT_VERIFYCONTEXT|CRYPT_SILENT)!=0,startup);
+    BYTE random[16]; BOOL ok=CryptGenRandom(prov,sizeof(random),random); CryptReleaseContext(prov,0); check(ok!=0,startup);
+    W name=L".vulporyn-";
+    for(auto b:random) { constexpr auto hex=L"0123456789abcdef"; name+=hex[b>>4]; name+=hex[b&15]; }
+    return name+L".part";
+}
+W join(const W& parent,const W& name) { return parent==L"/" ? parent+name : parent+L"/"+name; }
+void Sftp::upload(HANDLE file,U size,const W& parent,const W& target,bool overwrite) {
+    uploadStream(parent,target,overwrite,[&](auto emit){
+        S data(32768,0);
+        for(U offset=0;offset<size;) {
+            st.poll();
+            DWORD want=DWORD(std::min<U>(data.size(),size-offset)),got=0;
+            check(ReadFile(file,data.data(),want,&got,nullptr) && got==want,local);
+            emit(offset,data.data(),got); offset+=got;
+        }
+    });
+}
+template<class Produce>
+void Sftp::uploadStream(const W& parent,const W& target,bool overwrite,Produce produce) {
+    W stage=join(parent,tempName()); S tmp=utf(stage);
+    auto open=request(3,tmp); // WRITE | CREAT | EXCL, owner-only
+    auto r=reply(open.num(2|8|32).num(4).num(0600));
+    check(r.s[0]==102,L"Не удалось создать временный файл SFTP.");
+    S h=r.text(); check(h.size()<=256);
+    std::map<unsigned,DWORD> inflight;
+    bool closed=false, aligned=true;
+    auto ack=[&] {
+        aligned=false;
+        auto a=read(); check(a.get()==STATUS); auto it=inflight.find(a.number()); check(it!=inflight.end());
+        auto n=it->second; inflight.erase(it); auto status=a.number(); aligned=true;
+        check(status==0,remote);
+        std::lock_guard<std::mutex> l(st.mu); st.bytes+=n;
+    };
+    try {
+        produce([&](U offset,const char* data,DWORD got){
+            auto p=request(6,h); p.num(unsigned(offset>>32)).num(unsigned(offset)).num(got); p.s.append(data,got);
+            aligned=false; send(p); inflight.emplace(seq,got); aligned=true;
+            if(inflight.size()>=16) ack();
+        });
+        while(!inflight.empty()) ack();
+        auto close=request(4,h); closed=true; ok(close);
+        check(verify(parent,false,&target,&stage)==(overwrite?FILEMODE:0u),unsafePath);
+        st.poll();
+        if(overwrite) { auto p=request(200,posixRename); ok(p.str(tmp).str(utf(target))); }
+        else { auto p=request(18,tmp); ok(p.str(utf(target))); }
+    } catch(...) {
+        // Drain outstanding statuses before CLOSE/REMOVE. Never unlink the destination.
+        try {
+            if(aligned) {
+                while(!inflight.empty()) { try { ack(); } catch(...) { if(!aligned) throw; } }
+                if(!closed) { auto p=request(4,h); reply(p); }
+                // Even on cancellation, don't remove through a substituted parent
+                // or touch a stage which is no longer an ordinary file.
+                verify(parent,true);
+                if(type(stage,true)==FILEMODE) { auto p=request(13,tmp); ok(p); }
+            }
+        } catch(...) {}
+        throw;
+    }
+}
+
+struct Entry { fs::path path; size_t parent; bool dir; U size; W destination; };
+constexpr size_t root=size_t(-1);
+void validateLocal(const fs::path& path) {
+    auto current=path.root_path();
+    for(auto& part:path.relative_path()) {
+        check(part!=L"." && part!=L".." && part.native().find(L':')==W::npos,local);
+        current/=part;
+        auto attr=GetFileAttributesW(current.c_str());
+        check(attr!=INVALID_FILE_ATTRIBUTES && !(attr&FILE_ATTRIBUTE_REPARSE_POINT),local);
+    }
+}
+// On Windows a cold CreateFile can cost more than all the SFTP round trips
+// for a tiny file. Overlap a bounded number of local opens with the previous
+// transfer. Never read or retain data, locks or validation results here:
+// the real open and all checks still run after conflict resolution.
+struct ReadAhead {
+    const std::vector<Entry>& entries;
+    std::mutex mu;
+    std::condition_variable cv;
+    size_t next=0,end=0;
+    bool quit=false;
+    std::thread workers[2];
+    explicit ReadAhead(const std::vector<Entry>& list):entries(list) {}
+    void work() {
+        for(;;) {
+            std::unique_lock<std::mutex> lock(mu);
+            cv.wait(lock,[&]{return quit || next<end;});
+            if(quit) return;
+            const auto& path=entries[next++].path;
+            lock.unlock();
+            try {
+                if(path.native().size()<3 || path.native()[1]!=L':' || GetDriveTypeW(path.root_path().c_str())!=DRIVE_FIXED) continue;
+                validateLocal(path);
+                auto attr=GetFileAttributesW(path.c_str());
+                if(attr & (FILE_ATTRIBUTE_OFFLINE|FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY|
+                           FILE_ATTRIBUTE_RECALL_ON_OPEN|FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) continue;
+                Handle hint(CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                                        nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,nullptr));
+            } catch(...) {} // best effort; never substitute for the authoritative open
+        }
+    }
+    void schedule(size_t index) {
+        constexpr U tinyLimit=32768;
+        if(entries[index].size>tinyLimit) return;
+        size_t limit=index+1;
+        while(limit<entries.size() && limit-index<=8 && entries[limit].parent==entries[index].parent &&
+              !entries[limit].dir && entries[limit].size<=tinyLimit) ++limit;
+        if(limit==index+1) return;
+        std::lock_guard<std::mutex> lock(mu);
+        if(limit<=end) return;
+        next=std::max(next,index+1); end=limit;
+        for(auto& worker:workers) if(!worker.joinable()) {
+            try { worker=std::thread([this]{work();}); } catch(...) { break; }
+        }
+        cv.notify_all();
+    }
+    ~ReadAhead() {
+        { std::lock_guard<std::mutex> lock(mu); quit=true; }
+        cv.notify_all();
+        for(auto& worker:workers) if(worker.joinable()) {
+            while(WaitForSingleObject(worker.native_handle(),50)==WAIT_TIMEOUT) CancelSynchronousIo(worker.native_handle());
+            worker.join();
+        }
+    }
+};
+int run(State& st,Args argv,int argc,Args env,int envc,Args paths,int count,const wchar_t* dest) {
+    check(paths && count>0 && dest && *dest==L'/',bad);
+    W base=dest;
+    while(base.size()>1 && base.back()==L'/') base.pop_back();
+    check(base.find(L'\\')==W::npos && base.size()<32768,bad);
+    for(size_t i=1;i<base.size();) {
+        auto end=base.find(L'/',i); auto part=base.substr(i,end-i);
+        check(!part.empty() && part!=L"." && part!=L"..",bad);
+        if(end==W::npos) break;
+        i=end+1;
+    }
+    std::vector<Entry> entries;
+    bool partial=false;
+    int files=0; U total=0;
+    auto add=[&](fs::path p,size_t parent) {
+        st.poll();
+        auto attr=GetFileAttributesW(p.c_str()); check(attr!=INVALID_FILE_ATTRIBUTES,local);
+        if(attr&FILE_ATTRIBUTE_REPARSE_POINT) { partial=true; return; }
+        validateLocal(p);
+        bool dir=(attr&FILE_ATTRIBUTE_DIRECTORY)!=0;
+        U size=0;
+        if(!dir) {
+            check(files<INT_MAX && fs::is_regular_file(p),local);
+            size=fs::file_size(p); check(size<=ULLONG_MAX-total,local); total+=size; ++files;
+        }
+        entries.push_back({std::move(p),parent,dir,size,{}});
+    };
+    for(int i=0;i<count;++i) {
+        check(paths[i] && *paths[i],bad);
+        fs::path p(paths[i]); p.make_preferred();
+        check(p.is_absolute() && p.native().rfind(L"\\\\.\\",0)!=0,bad);
+        if(!p.has_filename()) p=p.parent_path();
+        check(p.has_filename() && p!=p.root_path(),bad);
+        add(p,root);
+    }
+    for(size_t i=0;i<entries.size();++i) if(entries[i].dir) {
+        auto path=entries[i].path; validateLocal(path);
+        for(auto& e:fs::directory_iterator(path)) add(e.path(),i);
+    }
+    if(entries.empty()) return 3;
+    { std::lock_guard<std::mutex> l(st.mu); st.total=total; st.files=files; }
+    Sftp ftp(st); ftp.start(argv,argc,env,envc); ftp.init(); ftp.verify(base);
+    ReadAhead hints(entries);
+    for(auto& e:entries) {
+        st.poll();
+        const W& parent=e.parent==root ? base : entries[e.parent].destination;
+        if(parent.empty()) continue;
+        W name=e.path.filename().native(),target=join(parent,name);
+        { std::lock_guard<std::mutex> l(st.mu); st.name=name; }
+        unsigned mode=ftp.verify(parent,false,&target);
+        if(mode==LINK) { partial=true; continue; }
+        bool overwrite=false;
+        if(mode && !(mode==DIR && e.dir)) {
+            int answer=st.ask(target);
+            if(answer==1) { partial=true; continue; }
+            if(answer==3) {
+                for(int i=2;;++i) {
+                    check(i<=10000,remote);
+                    W suffix=L" ("+std::to_wstring(i)+L")";
+                    W alt=e.dir ? name+suffix : e.path.stem().native()+suffix+e.path.extension().native();
+                    target=join(parent,alt); if(!ftp.type(target)) break;
+                }
+                mode=0;
+            } else {
+                check(answer==2 && !e.dir && mode==FILEMODE && ftp.replace,L"Безопасная замена недоступна: нужен обычный файл и расширение posix-rename.");
+                overwrite=true;
+            }
+            ftp.verify(parent);
+        }
+        if(e.dir) {
+            if(!mode) ftp.mkdir(target);
+            check(ftp.type(target)==DIR,unsafePath); e.destination=target; continue;
+        }
+        hints.schedule(size_t(&e-entries.data()));
+        validateLocal(e.path);
+        Handle f(CreateFileW(e.path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,nullptr));
+        BY_HANDLE_FILE_INFORMATION info{};
+        check(f && GetFileType(f.h)==FILE_TYPE_DISK && GetFileInformationByHandle(f.h,&info) &&
+              !(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) &&
+              ((U(info.nFileSizeHigh)<<32)|info.nFileSizeLow)==e.size,local);
+        ftp.upload(f.h,e.size,parent,target,overwrite);
+        std::lock_guard<std::mutex> l(st.mu); ++st.done;
+    }
+    return partial?3:0;
+}
+}
+
+using ProgressFn=bool(*)(void*,U,U,int,int,const wchar_t*);
+template<class Work>
+static int monitored(Work work,void* ctx,ProgressFn progress,
+    int(*conflict)(void*,const wchar_t*),wchar_t* error,int cap,bool browsing=false) {
+    auto report=[&](const wchar_t* text) { if(error && cap>0) wcsncpy_s(error,size_t(cap),text,_TRUNCATE); };
+    report(L"");
+    try {
+        if(progress && !progress(ctx,0,0,0,0,L"")) return 1;
+        State st;
+        std::thread worker([&] {
+            try { st.result=work(st); }
+            catch(Cancel&) { st.result=1; }
+            catch(const wchar_t* msg) { st.message=msg; }
+            catch(const fs::filesystem_error&) { st.message=local; }
+            catch(...) {}
+            std::lock_guard<std::mutex> l(st.mu); st.finished=true; st.cv.notify_one();
+        });
+        U deadline=0; bool timeout=false, failed=false;
+        for(;;) {
+            try {
+                std::unique_lock<std::mutex> lock(st.mu);
+                st.cv.wait_for(lock,std::chrono::milliseconds(80),[&]{return st.finished || (!st.stop && !st.question.empty());});
+                bool finished=st.finished;
+                if(!st.stop) {
+                    W name=st.name, q=st.question;
+                    U bytes=st.bytes,total=st.total; int done=st.done,files=st.files;
+                    lock.unlock();
+                    bool keep=true;
+                    if(progress) {
+                        std::lock_guard<std::mutex> guard(st.callbacks);
+                        keep=progress(ctx,bytes,total,done,files,name.c_str());
+                        if(browsing && !keep) st.stop=true;
+                    }
+                    if(finished) break;
+                    timeout=GetTickCount64()>st.activity.load()+120000;
+                    if(!keep || timeout) st.stop=true;
+                    else if(!q.empty()) {
+                        int answer=conflict?conflict(ctx,q.c_str()):0;
+                        lock.lock(); st.answer=answer; st.question.clear(); st.activity=GetTickCount64(); st.cv.notify_one();
+                    }
+                } else if(finished) break;
+            } catch(...) { failed=true; st.stop=true; }
+            if(st.stop) {
+                st.cv.notify_one();
+                if(!deadline) {
+                    deadline=GetTickCount64()+1200;
+                    std::lock_guard<std::mutex> lock(st.mu);
+                    if(st.source) TerminateProcess(st.source.h,1);
+                }
+                if(GetTickCount64()>=deadline) {
+                    TerminateJobObject(st.job.h,1); CancelSynchronousIo(worker.native_handle());
+                }
+            }
+        }
+        worker.join();
+        if(timeout) { report(L"Время ожидания SFTP истекло."); return 2; }
+        if(failed) { report(L"Ошибка обработки уведомления о загрузке."); return 2; }
+        if(st.stop) return 1;
+        if(st.result==2) report(st.message);
+        if(st.result==3) report(L"Некоторые файлы или ссылки пропущены.");
+        return st.result;
+    } catch(...) { report(L"Не удалось начать загрузку."); return 2; }
+}
+
+extern "C" int upload_run(Args argv,int argc,Args env,int envc,Args paths,int count,
+    const wchar_t* dest,void* ctx,ProgressFn progress,int(*conflict)(void*,const wchar_t*),wchar_t* error,int cap) {
+    return monitored([&](State& st){return run(st,argv,argc,env,envc,paths,count,dest);},
+                     ctx,progress,conflict,error,cap);
+}
+
+#include "remote_engine.inl"

@@ -1,0 +1,117 @@
+use super::*;
+
+// Optional fixture run; requires a disposable, pre-pinned loopback server.
+#[test]
+#[ignore = "requires isolated loopback fixture"]
+fn pinned_loopback() {
+    let port = env::var("VP_FIXTURE_PORT").unwrap().parse::<u16>().unwrap();
+    let path = PathBuf::from(env::var_os("VULPORYN_TEST_DIR").unwrap());
+    assert!(path.join("known_hosts").is_file());
+    let t = Target::parse(
+        &format!("demo@127.0.0.1:{port}"),
+        2,
+        &env::var("VP_FIXTURE_KEY").unwrap(),
+    )
+    .unwrap();
+    let mut session = crate::session::Session::remote(t.clone(), 120, 26, || {}).unwrap();
+    fn wait(s: &crate::session::Session, token: &str) -> bool {
+        for _ in 0..140 {
+            let view = s
+                .snapshot()
+                .iter()
+                .filter_map(|cell| char::from_u32(cell.ch))
+                .collect::<String>();
+            if view.contains(token) {
+                return true;
+            }
+            if s.exited() {
+                eprintln!(
+                    "fixture exit: {}",
+                    view.split_whitespace()
+                        .take(35)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    }
+    if env::var_os("VP_BAD_PIN").is_some() {
+        for _ in 0..100 {
+            if session.exited() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(session.exited(), "wrong host key must end the session");
+        let (args, vars) = t.config().unwrap();
+        let r = std::process::Command::new(Target::program())
+            .args(args)
+            .envs(vars)
+            .output()
+            .unwrap();
+        assert!(!r.status.success());
+        assert!(
+            String::from_utf8_lossy(&r.stderr).contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+        );
+        return;
+    }
+    assert!(wait(&session, "VULPORYN_READY"));
+    session.input(b"one\r");
+    assert!(wait(&session, "received:one"));
+    let mut other = session.duplicate(110, 25, || {}).unwrap();
+    assert!(wait(&other, "VULPORYN_READY"));
+    other.input(b"two\r");
+    assert!(wait(&other, "received:two"));
+    assert!(session.busy());
+}
+#[test]
+fn reject_ambiguous_destinations() {
+    for invalid in [
+        "-oProxyCommand=x",
+        "me@-help",
+        "-V@host",
+        "me@host:0",
+        "me@host:65536",
+        "me@@host",
+        "me@host:-1",
+        "me@host\nls",
+        "user@foo bar",
+        "u@1:2:3",
+        "@host",
+        "u@host:",
+        "u@host:/abc",
+        "u@[notipv6]",
+        "u@.test",
+        "u@127.0.0.999",
+    ] {
+        assert!(Target::parse(invalid, 0, "").is_none(), "{invalid:?}");
+    }
+    assert!(Target::parse("u@host", 2, "relative").is_none());
+    assert!(Target::parse("u@host", 4, "").is_none());
+}
+#[test]
+fn addresses_and_auth() {
+    for addr in [
+        "user@my-host.local",
+        "user@10.1.1.5:2022",
+        "test@[::1]:2200",
+        "name@server",
+    ] {
+        let t = Target::parse(addr, 0, "").unwrap();
+        let args = t.arguments();
+        assert_eq!(args.last().unwrap(), &t.host);
+        assert!(args.contains(&"StrictHostKeyChecking=ask".to_string()));
+        assert!(args.contains(&"ClearAllForwardings=yes".to_owned()));
+    }
+    let p = Target::parse("admin@demo.example:2222", 1, "").unwrap();
+    assert_eq!(p.port, 2222);
+    assert!(p
+        .arguments()
+        .contains(&"PreferredAuthentications=password".to_owned()));
+    let a = Target::parse("admin@demo.example", 3, "").unwrap();
+    assert_eq!(a.port, 22);
+    assert!(a.arguments().contains(&"IdentityFile=none".to_owned()));
+}

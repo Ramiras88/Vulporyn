@@ -1,0 +1,1308 @@
+#define VULPORYN_FILES_OVERLAY
+#include "window_state.h"
+#include "files_ui.h"
+#include "transfers.h"
+extern "C" bool files_target(const Tab*,void*);
+// Rust keeps argv and guard alive only through this callback. The UI duplicates
+// these temporary handles again when it takes ownership of the session list.
+struct CapturedFiles {
+  std::vector<FilesTarget> list;
+  bool capture(Tab *tab) {
+    if (!tab || stopped(tab) || !files_target(tab, this))
+      return false;
+    list.back().tab = tab;
+    return true;
+  }
+  ~CapturedFiles(){for(auto& x:list) if(x.guard) CloseHandle(x.guard);}
+};
+extern "C" bool files_collect(void* out,const wchar_t* label,const wchar_t* const* args,int n,
+                              const wchar_t* const* vars,int m,HANDLE guard) noexcept {
+  try {
+    auto& list=static_cast<CapturedFiles*>(out)->list;
+    if(!guard || WaitForSingleObject(guard,0)!=WAIT_TIMEOUT)return false;
+    FilesTarget t; t.label=label;
+    for(int i=0;i<n;++i)t.args.emplace_back(args[i]);
+    for(int i=0;i<m;++i)t.env.emplace_back(vars[i]);
+    list.emplace_back(std::move(t));
+    if(!DuplicateHandle(GetCurrentProcess(),guard,GetCurrentProcess(),&list.back().guard,SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,0)){
+      list.pop_back();return false;
+    }
+    return true;
+  }catch(...){return false;}
+}
+bool files_resolve(const Tab *tab, FilesTarget &target) {
+  if (!tab)
+    return false;
+  for (const auto &page : tabs) {
+    for (Tab *live : {page.p, page.other}) {
+      if (live != tab)
+        continue;
+      CapturedFiles c;
+      if (!c.capture(live))
+        return false;
+      // Transfer the callback's duplicated handle to the caller.
+      target = std::move(c.list.back());
+      c.list.back().guard = nullptr;
+      return true;
+    }
+  }
+  return false;
+}
+static bool filesPanel(HWND owner, HWND panel) {
+  wchar_t name[64]{};
+  return panel && GetWindow(panel, GW_OWNER) == owner &&
+         GetClassNameW(panel, name, 64) && !wcscmp(name, L"VulporynFiles");
+}
+static constexpr auto panelTab = L"Vulporyn.FilesTab";
+static void browseFiles(HWND h){
+  CapturedFiles c;
+  if(tabs.empty() || !c.capture(cur())){
+    fail(L"Откройте SSH через Ctrl+K или выполните ssh в локальной вкладке.");return;
+  }
+  for(auto& page:tabs)for(Tab* tab:{page.p,page.other})
+    if(tab != cur()) c.capture(tab);
+  files_show(h,c.list);
+  // Expanded panels float independently of the split. Remember their origin
+  // as an identity only; never dereference the property as a Tab pointer.
+  HWND panel = GetActiveWindow();
+  if (filesPanel(h, panel) && !GetPropW(panel, panelTab))
+    SetPropW(panel, panelTab, cur());
+}
+static int tabAt(float x, float y);
+
+extern "C" void notify_window() {
+  auto h = wnd.load();
+  if (h && !pending.exchange(true))
+    PostMessage(h, Wake, 0, 0);
+}
+static void check(HRESULT hr) {
+  if (FAILED(hr)) {
+    fail(L"Не удалось запустить DirectWrite / Direct2D.");
+    ExitProcess(2);
+  }
+}
+static void reset() {
+  brush.Reset();
+  logo.Reset();
+  rt.Reset();
+}
+static void init(HWND h) {
+  RECT rc;
+  GetClientRect(h, &rc);
+  auto props = RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE);
+  props.dpiX = props.dpiY = scale * 96;
+  check(factory->CreateHwndRenderTarget(
+      props, HwndRenderTargetProperties(h, SizeU(rc.right, rc.bottom)), &rt));
+  check(rt->CreateSolidColorBrush(ColorF(jade), &brush));
+  BITMAPINFO bi{};
+  auto &b = bi.bmiHeader;
+  b.biSize = sizeof b;
+  b.biWidth = 64;
+  b.biHeight = -64;
+  b.biPlanes = 1;
+  b.biBitCount = 32;
+  void *pixels = nullptr;
+  HDC dc = CreateCompatibleDC(nullptr);
+  auto bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &pixels, nullptr, 0);
+  if (bm) {
+    auto old = SelectObject(dc, bm);
+    ZeroMemory(pixels, 64 * 64 * 4);
+    auto icon = (HICON)LoadImage(GetModuleHandle(nullptr), MAKEINTRESOURCE(1),
+                                 IMAGE_ICON, 64, 64, LR_SHARED);
+    DrawIconEx(dc, 0, 0, icon, 64, 64, 0, nullptr, DI_NORMAL);
+    GdiFlush();
+    check(rt->CreateBitmap(
+        SizeU(64, 64), pixels, 256,
+        BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                                     D2D1_ALPHA_MODE_PREMULTIPLIED)),
+        &logo));
+    SelectObject(dc, old);
+    DeleteObject(bm);
+  }
+  DeleteDC(dc);
+}
+static void box(float x, float y, float w, float h, unsigned c,
+                float radius = 0) {
+  brush->SetColor(ColorF(c));
+  auto r = RectF(x, y, x + w, y + h);
+  if (radius)
+    rt->FillRoundedRectangle(RoundedRect(r, radius, radius), brush.Get());
+  else
+    rt->FillRectangle(r, brush.Get());
+}
+static void text(float x, float y, const wchar_t *s, unsigned c,
+                 IDWriteTextFormat *f, float w = 500) {
+  brush->SetColor(ColorF(c));
+  rt->DrawText(s, (UINT32)wcslen(s), f, RectF(x, y, x + w, y + 26), brush.Get(),
+               D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+static int capacity() { return std::max(1, int((W - 242) / 153)); }
+static void reveal() {
+  first = std::max(0, std::min({first, active, int(tabs.size()) - capacity()}));
+  first = std::max(first, active - capacity() + 1);
+}
+static float plusX() {
+  return 54 + 153.f * std::min(capacity(), int(tabs.size()) - first);
+}
+static int tabAt(float x, float y) {
+  return y >= 0 && y < barHeight && x >= 54 && x < plusX()
+             ? first + int((x - 54) / 153)
+             : -1;
+}
+static void draw(HWND h) {
+  if (!rt)
+    init(h);
+  rt->BeginDraw();
+  rt->Clear(ColorF(bg));
+  box(0, 0, W, barHeight, bar);
+  if (logo)
+    rt->DrawBitmap(logo.Get(), RectF(14, 2, 40, 28));
+  reveal();
+  for (int i = first; i < std::min(first + capacity(), int(tabs.size())); i++) {
+    float x = 54.f + (i - first) * 153;
+    const auto &remote = tabs[i].remote();
+    const unsigned accent = remote && remote.color ? remote.color : jade;
+    if (i == active) {
+      box(x, 0, 149, barHeight, 0x202a3b);
+      box(x + 14, barHeight - 2, 120, 2, accent);
+    }
+    text(x + 10, 7, remote ? L"\uE839" : L"\uE756",
+         remote || i == active ? accent : muted, symbol.Get());
+    text(x + 34, 6, tabs[i].label(), i == active ? 0xe9f1fb : muted, ui.Get(),
+         83);
+    text(x + 126, 5, L"×", muted, ui.Get());
+  }
+  text(plusX() + 7, 6, L"\uE710", muted, symbol.Get());
+  text(plusX() + 31, 6, L"\uE70D", muted, symbol.Get());
+  text(W - 120, 7, L"\uE921", muted, symbol.Get());
+  text(W - 76, 7, IsZoomed(h) ? L"\uE923" : L"\uE922", muted, symbol.Get());
+  text(W - 32, 7, L"\uE8BB", muted, symbol.Get());
+  if (!tabs.empty()) {
+    auto &page = tabs[active];
+    for (int idx = 0; idx < (page.other ? 2 : 1); idx++) {
+      const bool focused = page.second == bool(idx);
+      auto pane = area(page, idx != 0);
+      Tab *session = idx ? page.other : page.p;
+      int cols = pane.nx(), rows = pane.ny();
+      rt->PushAxisAlignedClip(
+          RectF(pane.x, pane.y, pane.x + pane.w, pane.y + pane.h),
+          D2D1_ANTIALIAS_MODE_ALIASED);
+      size_t len = 0;
+      auto a = cells(session, &len);
+      for (int pass = 0; pass < 2; pass++)
+        for (size_t i = 0; i < std::min(len, size_t(cols * rows)); ++i) {
+          auto c = a[i];
+          float x = pane.x + left + float(i % cols) * cw,
+                y = pane.y + top - barHeight + float(i / cols) * ch;
+          if (!pass) {
+            unsigned color = (c.flags & 2) ? 0x355774 : c.bg;
+            if (color != bg)
+              box(x, y, cw, ch, color);
+            continue;
+          }
+          if (c.ch > 32 && c.ch <= 0x10ffff) {
+            wchar_t s[3] = {wchar_t(c.ch), 0, 0};
+            if (c.ch > 65535) {
+              auto v = c.ch - 65536;
+              s[0] = wchar_t(0xd800 + (v >> 10));
+              s[1] = wchar_t(0xdc00 + (v & 1023));
+            }
+            text(x, y, s, c.fg, (c.flags & 4) ? bold.Get() : mono.Get(),
+                 cw * 2);
+          }
+          if (c.flags & 8)
+            box(x, y + ch - 2, cw, 1, c.fg);
+          if (focused && (c.flags & 1))
+            box(x, y + ch - 3, cw, 2, jade);
+        }
+      if (stopped(session)) {
+        bool warning = false;
+        if (page.host[idx]) {
+          unsigned run = 0;
+          for (size_t j = 0; j < len; j++) {
+            run = a[j].ch == '@' ? run + 1 : 0;
+            if (run >= 24) {
+              warning = true;
+              break;
+            }
+          }
+        }
+        box(pane.x, pane.y + pane.h - 31, pane.w, 31, bar);
+        text(pane.x + 10, pane.y + pane.h - 26,
+             warning ? L"Предупреждение SSH · проверьте отпечаток сервера и "
+                       L"права на ключ"
+             : page.host[idx]
+                 ? L"SSH завершён · ПКМ по вкладке → Переподключить"
+                 : L"Сеанс завершён",
+             warning ? 0xffbe70 : jade, ui.Get(), pane.w - 15);
+      }
+      if (files::hover == session) {
+        auto x = pane.x, y = pane.y, w = pane.w, d = pane.h;
+        box(x, y, w, 3, jade);
+        box(x, y + d - 3, w, 3, jade);
+        box(x, y, 3, d, jade);
+        box(x + w - 3, y, 3, d, jade);
+        float s = std::min(w - 16, 410.f), cx = x + (w - s) / 2, cy = y + d / 2;
+        box(cx, cy - 30, s, 60, 0x203b3d);
+        text(cx + 12, cy - 24,
+             files::pathMode ? L"Вставить локальный путь"
+                             : L"Загрузить по SFTP",
+             jade, ui.Get(), s - 24);
+        text(cx + 12, cy,
+             files::pathMode ? L"Только текст, без Enter"
+                             : page.host[idx].address.c_str(),
+             0xebf4f4, ui.Get(), s - 24);
+      }
+      rt->PopAxisAlignedClip();
+      if (page.other && focused)
+        box(pane.x + 2, pane.y, pane.w - 4, 2, jade);
+    }
+    if (page.other) {
+      float k = splitPoint(page);
+      auto color = dividing ? jade : 0x42546a;
+      if (page.bottom)
+        box(0, k - 1, W, 2, color);
+      else
+        box(k - 1, barHeight, 2, H - barHeight, color);
+    }
+  }
+  auto hr = rt->EndDraw();
+  if (hr == D2DERR_RECREATE_TARGET) {
+    reset();
+    InvalidateRect(h, nullptr, FALSE);
+  } else
+    check(hr);
+}
+bool files_area(HWND owner, const Tab *tab, RECT *screen) {
+  if (!owner || owner != wnd.load() || !tab || !screen || tabs.empty() || IsIconic(owner))
+    return false;
+  const auto &page = tabs[active];
+  if (tab != page.p && tab != page.other)
+    return false;
+  const auto a = rawArea(page, tab == page.other);
+  POINT origin{};
+  if (!ClientToScreen(owner, &origin))
+    return false;
+  *screen = {origin.x + std::lround(a.x * scale),
+             origin.y + std::lround(a.y * scale),
+             origin.x + std::lround((a.x + a.w) * scale),
+             origin.y + std::lround((a.y + a.h) * scale)};
+  return !IsRectEmpty(screen);
+}
+static void layout(HWND h) {
+  RECT r;
+  GetClientRect(h, &r);
+  W = r.right / scale;
+  H = r.bottom / scale;
+  Area full{0, barHeight, W, H - barHeight};
+  cols = full.nx();
+  rows = full.ny();
+  for (auto &t : tabs) {
+    if (t.other) {
+      float minimum = t.bottom
+                          ? std::min(.5f, 75.f / std::max(1.f, H - barHeight))
+                          : std::min(.5f, 160.f / std::max(1.f, W));
+      t.fraction = std::clamp(t.fraction, minimum, 1 - minimum);
+    }
+  }
+  files_sync(h);
+  for (auto &t : tabs) {
+    for (int i = 0; i < (t.other ? 2 : 1); i++) {
+      auto a = area(t, i != 0);
+      resized(i ? t.other : t.p, a.nx(), a.ny());
+    }
+  }
+  reveal();
+  InvalidateRect(h, nullptr, FALSE);
+}
+const Tab *files_hit(HWND owner, POINT screen, bool activate) {
+  if (!owner || owner != wnd.load() || tabs.empty() || IsIconic(owner) ||
+      !ScreenToClient(owner, &screen))
+    return nullptr;
+  const float x = screen.x / scale, y = screen.y / scale;
+  if (x < 0 || x >= W || y < 0 || y >= H)
+    return nullptr;
+  if (y < barHeight) {
+    int i = tabAt(x, y);
+    if (i < 0 || i >= int(tabs.size()))
+      return nullptr;
+    if (activate && i != active) {
+      active = i;
+      layout(owner);
+    }
+    return tabs[i].focused();
+  }
+  const auto &page = tabs[active];
+  if (onDivider(page, x, y))
+    return nullptr;
+  return paneAt(page, x, y) ? page.other : page.p;
+}
+static void add(HWND h, bool cmd) {
+  auto p = create_tab(cmd, cols, rows);
+  if (!p) {
+    fail(L"Не удалось открыть оболочку через ConPTY.");
+    return;
+  }
+  tabs.push_back({p, cmd});
+  active = int(tabs.size()) - 1;
+  layout(h);
+}
+static bool confirmBusy(HWND h) {
+  return MessageBox(
+             h,
+             L"Похоже, команда ещё выполняется. Закрыть сеанс и прервать её?",
+             L"Vulporyn", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
+}
+static bool allowClose(HWND h, const Page &t) {
+  if (t.busy())
+    return confirmBusy(h);
+  return !t.other ||
+         MessageBox(h, L"Закрыть обе области вкладки?", L"Vulporyn",
+                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
+}
+static void removeTab(HWND h, int i) {
+  if (tabs.size() == 1 && (!upload_can_close(h) || !files_can_close(h)))
+    return;
+  if (!allowClose(h, tabs[i]))
+    return;
+  if (tabs.size() == 1) {
+    DestroyWindow(h);
+    return;
+  }
+  auto p = tabs[i].p;
+  auto q = tabs[i].other;
+  tabs.erase(tabs.begin() + i);
+  if (active > i || active == int(tabs.size()))
+    --active;
+  close_tab(p);
+  if (q)
+    close_tab(q);
+  layout(h);
+}
+static Tab *splitTarget = nullptr;
+static void openManager(HWND h, int mode, bool beside = false) {
+  if (GetCapture() == h)
+    ReleaseCapture();
+  splitTarget = beside ? cur() : nullptr;
+  ssh_manager(h, mode);
+}
+extern "C" bool ssh_open(HWND h, const wchar_t *name, const wchar_t *address,
+                         int auth, const wchar_t *key, unsigned color) {
+  if (!h || h != wnd.load() || tabs.empty() || !address || !*address)
+    return false;
+  if (splitTarget && (splitTarget != cur() || tabs[active].other)) {
+    splitTarget = nullptr;
+    fail(L"Исходная вкладка изменилась. Выберите область заново.");
+    return false;
+  }
+  Remote host{name && *name ? name : address, address, color, auth};
+  auto p = ssh_new(address, auth, key ? key : L"", cols, rows);
+  if (!p) {
+    fail(L"Не удалось запустить SSH. Проверьте адрес, путь к ключу и наличие "
+         L"клиента OpenSSH для Windows.");
+    return false;
+  }
+  if (splitTarget) {
+    auto &t = tabs[active];
+    t.other = p;
+    t.host[1] = host;
+    t.second = true;
+    t.bottom = false;
+    t.fraction = .5f;
+    splitTarget = nullptr;
+  } else {
+    Page page{p, false};
+    page.host[0] = host;
+    tabs.push_back(std::move(page));
+    active = int(tabs.size()) - 1;
+  }
+  layout(h);
+  return true;
+}
+static void menu(HWND h) {
+  auto m = CreatePopupMenu();
+  keys::menuItem(m, 1, L"PowerShell", keys::Power);
+  keys::menuItem(m, 2, L"CMD", keys::Cmd);
+  AppendMenu(m, MF_SEPARATOR, 0, nullptr);
+  AppendMenu(m, MF_STRING, 3, L"SSH-подключение");
+  keys::menuItem(m, 4, L"Быстрый поиск", keys::Palette);
+  AppendMenu(m, MF_STRING, 5, L"Боковая панель");
+  keys::menuItem(m, 6, L"Каталог серверов", keys::Library);
+  AppendMenu(m, MF_SEPARATOR, 0, nullptr);
+  keys::menuItem(m, 7, L"Горячие клавиши…", keys::Settings);
+  if (!transfers::rows.empty()) AppendMenu(m, MF_STRING, 50002, L"История передач…");
+  if (!tabs.empty() && (tabs[active].remote() || manual_available(cur()))) {
+    keys::menuItem(m, 50001, L"Файлы сервера…", keys::Browser);
+    keys::menuItem(m, 8, L"Загрузить файлы…", keys::Upload);
+    keys::menuItem(m, 9, L"Файлы из буфера…", keys::FilePaste);
+  }
+  AppendMenu(m, MF_SEPARATOR, 0, nullptr);
+  for (size_t i = 0; i < tabs.size(); i++)
+    AppendMenu(m, MF_STRING | (int(i) == active ? MF_CHECKED : 0), 10 + i,
+               (std::to_wstring(i + 1) + L"   " + tabs[i].label() +
+                (i < 9 ? keys::hint(keys::Tab1 + int(i)) : L" "))
+                   .c_str());
+  POINT pt;
+  GetCursorPos(&pt);
+  int n = TrackPopupMenu(m, TPM_RETURNCMD, pt.x, pt.y, 0, h, nullptr);
+  DestroyMenu(m);
+  if (n == 1 || n == 2)
+    add(h, n == 2);
+  else if (n >= 3 && n <= 6)
+    openManager(h, n - 4);
+  else if (n == 7)
+    keys::show(h);
+  else if(n==50001) browseFiles(h);
+  else if(n==50002) transfers::history();
+  else if (n == 8 || n == 9)
+    files::choose(h, false, n == 9);
+  else if (n >= 10 && n - 10 < int(tabs.size())) {
+    active = n - 10;
+    layout(h);
+  }
+}
+enum Action {
+  Rename = 200,
+  Duplicate,
+  SideBySide,
+  Stacked,
+  NextPane,
+  ClosePane,
+  ClosePage,
+  Reconnect,
+  Details,
+  Beside,
+  SendFiles,
+  SendFolders,
+  SendClipboard,
+  BrowseFiles = 213,
+  TransferHistory = 214
+};
+static void finishName(HWND h, bool save) {
+  if (!editor)
+    return;
+  HWND old = editor;
+  editor = nullptr;
+  if (save && editing >= 0 && editing < int(tabs.size())) {
+    wchar_t b[65]{};
+    GetWindowText(old, b, 65);
+    std::wstring value = b;
+    auto pos = value.find_first_not_of(L" \t");
+    if (pos == value.npos)
+      value.clear();
+    else
+      value = value.substr(pos, value.find_last_not_of(L" \t") - pos + 1);
+    tabs[editing].name = value;
+  }
+  editing = -1;
+  DestroyWindow(old);
+  InvalidateRect(h, nullptr, FALSE);
+}
+static void action(HWND h, int n) {
+  if (tabs.empty())
+    return;
+  if (GetCapture() == h)
+    ReleaseCapture();
+  finishName(h, true);
+  auto &t = tabs[active];
+  switch (n) {
+  case BrowseFiles: browseFiles(h);return;
+  case TransferHistory: transfers::history();return;
+  case SendFiles:
+  case SendFolders:
+  case SendClipboard:
+    files::choose(h, n == SendFolders, n == SendClipboard);
+    return;
+  case Beside:
+    if (!t.other)
+      openManager(h, -1, true);
+    return;
+  case Details: {
+    const auto &info = t.remote();
+    if (!info)
+      return;
+    const wchar_t *auths[] = {L"Авто", L"Пароль", L"SSH-ключ", L"SSH-агент"};
+    auto message = info.address + L"\nВход: " + auths[info.auth] +
+                   L"\nКлиент: Windows OpenSSH\n" +
+                   (stopped(cur()) ? L"Сеанс завершён" : L"Клиент запущен");
+    MessageBox(h, message.c_str(), L"SSH · Сведения о сеансе",
+               MB_OK | MB_ICONINFORMATION);
+    return;
+  }
+  case Reconnect: {
+    if (!t.remote())
+      return;
+    auto &slot = t.second ? t.other : t.p;
+    if (!stopped(slot) &&
+        MessageBox(h,
+                   L"Завершить текущий SSH-сеанс и открыть новый? Команды не "
+                   L"будут повторены.",
+                   L"Vulporyn",
+                   MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES)
+      return;
+    auto a = area(t, t.second);
+    auto replacement = duplicate_tab(slot, a.nx(), a.ny());
+    if (!replacement) {
+      fail(L"Не удалось заново открыть SSH.");
+      return;
+    }
+    auto prev = slot;
+    slot = replacement;
+    close_tab(prev);
+    break;
+  }
+  case Rename: {
+    reveal();
+    editing = active;
+    editor = CreateWindowEx(0, L"EDIT", t.label(),
+                            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+                            int((56 + (active - first) * 153) * scale),
+                            int(4 * scale), int(144 * scale), int(23 * scale),
+                            h, nullptr, GetModuleHandle(nullptr), nullptr);
+    SendMessage(editor, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT),
+                TRUE);
+    SendMessage(editor, EM_SETLIMITTEXT, 64, 0);
+    SetFocus(editor);
+    SendMessage(editor, EM_SETSEL, 0, -1);
+    return;
+  }
+  case Duplicate: {
+    auto p = duplicate_tab(cur(), cols, rows);
+    if (!p) {
+      fail(L"Не удалось создать копию сеанса.");
+      return;
+    }
+    Page copy{p, t.cmd};
+    copy.host[0] = t.remote();
+    tabs.insert(tabs.begin() + active + 1, std::move(copy));
+    ++active;
+    break;
+  }
+  case SideBySide:
+  case Stacked: {
+    if (!t.other) {
+      auto p = duplicate_tab(cur(), cols, rows);
+      if (!p) {
+        fail(L"Не удалось открыть вторую область.");
+        return;
+      }
+      t.host[1] = t.remote();
+      t.other = p;
+      t.second = true;
+    }
+    t.bottom = n == Stacked;
+    t.fraction = .5f;
+    break;
+  }
+  case NextPane:
+    if (t.other)
+      t.second = !t.second;
+    break;
+  case ClosePane:
+    if (t.other) {
+      if (tab_busy(cur()) && !confirmBusy(h))
+        return;
+      auto old = cur();
+      if (!t.second) {
+        t.p = t.other;
+        t.host[0] = t.host[1];
+        t.name.clear();
+      }
+      t.host[1] = Remote{};
+      t.other = nullptr;
+      t.second = false;
+      close_tab(old);
+    }
+    break;
+  case ClosePage:
+    removeTab(h, active);
+    return;
+  default:
+    return;
+  }
+  layout(h);
+}
+static void tabMenu(HWND h, int i) {
+  active = i;
+  layout(h);
+  auto m = CreatePopupMenu();
+  bool split = tabs[i].other != nullptr;
+  if (!transfers::rows.empty()) AppendMenu(m, MF_STRING, TransferHistory, L"История передач…");
+  if (tabs[i].remote() || manual_available(tabs[i].focused())) {
+    keys::menuItem(m, BrowseFiles, L"Файлы сервера…", keys::Browser);
+    keys::menuItem(m, SendFiles, L"Загрузить файлы…", keys::Upload);
+    AppendMenu(m, MF_STRING, SendFolders, L"Загрузить папки…");
+    keys::menuItem(m, SendClipboard, L"Файлы из буфера…", keys::FilePaste);
+    AppendMenu(m, MF_SEPARATOR, 0, nullptr);
+  }
+  if(tabs[i].remote()){
+    AppendMenu(m, MF_STRING, Reconnect, L"Переподключить SSH");
+    AppendMenu(m, MF_STRING, Details, L"Сведения о соединении");
+  }
+  if (!split)
+    AppendMenu(m, MF_STRING, Beside, L"Открыть SSH рядом…");
+  keys::menuItem(m, Rename, L"Переименовать", keys::Name);
+  keys::menuItem(m, Duplicate, L"Дублировать сеанс", keys::Clone);
+  AppendMenu(m, MF_SEPARATOR, 0, nullptr);
+  keys::menuItem(m, SideBySide, L"Области рядом", keys::Side);
+  keys::menuItem(m, Stacked, L"Одна над другой", keys::Stack);
+  if (split) {
+    keys::menuItem(m, NextPane, L"Другая область", keys::Toggle);
+    keys::menuItem(m, ClosePane, L"Закрыть область", keys::ClosePart);
+  }
+  AppendMenu(m, MF_SEPARATOR, 0, nullptr);
+  keys::menuItem(m, ClosePage, L"Закрыть вкладку", keys::Close);
+  POINT pt;
+  GetCursorPos(&pt);
+  int n = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h,
+                         nullptr);
+  DestroyMenu(m);
+  if (n)
+    action(h, n);
+}
+static bool copyText(HWND h) {
+  auto s = selection(cur());
+  if (!*s)
+    return false;
+  size_t n = (wcslen(s) + 1) * sizeof(wchar_t);
+  if (!OpenClipboard(h))
+    return true;
+  auto mem = GlobalAlloc(GMEM_MOVEABLE, n);
+  auto dst = GlobalLock(mem);
+  if (dst) {
+    memcpy(dst, s, n);
+    GlobalUnlock(mem);
+    if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem))
+      mem = nullptr;
+  }
+  if (mem)
+    GlobalFree(mem);
+  CloseClipboard();
+  return true;
+}
+static void paste(HWND h) {
+  if (!OpenClipboard(h))
+    return;
+  auto handle = GetClipboardData(CF_UNICODETEXT);
+  std::wstring s;
+  if (handle) {
+    auto p = (const wchar_t *)GlobalLock(handle);
+    if (p) {
+      s.assign(p, wcsnlen(p, GlobalSize(handle) / 2));
+      GlobalUnlock(handle);
+    }
+  }
+  CloseClipboard();
+  if (s.empty())
+    return;
+  if (s.find_first_of(L"\n\r\x1b") != s.npos &&
+      MessageBox(h,
+                 L"В тексте есть переносы строк или управляющие символы. "
+                 L"Вставка может запустить команды. Продолжить?",
+                 L"Вставка",
+                 MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+    return;
+  send_text(cur(), s.data(), s.size(), true);
+}
+extern "C" bool app_cursor(const Tab*);
+static void key(const wchar_t *s) { send_text(cur(), s, wcslen(s), false); }
+static bool down(int k) { return (GetKeyState(k) & 0x8000) != 0; }
+static const Tab *panelSession(HWND h, HWND panel) {
+  if (IsWindowVisible(GetDlgItem(panel, 422)))
+    return static_cast<const Tab *>(GetPropW(panel, panelTab));
+  RECT r{};
+  if (!GetWindowRect(panel, &r))
+    return nullptr;
+  return files_hit(h, {(r.left + r.right) / 2, (r.top + r.bottom) / 2}, false);
+}
+static bool readyList(HWND list) {
+  return list && IsWindowVisible(list) && IsWindowEnabled(list);
+}
+static void focusFilesOrTerminal(HWND h) {
+  struct Target { HWND owner, focus; } target{h, h};
+  EnumThreadWindows(GetCurrentThreadId(), [](HWND panel, LPARAM data) -> BOOL {
+    auto &t = *reinterpret_cast<Target *>(data);
+    if (filesPanel(t.owner, panel) && IsWindowVisible(panel) && IsWindowEnabled(panel) &&
+        panelSession(t.owner, panel) == cur() && readyList(GetDlgItem(panel, 402))) {
+      t.focus = GetDlgItem(panel, 402);
+      return FALSE;
+    }
+    return TRUE;
+  }, reinterpret_cast<LPARAM>(&target));
+  SetActiveWindow(GetAncestor(target.focus, GA_ROOT));
+  SetFocus(target.focus);
+}
+static bool filesNavigation(HWND h, const MSG &msg) {
+  if (tabs.empty() || msg.hwnd == h ||
+      (msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN &&
+       msg.message != WM_LBUTTONDOWN))
+    return false;
+  HWND panel = GetAncestor(msg.hwnd, GA_ROOT);
+  if (!filesPanel(h, panel) || !IsWindowVisible(panel) || !IsWindowEnabled(panel))
+    return false;
+  const bool click = msg.message == WM_LBUTTONDOWN;
+  const int id = click ? -1 : keys::find(keys::chord(msg));
+  if (!click && (id < keys::Left || id > keys::Tab9))
+    return false;
+  auto &page = tabs[active];
+  const Tab *source = panelSession(h, panel);
+  if (source && (source == page.p || source == page.other) && source != cur()) {
+    page.second = source == page.other;
+    InvalidateRect(h, nullptr, FALSE);
+  }
+  if (click)
+    return false;
+  if (GetCapture() || ((msg.lParam & (1L << 30)) && id != keys::Next && id != keys::Prev))
+    return true;
+  if (id >= keys::Tab1) {
+    int index = id - keys::Tab1;
+    if (index >= int(tabs.size()) || index == active)
+      return true;
+    active = index;
+  } else {
+    bool horizontal = id == keys::Left || id == keys::Right;
+    bool forward = id == keys::Right || id == keys::Down || id == keys::Next;
+    if (horizontal && IsWindowVisible(GetDlgItem(panel, 422))) {
+      HWND list = GetDlgItem(panel, forward ? 422 : 402);
+      if (readyList(list) && (GetDlgCtrlID(msg.hwnd) >= 421) != forward) {
+        SetFocus(list);
+        return true;
+      }
+    }
+    if (id == keys::Toggle || (id <= keys::Down && page.other && page.bottom != horizontal)) {
+      if (!page.other || (id != keys::Toggle && page.second == forward))
+        return true;
+      page.second = !page.second;
+    } else {
+      if ((!horizontal && id <= keys::Down) || tabs.size() == 1)
+        return true;
+      const int count = int(tabs.size());
+      active = (active + (forward ? 1 : count - 1)) % count;
+    }
+  }
+  layout(h);
+  focusFilesOrTerminal(h);
+  return true;
+}
+static bool shortcut(HWND h, const MSG &msg) {
+  int k = int(msg.wParam), code = keys::chord(msg), id = keys::find(code);
+  bool ctrl = down(VK_CONTROL);
+  if (GetCapture() == h && (id >= 0 || ctrl || k == VK_ESCAPE))
+    ReleaseCapture();
+  if (id >= 0 && (id < keys::NewProfile || id >= keys::Upload)) {
+    if ((msg.lParam & (1L << 30)) && id != keys::PgUp && id != keys::PgDown &&
+        id != keys::Next && id != keys::Prev)
+      return true;
+    if (id >= keys::Tab1 && id <= keys::Tab9) {
+      int i = id - keys::Tab1;
+      if (i < int(tabs.size()) && i != active) {
+        active = i;
+        layout(h);
+      }
+      return true;
+    }
+    if (id <= keys::Down) {
+      auto &p = tabs[active];
+      bool vertical = id == keys::Up || id == keys::Down;
+      if (p.other && vertical == p.bottom) {
+        bool second = id == keys::Right || id == keys::Down;
+        if (p.second != second)
+          action(h, NextPane);
+      }
+      return true;
+    }
+    switch (id) {
+    case keys::Next:
+    case keys::Prev:
+      active = (active + (id == keys::Prev ? int(tabs.size()) - 1 : 1)) %
+               int(tabs.size());
+      layout(h);
+      break;
+    case keys::Toggle:
+      action(h, NextPane);
+      break;
+    case keys::Power:
+    case keys::Cmd:
+      add(h, id == keys::Cmd);
+      break;
+    case keys::Name:
+      action(h, Rename);
+      break;
+    case keys::Clone:
+      action(h, Duplicate);
+      break;
+    case keys::Side:
+      action(h, SideBySide);
+      break;
+    case keys::Stack:
+      action(h, Stacked);
+      break;
+    case keys::ClosePart:
+      action(h, ClosePane);
+      break;
+    case keys::Close:
+      removeTab(h, active);
+      break;
+    case keys::Palette:
+    case keys::Library:
+      openManager(h, id == keys::Palette ? 0 : 2);
+      break;
+    case keys::Copy:
+      copyText(h);
+      break;
+    case keys::CopySel:
+      if (!copyText(h))
+        return code != keys::C + 'C';
+      mark(cur(), -1, 0, false);
+      InvalidateRect(h, nullptr, FALSE);
+      break;
+    case keys::Paste:
+    case keys::Paste2:
+    case keys::Paste3:
+      paste(h);
+      break;
+    case keys::PgUp:
+    case keys::PgDown:
+      wheel(cur(), (id == keys::PgUp ? 1 : -1) * (rows - 1));
+      InvalidateRect(h, nullptr, FALSE);
+      break;
+    case keys::Settings:
+      keys::show(h);
+      break;
+    case keys::Browser: browseFiles(h);return true;
+    case keys::Upload:
+    case keys::FilePaste:
+      files::choose(h, false, id == keys::FilePaste);
+      break;
+    }
+    return true;
+  }
+  // Windows routes bare F10 as a system key. Preserve Alt+F10 and menu chords.
+  if (down(VK_MENU) || (msg.message == WM_SYSKEYDOWN &&
+                        (k != VK_F10 || (msg.lParam & (1L << 29)))))
+    return false;
+  if (k >= VK_F1 && k <= VK_F12 && !ctrl && !down(VK_SHIFT)) {
+    static const wchar_t* const f[] = {L"\033OP",L"\033OQ",L"\033OR",L"\033OS",
+      L"\033[15~",L"\033[17~",L"\033[18~",L"\033[19~",L"\033[20~",L"\033[21~",L"\033[23~",L"\033[24~"};
+    key(f[k-VK_F1]);
+    return true;
+  }
+  switch (k) {
+  case VK_UP:
+  case VK_DOWN:
+  case VK_RIGHT:
+  case VK_LEFT:
+  case VK_HOME:
+  case VK_END: {
+    // VK_END, VK_HOME, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN are consecutive.
+    const wchar_t last = L"FHDACB"[k-VK_END];
+    const int modifier = 1 + (down(VK_SHIFT)?1:0) + (ctrl?4:0);
+    wchar_t seq[] = L"\033[1;0A";
+    if(modifier==1){seq[1]=app_cursor(cur())?L'O':L'[';seq[2]=last;seq[3]=0;}
+    else {seq[4]=wchar_t(L'0'+modifier);seq[5]=last;}
+    key(seq);
+    break;
+  }
+  case VK_DELETE:
+    key(L"\033[3~");
+    break;
+  case VK_INSERT:
+    key(L"\033[2~");
+    break;
+  case VK_PRIOR:
+    key(L"\033[5~");
+    break;
+  case VK_NEXT:
+    key(L"\033[6~");
+    break;
+  default:
+    return false;
+  }
+  return true;
+}
+static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+  float x = GET_X_LPARAM(l) / scale, y = GET_Y_LPARAM(l) / scale;
+  switch (m) {
+  case WM_NCCALCSIZE:
+    // At creation Windows passes a RECT, not NCCALCSIZE_PARAMS. Keep the
+    // entire proposed client area in both cases, including the first frame.
+    if (w && IsZoomed(h)) {
+      auto r = &((NCCALCSIZE_PARAMS *)l)->rgrc[0];
+      MONITORINFO info{sizeof(MONITORINFO)};
+      GetMonitorInfo(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &info);
+      *r = info.rcWork;
+    }
+    return 0;
+  case WM_NCHITTEST: {
+    POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+    ScreenToClient(h, &p);
+    x = p.x / scale;
+    y = p.y / scale;
+    if (!IsZoomed(h)) {
+      if (y < 5)
+        return x < 7 ? HTTOPLEFT : x > W - 7 ? HTTOPRIGHT : HTTOP;
+      if (y > H - 6)
+        return x < 7 ? HTBOTTOMLEFT : x > W - 7 ? HTBOTTOMRIGHT : HTBOTTOM;
+      if (x < 5)
+        return HTLEFT;
+      if (x > W - 5)
+        return HTRIGHT;
+    }
+    if (y < barHeight && x > plusX() + 54 && x < W - 132)
+      return HTCAPTION;
+    return HTCLIENT;
+  }
+  case WM_GETMINMAXINFO:
+    ((MINMAXINFO *)l)->ptMinTrackSize = {LONG(440 * scale), LONG(210 * scale)};
+    return 0;
+  case WM_DPICHANGED: {
+    scale = HIWORD(w) / 96.f;
+    reset();
+    RECT r = *(RECT *)l;
+    SetWindowPos(h, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    layout(h);
+    return 0;
+  }
+  case WM_MOVE:
+    if (IsWindowVisible(transfers::hub)) transfers::update();
+    files_sync(h);
+    return 0;
+  case WM_APP + 79:
+    if (!IsIconic(h))
+      layout(h);
+    return 0;
+  case WM_SIZE:
+    if (w != SIZE_MINIMIZED) {
+      if (rt)
+        check(rt->Resize(SizeU(LOWORD(l), HIWORD(l))));
+      layout(h);
+    }
+    return 0;
+  case WM_ERASEBKGND:
+    return 1;
+  case WM_PAINT: {
+    PAINTSTRUCT ps;
+    BeginPaint(h, &ps);
+    if (!IsIconic(h))
+      draw(h);
+    EndPaint(h, &ps);
+    return 0;
+  }
+  case Wake:
+    pending = false;
+    if (!scheduled) {
+      scheduled = true;
+      SetTimer(h, 1, 16, nullptr);
+      InvalidateRect(h, nullptr, FALSE);
+    } else
+      dirty = true;
+    return 0;
+  case WM_TIMER:
+    if (w == 1) {
+      if (dirty) {
+        dirty = false;
+        InvalidateRect(h, nullptr, FALSE);
+      } else {
+        KillTimer(h, 1);
+        scheduled = false;
+      }
+    }
+    return 0;
+  case WM_DROPFILES:
+    files::legacy(h, reinterpret_cast<HDROP>(w));
+    return 0;
+  case WM_COMMAND:
+    if (!l && w == 310) {
+      keys::show(h);
+      return 0;
+    }
+    if (editor && HWND(l) == editor && HIWORD(w) == EN_KILLFOCUS) {
+      finishName(h, true);
+      return 0;
+    }
+    if (l == 0 && w >= 300 && w <= 303) {
+      openManager(h, int(w) - 301);
+      return 0;
+    }
+    if (l == 0 && LOWORD(w) >= Rename && LOWORD(w) <= TransferHistory)
+      action(h, LOWORD(w));
+    return 0;
+  case WM_CTLCOLOREDIT: {
+    static HBRUSH editBackground = CreateSolidBrush(RGB(32, 42, 59));
+    SetTextColor(HDC(w), RGB(220, 227, 242));
+    SetBkColor(HDC(w), RGB(32, 42, 59));
+    return LRESULT(editBackground);
+  }
+  case WM_MBUTTONUP: {
+    int i = tabAt(x, y);
+    if (i >= 0) {
+      SetFocus(h);
+      removeTab(h, i);
+    }
+    return 0;
+  }
+  case WM_LBUTTONDBLCLK: {
+    int i = tabAt(x, y);
+    if (i >= 0 && x - 54 - (i - first) * 153 <= 117) {
+      if (i != active) {
+        active = i;
+        layout(h);
+      }
+      action(h, Rename);
+      return 0;
+    }
+  }
+    [[fallthrough]];
+  case WM_LBUTTONDOWN: {
+    SetFocus(h);
+    if (y < barHeight) {
+      if (x > W - 44)
+        SendMessage(h, WM_CLOSE, 0, 0);
+      else if (x > W - 88)
+        ShowWindow(h, IsZoomed(h) ? SW_RESTORE : SW_MAXIMIZE);
+      else if (x > W - 132)
+        ShowWindow(h, SW_MINIMIZE);
+      else if (x < 54 || x >= plusX() + 26)
+        menu(h);
+      else if (x >= plusX())
+        add(h, false);
+      else {
+        int i = int((x - 54) / 153);
+        if (x - 54 - i * 153 > 117)
+          removeTab(h, i + first);
+        else {
+          active = i + first;
+          moving = true;
+          SetCapture(h);
+          layout(h);
+        }
+      }
+      return 0;
+    }
+    if (!tabs.empty()) {
+      auto &t = tabs[active];
+      if (onDivider(t, x, y)) {
+        dividing = true;
+        SetCapture(h);
+        return 0;
+      }
+      t.second = paneAt(t, x, y);
+      auto pane = area(t, t.second);
+      x -= pane.x;
+      y -= pane.y - barHeight;
+      int cols = pane.nx(), rows = pane.ny();
+      drag = true;
+      moved = false;
+      anchorX = std::clamp(int((x - left) / cw), 0, cols - 1);
+      anchorY = std::clamp(int((y - top) / ch), 0, rows - 1);
+      SetCapture(h);
+      mark(cur(), -1, 0, false);
+      InvalidateRect(h, nullptr, FALSE);
+    }
+    return 0;
+  }
+  case WM_SETCURSOR:
+    if (!tabs.empty() && LOWORD(l) == HTCLIENT) {
+      POINT pt;
+      GetCursorPos(&pt);
+      ScreenToClient(h, &pt);
+      auto &t = tabs[active];
+      if (onDivider(t, pt.x / scale, pt.y / scale)) {
+        SetCursor(LoadCursor(nullptr, t.bottom ? IDC_SIZENS : IDC_SIZEWE));
+        return TRUE;
+      }
+    }
+    break;
+  case WM_MOUSEMOVE:
+    if (moving) {
+      int i = tabAt(x, y);
+      if (i >= 0 && i != active) {
+        auto tab = std::move(tabs[active]);
+        tabs.erase(tabs.begin() + active);
+        tabs.insert(tabs.begin() + i, std::move(tab));
+        active = i;
+        InvalidateRect(h, nullptr, FALSE);
+      }
+      return 0;
+    }
+    if (dividing) {
+      auto &t = tabs[active];
+      t.fraction = t.bottom ? (y - barHeight) / (H - barHeight) : x / W;
+      layout(h);
+      return 0;
+    }
+    if (drag) {
+      auto &t = tabs[active];
+      auto pane = area(t, t.second);
+      x -= pane.x;
+      y -= pane.y - barHeight;
+      int cols = pane.nx(), rows = pane.ny();
+      if (!moved) {
+        if (int((x - left) / cw) == anchorX && int((y - top) / ch) == anchorY)
+          return 0;
+        mark(cur(), anchorX, anchorY, false);
+        moved = true;
+      }
+      mark(cur(), std::clamp(int((x - left) / cw), 0, cols - 1),
+           std::clamp(int((y - top) / ch), 0, rows - 1), true);
+      InvalidateRect(h, nullptr, FALSE);
+    }
+    return 0;
+  case WM_CAPTURECHANGED:
+    moving = dividing = drag = false;
+    InvalidateRect(h, nullptr, FALSE);
+    return 0;
+  case WM_LBUTTONUP:
+    if (GetCapture() == h)
+      ReleaseCapture();
+    return 0;
+  case WM_MOUSEWHEEL:
+    if (!tabs.empty()) {
+      POINT pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+      ScreenToClient(h, &pt);
+      auto &t = tabs[active];
+      wheel(paneAt(t, pt.x / scale, pt.y / scale) ? t.other : t.p,
+            GET_WHEEL_DELTA_WPARAM(w) * 3 / 120);
+      InvalidateRect(h, nullptr, FALSE);
+    }
+    return 0;
+  case WM_RBUTTONUP: {
+    SetFocus(h);
+    int i = tabAt(x, y);
+    if (i >= 0)
+      tabMenu(h, i);
+    else if (y < barHeight)
+      menu(h);
+    else if (!tabs.empty() && !onDivider(tabs[active], x, y)) {
+      auto &t = tabs[active];
+      t.second = paneAt(t, x, y);
+      InvalidateRect(h, nullptr, FALSE);
+      if (!copyText(h))
+        paste(h);
+    }
+    return 0;
+  }
+  case WM_CHAR:
+    if (!tabs.empty() && w) {
+      static wchar_t high = 0;
+      wchar_t c = wchar_t(w);
+      if (IS_HIGH_SURROGATE(c)) {
+        high = c;
+        return 0;
+      }
+      wchar_t pair[2] = {high, c};
+      bool two = high && IS_LOW_SURROGATE(c);
+      high = 0;
+      send_text(cur(), two ? pair : &c, two ? 2 : 1, false);
+    }
+    return 0;
+  case WM_CLOSE:
+    if (!upload_can_close(h) || !files_can_close(h))
+      return 0;
+    if (tabs.size() == 1) {
+      if (allowClose(h, tabs.front()))
+        DestroyWindow(h);
+      return 0;
+    }
+    if (std::any_of(tabs.begin(), tabs.end(),
+                    [](auto &t) { return t.busy(); })) {
+      if (MessageBox(h,
+                     L"Похоже, команда ещё выполняется. Закрыть все вкладки и "
+                     L"прервать работу?",
+                     L"Vulporyn",
+                     MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES)
+        DestroyWindow(h);
+      return 0;
+    }
+    if (tabs.empty() ||
+        MessageBox(h, L"Закрыть все вкладки и завершить локальные сеансы?",
+                   L"Vulporyn",
+                   MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES)
+      DestroyWindow(h);
+    return 0;
+  case WM_DESTROY:
+    files::detach(h);
+    wnd = nullptr;
+    PostQuitMessage(0);
+    return 0;
+  }
+  return DefWindowProc(h, m, w, l);
+}
+extern "C" int window_main(bool cmd) {
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  scale = GetDpiForSystem() / 96.f;
+  check(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                          factory.GetAddressOf()));
+  check(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
+                            __uuidof(IDWriteFactory),
+                            (IUnknown **)dw.GetAddressOf()));
+  auto fmt = [](auto &f, const wchar_t *name, float size, bool strong) {
+    check(dw->CreateTextFormat(name, nullptr,
+                               strong ? DWRITE_FONT_WEIGHT_BOLD
+                                      : DWRITE_FONT_WEIGHT_NORMAL,
+                               DWRITE_FONT_STYLE_NORMAL,
+                               DWRITE_FONT_STRETCH_NORMAL, size, L"ru-ru", &f));
+    f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+  };
+  fmt(mono, L"Consolas", 17, false);
+  fmt(bold, L"Consolas", 17, true);
+  fmt(ui, L"Segoe UI", 14, false);
+  fmt(symbol, L"Segoe MDL2 Assets", 14, false);
+  WNDCLASS wc{};
+  wc.style = CS_DBLCLKS;
+  wc.hInstance = GetModuleHandle(nullptr);
+  wc.lpfnWndProc = proc;
+  wc.lpszClassName = L"VulporynWindow";
+  wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+  wc.hIcon = LoadIcon(wc.hInstance, MAKEINTRESOURCE(1));
+  if (!RegisterClass(&wc))
+    return 2;
+  HWND h =
+      CreateWindow(wc.lpszClassName, L"Vulporyn", WS_OVERLAPPEDWINDOW,
+                   CW_USEDEFAULT, CW_USEDEFAULT, int(1024 * scale),
+                   int(650 * scale), nullptr, nullptr, wc.hInstance, nullptr);
+  if (!h)
+    return 3;
+  wnd = h;
+  BOOL yes = TRUE;
+  DwmSetWindowAttribute(h, 20, &yes, sizeof yes);
+  layout(h);
+  add(h, cmd);
+  if (tabs.empty())
+    return 4;
+  auto ole = OleInitialize(nullptr);
+  files::attach(h);
+  ShowWindow(h, SW_SHOW);
+  UpdateWindow(h);
+  keys::load();
+  MSG msg{};
+  while (GetMessage(&msg, nullptr, 0, 0) > 0) {
+    if (filesNavigation(h, msg) || files_filter(&msg) || upload_filter(&msg) ||
+        keys::filter(msg) || ssh_filter(&msg))
+      continue;
+    if (editor && msg.hwnd == editor && msg.message == WM_KEYDOWN &&
+        (msg.wParam == VK_RETURN || msg.wParam == VK_ESCAPE)) {
+      finishName(h, msg.wParam == VK_RETURN);
+      SetFocus(h);
+      continue;
+    }
+    if (msg.hwnd == h && msg.message == WM_SYSKEYUP && msg.wParam == VK_F10 &&
+        !(msg.lParam & (1L << 29)) && !down(VK_MENU))
+      continue;
+    if (msg.hwnd == h &&
+        (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) &&
+        !tabs.empty() && shortcut(h, msg))
+      continue;
+    TranslateMessage(&msg);
+    DispatchMessage(&msg);
+  }
+  if (SUCCEEDED(ole))
+    OleUninitialize();
+  for (auto &t : tabs) {
+    close_tab(t.p);
+    if (t.other)
+      close_tab(t.other);
+  }
+  return 0;
+}
