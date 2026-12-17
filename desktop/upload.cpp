@@ -165,9 +165,17 @@ struct State {
     W name, question;
     U bytes=0,total=0;
     int done=0,files=0,answer=0,result=2;
-    bool finished=false;
+    bool finished=false,checkpoint=false;
     const wchar_t* message=L"Ошибка загрузки файлов.";
     void poll() { if (stop) throw Cancel{}; activity=GetTickCount64(); }
+    // Give the caller one cancellable progress notification after staging,
+    // even if the whole replacement took less than one watchdog period.
+    void beforeReplace() {
+        std::unique_lock<std::mutex> l(mu);
+        poll(); checkpoint=true; cv.notify_one();
+        cv.wait(l,[&]{return !checkpoint || stop.load();});
+        poll();
+    }
     int ask(const W& path) {
         std::unique_lock<std::mutex> l(mu);
         poll(); question=path; cv.notify_one();
@@ -240,6 +248,35 @@ struct Packet {
 };
 constexpr unsigned STATUS=101, ATTRS=105, DIR=0040000, FILEMODE=0100000, LINK=0120000;
 constexpr auto posixRename="posix-rename@openssh.com";
+struct Metadata {
+    unsigned mode=0;
+    U size=0,mtime=0;
+    bool sized=false,timed=false;
+    U fileId=0;
+    unsigned volume=0;
+    int kind() const { return mode==FILEMODE?0:mode==DIR?1:2; }
+    bool regular() const { return mode==FILEMODE && sized && timed; }
+    void verifySource(const Metadata& expected) const {
+        check(mode==expected.mode && (mode==DIR || (sized && size==expected.size &&
+              (!expected.timed || (timed && mtime==expected.mtime)))),unsafePath);
+    }
+    void require(const Metadata* original) const {
+        if(!original) { check(!mode,unsafePath); return; }
+        check(mode==original->mode && fileId==original->fileId && volume==original->volume &&
+              (mode==DIR || (regular() && size==original->size && mtime==original->mtime)),
+              L"Объект назначения изменился. Копирование остановлено.");
+    }
+};
+Metadata attributes(Packet& p) {
+    Metadata a;
+    auto flags=p.number(); check(!(flags&~0x8000000fu));
+    if(flags&1) { a.sized=true; a.size=U(p.number())<<32; a.size|=p.number(); }
+    if(flags&2) { p.number(); p.number(); }
+    if(flags&4) a.mode=p.number()&0170000;
+    if(flags&8) { p.number(); a.mtime=p.number(); a.timed=true; }
+    if(flags&0x80000000u) for(auto n=p.number();n;--n) { p.text(); p.text(); }
+    return a;
+}
 struct Sftp : Pipes {
     using Pipes::Pipes;
     unsigned seq=0;
@@ -256,7 +293,11 @@ struct Sftp : Pipes {
     void init() {
         Packet p; send(p.byte(1).num(3)); p=read();
         check(p.get()==2 && p.number()==3,L"Сервер не поддерживает SFTP версии 3.");
-        while(p.pos<p.s.size()) { S key=p.text(), value=p.text(); if(key==posixRename && value=="1") replace=true; }
+        bool advertised=false;
+        while(p.pos<p.s.size()) {
+            S key=p.text(), value=p.text();
+            if(key==posixRename) { replace=!advertised && value=="1"; advertised=true; }
+        }
     }
     Packet request(unsigned type,const S& arg) {
         Packet p; p.byte(type).num(++seq).str(arg); return p;
@@ -267,47 +308,77 @@ struct Sftp : Pipes {
     void ok(Packet& p) {
         auto r=reply(p); check(r.s[0]==STATUS); check(r.number()==0,remote);
     }
-    static unsigned modeOf(Packet& r) {
-        if (r.s[0]==STATUS) { check(r.number()==2,remote); return 0; }
-        check(r.s[0]==ATTRS); auto flags=r.number(); check((flags&4)!=0,unsafePath);
-        if(flags&1) {r.number(); r.number();}
-        if(flags&2) {r.number(); r.number();}
-        unsigned mode=r.number()&0170000; check(mode!=0,unsafePath); return mode;
+    static Metadata statOf(Packet& r,bool missingOk) {
+        if(missingOk && r.s[0]==STATUS) { check(r.number()==2,remote); return {}; }
+        check(r.s[0]==ATTRS,remote); auto a=attributes(r); check(a.mode,unsafePath); return a;
     }
     unsigned type(const W& path,bool cleanup=false) {
         if(!cleanup) st.poll();
-        auto q=request(7,utf(path)); auto r=reply(q);return modeOf(r);
+        auto q=request(7,utf(path)); auto r=reply(q); return statOf(r,true).mode;
     }
     // Batch read-only metadata requests. Drain every response, including when
     // a parent fails validation, before attempting any write or cleanup.
-    unsigned verify(const W& dir,bool cleanup=false,const W* target=nullptr,const W* stage=nullptr) {
-        Packet batch;unsigned first=seq+1,count=0,mode=0,expected[12]{};
-        auto flush=[&]{
-            if(!count)return;
-            io(true,batch.s.data(),DWORD(batch.s.size()));
+    struct Batch {
+        static constexpr unsigned limit=12;
+        Sftp& ftp;
+        Packet data;
+        unsigned count=0;
+        bool full() const { return count==limit || data.s.size()>65536; }
+        void append(unsigned type,const W& path) {
+            auto q=ftp.request(type,utf(path));
+            data.num(unsigned(q.s.size())); data.s+=q.s; ++count;
+        }
+        std::vector<Packet> exchange() {
+            unsigned first=ftp.seq+1-count;
+            ftp.io(true,data.s.data(),DWORD(data.s.size()));
             std::vector<Packet> responses(count);
-            for(unsigned i=0;i<count;++i){auto r=read();r.pos=1;auto idx=r.number()-first;
-                check(idx<count&&responses[idx].s.empty());responses[idx]=std::move(r);}
-            for(unsigned i=0;i<count;++i){unsigned m=modeOf(responses[i]);
-                if(!expected[i])mode=m;
-                else check(m==expected[i],unsafePath);}
-            batch.s.clear();count=0;first=seq+1;
+            for(unsigned i=0;i<count;++i) {
+                auto r=ftp.read(); r.pos=1; auto idx=r.number()-first;
+                check(idx<count && responses[idx].s.empty()); responses[idx]=std::move(r);
+            }
+            data.s.clear(); count=0; return responses;
+        }
+    };
+    Metadata verify(const W& dir,bool cleanup=false,const W* target=nullptr,const W* stage=nullptr,U size=0) {
+        Batch batch{*this}; unsigned expected[Batch::limit]{};
+        Metadata result;
+        auto flush=[&]{
+            auto responses=batch.exchange();
+            for(size_t i=0;i<responses.size();++i) {
+                auto a=statOf(responses[i],!expected[i]);
+                if(!expected[i]) result=a;
+                else check(a.mode==expected[i] && (a.mode!=FILEMODE || (a.sized && a.size==size)),unsafePath);
+            }
         };
-        auto append=[&](const W& path,unsigned required=DIR){if(!cleanup)st.poll();if(count==12||batch.s.size()>65536)flush();
-            auto q=request(7,utf(path));batch.num(unsigned(q.s.size()));batch.s+=q.s;expected[count++]=required;};
+        auto append=[&](const W& path,unsigned required=DIR){
+            if(!cleanup) st.poll();
+            if(batch.full()) flush();
+            expected[batch.count]=required; batch.append(7,path);
+        };
         append(L"/");
         if(dir!=L"/")for(size_t i=1;;){auto end=dir.find(L'/',i);append(dir.substr(0,end));if(end==W::npos)break;i=end+1;}
         if(stage)append(*stage,FILEMODE);
         if(target)append(*target,0);
-        flush();return mode;
+        flush();return result;
     }
     void mkdir(const W& path) {
         auto p=request(14,utf(path)); ok(p.num(4).num(0700));
     }
-    void upload(HANDLE file,U size,const W& parent,const W& target,bool overwrite);
-    template<class Produce>
-    void uploadStream(const W& parent,const W& target,bool overwrite,Produce produce);
+    S openStage(const S& tmp) {
+        st.poll();
+        auto open=request(3,tmp); // WRITE | CREAT | EXCL, owner-only
+        auto r=reply(open.num(2|8|32).num(4).num(0600));
+        check(r.s[0]==102,L"Не удалось создать временный файл SFTP.");
+        S h=r.text(); check(h.size()<=256); return h;
+    }
+    void upload(HANDLE file,U size,const W& parent,const W& target,const Metadata* original);
+    template<class Produce,class Validate>
+    void uploadStream(const W& parent,const W& target,bool overwrite,Produce produce,Validate beforePublish);
 };
+Metadata inspect(Sftp& ftp,const W& path,bool missingOk=false) {
+    ftp.st.poll(); auto q=ftp.request(7,utf(path)); auto r=ftp.reply(q);
+    return Sftp::statOf(r,missingOk);
+}
 W tempName() {
     HCRYPTPROV prov=0;
     check(CryptAcquireContextW(&prov,nullptr,nullptr,PROV_RSA_FULL,CRYPT_VERIFYCONTEXT|CRYPT_SILENT)!=0,startup);
@@ -317,8 +388,8 @@ W tempName() {
     return name+L".part";
 }
 W join(const W& parent,const W& name) { return parent==L"/" ? parent+name : parent+L"/"+name; }
-void Sftp::upload(HANDLE file,U size,const W& parent,const W& target,bool overwrite) {
-    uploadStream(parent,target,overwrite,[&](auto emit){
+void Sftp::upload(HANDLE file,U size,const W& parent,const W& target,const Metadata* original) {
+    uploadStream(parent,target,original!=nullptr,[&](auto emit){
         S data(32768,0);
         for(U offset=0;offset<size;) {
             st.poll();
@@ -326,15 +397,21 @@ void Sftp::upload(HANDLE file,U size,const W& parent,const W& target,bool overwr
             check(ReadFile(file,data.data(),want,&got,nullptr) && got==want,local);
             emit(offset,data.data(),got); offset+=got;
         }
+    },[&](const W& stage){
+        if(original) {
+            st.beforeReplace();
+            verify(parent,false,nullptr,&stage,size);
+            // A pipelined LSTAT could run before the stage check. Only a
+            // replacement needs a separate final read of the approved file.
+            inspect(*this,target).require(original);
+        } else verify(parent,false,&target,&stage,size).require(nullptr);
     });
 }
-template<class Produce>
-void Sftp::uploadStream(const W& parent,const W& target,bool overwrite,Produce produce) {
+template<class Produce,class Validate>
+void Sftp::uploadStream(const W& parent,const W& target,bool overwrite,Produce produce,Validate beforePublish) {
+    check(!overwrite || replace,unsafePath);
     W stage=join(parent,tempName()); S tmp=utf(stage);
-    auto open=request(3,tmp); // WRITE | CREAT | EXCL, owner-only
-    auto r=reply(open.num(2|8|32).num(4).num(0600));
-    check(r.s[0]==102,L"Не удалось создать временный файл SFTP.");
-    S h=r.text(); check(h.size()<=256);
+    S h=openStage(tmp);
     std::map<unsigned,DWORD> inflight;
     bool closed=false, aligned=true;
     auto ack=[&] {
@@ -352,7 +429,7 @@ void Sftp::uploadStream(const W& parent,const W& target,bool overwrite,Produce p
         });
         while(!inflight.empty()) ack();
         auto close=request(4,h); closed=true; ok(close);
-        check(verify(parent,false,&target,&stage)==(overwrite?FILEMODE:0u),unsafePath);
+        beforePublish(stage);
         st.poll();
         if(overwrite) { auto p=request(200,posixRename); ok(p.str(tmp).str(utf(target))); }
         else { auto p=request(18,tmp); ok(p.str(utf(target))); }
@@ -437,9 +514,13 @@ struct ReadAhead {
         }
     }
 };
+W remoteFolder(Sftp& ftp,const W& path);
 int run(State& st,Args argv,int argc,Args env,int envc,Args paths,int count,const wchar_t* dest) {
-    check(paths && count>0 && dest && *dest==L'/',bad);
+    check(paths && count>0 && dest && *dest,bad);
     W base=dest;
+    bool home=base==L"~" || base.rfind(L"~/",0)==0;
+    if(home) base=base.size()==1 ? L"/" : base.substr(1);
+    check(base.front()==L'/' && base.rfind(L"//",0)!=0,bad);
     while(base.size()>1 && base.back()==L'/') base.pop_back();
     check(base.find(L'\\')==W::npos && base.size()<32768,bad);
     for(size_t i=1;i<base.size();) {
@@ -478,7 +559,9 @@ int run(State& st,Args argv,int argc,Args env,int envc,Args paths,int count,cons
     }
     if(entries.empty()) return 3;
     { std::lock_guard<std::mutex> l(st.mu); st.total=total; st.files=files; }
-    Sftp ftp(st); ftp.start(argv,argc,env,envc); ftp.init(); ftp.verify(base);
+    Sftp ftp(st); ftp.start(argv,argc,env,envc); ftp.init();
+    if(home) base=remoteFolder(ftp,dest);
+    ftp.verify(base);
     ReadAhead hints(entries);
     for(auto& e:entries) {
         st.poll();
@@ -486,9 +569,10 @@ int run(State& st,Args argv,int argc,Args env,int envc,Args paths,int count,cons
         if(parent.empty()) continue;
         W name=e.path.filename().native(),target=join(parent,name);
         { std::lock_guard<std::mutex> l(st.mu); st.name=name; }
-        unsigned mode=ftp.verify(parent,false,&target);
+        auto prior=ftp.verify(parent,false,&target);
+        unsigned mode=prior.mode;
         if(mode==LINK) { partial=true; continue; }
-        bool overwrite=false;
+        const Metadata* original=nullptr;
         if(mode && !(mode==DIR && e.dir)) {
             int answer=st.ask(target);
             if(answer==1) { partial=true; continue; }
@@ -501,10 +585,11 @@ int run(State& st,Args argv,int argc,Args env,int envc,Args paths,int count,cons
                 }
                 mode=0;
             } else {
-                check(answer==2 && !e.dir && mode==FILEMODE && ftp.replace,L"Безопасная замена недоступна: нужен обычный файл и расширение posix-rename.");
-                overwrite=true;
+                check(answer==2 && !e.dir && prior.regular() && ftp.replace,
+                      L"Безопасная замена недоступна: нужен обычный файл с размером и временем изменения и расширение posix-rename.");
+                original=&prior;
             }
-            ftp.verify(parent);
+            ftp.verify(parent,false,&target).require(original);
         }
         if(e.dir) {
             if(!mode) ftp.mkdir(target);
@@ -517,7 +602,7 @@ int run(State& st,Args argv,int argc,Args env,int envc,Args paths,int count,cons
         check(f && GetFileType(f.h)==FILE_TYPE_DISK && GetFileInformationByHandle(f.h,&info) &&
               !(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) &&
               ((U(info.nFileSizeHigh)<<32)|info.nFileSizeLow)==e.size,local);
-        ftp.upload(f.h,e.size,parent,target,overwrite);
+        ftp.upload(f.h,e.size,parent,target,original);
         std::lock_guard<std::mutex> l(st.mu); ++st.done;
     }
     return partial?3:0;
@@ -545,8 +630,8 @@ static int monitored(Work work,void* ctx,ProgressFn progress,
         for(;;) {
             try {
                 std::unique_lock<std::mutex> lock(st.mu);
-                st.cv.wait_for(lock,std::chrono::milliseconds(80),[&]{return st.finished || (!st.stop && !st.question.empty());});
-                bool finished=st.finished;
+                st.cv.wait_for(lock,std::chrono::milliseconds(80),[&]{return st.finished || (!st.stop && (st.checkpoint || !st.question.empty()));});
+                bool finished=st.finished,checkpoint=st.checkpoint;
                 if(!st.stop) {
                     W name=st.name, q=st.question;
                     U bytes=st.bytes,total=st.total; int done=st.done,files=st.files;
@@ -560,7 +645,9 @@ static int monitored(Work work,void* ctx,ProgressFn progress,
                     if(finished) break;
                     timeout=GetTickCount64()>st.activity.load()+120000;
                     if(!keep || timeout) st.stop=true;
-                    else if(!q.empty()) {
+                    else if(checkpoint) {
+                        lock.lock(); st.checkpoint=false; st.cv.notify_one();
+                    } else if(!q.empty()) {
                         int answer=conflict?conflict(ctx,q.c_str()):0;
                         lock.lock(); st.answer=answer; st.question.clear(); st.activity=GetTickCount64(); st.cv.notify_one();
                     }

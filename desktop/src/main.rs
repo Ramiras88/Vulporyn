@@ -118,6 +118,18 @@ extern "C" fn mark(p: &mut Tab, x: i32, y: i32, extend: bool) {
         p.pty.select(x as usize, y as usize, extend)
     }
 }
+// Borrowed until the next selection/directory_hint on this tab or tab close.
+#[no_mangle]
+extern "C" fn directory_hint(p: &mut Tab, remote: bool) -> *const u16 {
+    p.copy = p
+        .pty
+        .directory_hint(remote)
+        .unwrap_or_default()
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    p.copy.as_ptr()
+}
 #[no_mangle]
 extern "C" fn selection(p: &mut Tab) -> *const u16 {
     p.copy = p

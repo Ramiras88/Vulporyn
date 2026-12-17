@@ -134,10 +134,14 @@ class UploadApp(App):
         wait(finished, 'upload did not finish', 90)
 
     def close(self):
+        # PTY disconnect can precede release of the fixture's working directory.
+        clients = psutil.Process(self.p.pid).children(recursive=True) if self.p.poll() is None else []
         for dlg in windows(self.p.pid, UPLOAD):
             g.PostMessage(dlg, wc.WM_CLOSE, 0, 0)
         super().close()
         self.p.wait(5)
+        _, live = psutil.wait_procs(clients, timeout=5)
+        assert not live, live
 
 
 def button(dialog, prefixes):
@@ -232,7 +236,19 @@ def run(exe, f):
         for choice in [313,312]:
             dialog=app.start([conflict]);wait(lambda:g.IsWindowVisible(g.GetDlgItem(dialog,choice)),'conflict')
             if choice==313:capture(dialog,'upload-conflict')
-            g.PostMessage(g.GetDlgItem(dialog,choice),wc.BM_CLICK,0,0);app.finish(dialog)
+            g.PostMessage(g.GetDlgItem(dialog,choice),wc.BM_CLICK,0,0)
+            if choice==312:
+                for reply in (wc.IDNO, wc.IDYES):
+                    confirm=wait(lambda:windows(app.p.pid,'#32770'),'replace confirmation')[0]
+                    assert g.GetWindowText(confirm)=='Подтвердите замену'
+                    assert (f.target/'big.bin').read_bytes()==(src/'big.bin').read_bytes()
+                    g.PostMessage(confirm,wc.WM_COMMAND,reply,0)
+                    wait(lambda:not g.IsWindow(confirm),'replacement confirmation not dismissed')
+                    if reply==wc.IDNO:
+                        wait(lambda:g.IsWindowEnabled(dialog),'choice not restored')
+                        assert (f.target/'big.bin').read_bytes()==(src/'big.bin').read_bytes()
+                        g.PostMessage(g.GetDlgItem(dialog,choice),wc.BM_CLICK,0,0)
+            app.finish(dialog)
             if choice==313:
                 assert (f.target/'big (2).bin').read_bytes()==conflict.read_bytes()
                 assert (f.target/'big.bin').read_bytes()==(src/'big.bin').read_bytes()
@@ -248,7 +264,7 @@ def run(exe, f):
 if __name__ == '__main__':
     if not __debug__:
         raise SystemExit('Run without -O')
-    default = Path(__file__).parent / 'target/framefix/release/vulporyn.exe'
+    default = Path(__file__).parent / 'target/win39/release/vulporyn.exe'
     binary = Path(sys.argv[1] if len(sys.argv) > 1 else default).resolve(strict=True)
     with fixture() as server:
         run(binary, server)

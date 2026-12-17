@@ -260,6 +260,7 @@ extern "C" {
         paths: *const *const u16,
         count: i32,
         guard: RawHandle,
+        hint: *const u16,
     );
 }
 #[no_mangle]
@@ -371,6 +372,7 @@ unsafe fn prepare_transfer(
             g.as_raw_handle(),
         );
     }
+    let hint = wide((*tab).pty.directory_hint(true).unwrap_or_default());
     upload_show(
         owner,
         endpoint.as_ptr(),
@@ -383,6 +385,7 @@ unsafe fn prepare_transfer(
         guard
             .as_ref()
             .map_or(std::ptr::null_mut(), |g| g.as_raw_handle()),
+        hint.as_ptr(),
     );
     true
 }

@@ -10,7 +10,8 @@ static HWND source,destination;
 bool files_area(HWND w,const Tab* t,RECT* r){GetWindowRect(w,r);r->top+=30;int x=(r->left+r->right)/2;if(t->side)r->left=x;else r->right=x;return true;}
 const Tab* files_hit(HWND w,POINT p,bool activate){RECT r;GetWindowRect(w,&r);if(!PtInRect(&r,p))return nullptr;if(activate)activated=true;return &tabs14[p.x>(r.left+r.right)/2];}
 bool files_resolve(const Tab*,FilesTarget&){return false;}
-extern "C" int remote_run(const wchar_t* const*,int,const wchar_t* const*,int,const wchar_t* const*,int,const wchar_t* const*,int,const wchar_t* const*,int,const wchar_t*,void* ctx,bool(*)(void*,U64,U64,int,int,const wchar_t*),bool(*entry)(void*,const wchar_t*,U64,int),wchar_t*,int){
+extern "C" int remote_checked(const wchar_t* const*,int,const wchar_t* const*,int,const wchar_t* const*,int,const wchar_t* const*,int,const wchar_t* const*,int,const wchar_t*,void* ctx,bool(*)(void*,U64,U64,int,int,const wchar_t*),bool(*entry)(void*,const wchar_t*,U64,int),wchar_t*,int,bool,Resolver,const int* kinds){
+    assert(!kinds); // Only directory reads; all three transfers are declined.
     assert(entry);entry(ctx,L"/data",0,3);entry(ctx,L"folder",0,1);entry(ctx,L"sample",5,0);return 0;
 }
 void pump(){MSG msg;while(PeekMessage(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessage(&msg);}}
@@ -25,6 +26,7 @@ int main(){
     ListView_SetItemState(left->list(0),1,LVIS_SELECTED,LVIS_SELECTED);
     auto drag=[&](HWND target,int x,int y,const wchar_t* expected,bool tab){
         SetActiveWindow(source);NMHDR ev{left->list(0),402,UINT(LVN_BEGINDRAG)};SendMessage(source,WM_NOTIFY,402,(LPARAM)&ev);assert(left->drag);
+        assert(left->held.kinds==std::vector<int>{0});
         POINT pt{x,y};ClientToScreen(target,&pt);ScreenToClient(source,&pt);auto lp=MAKELPARAM(pt.x,pt.y);
         POINT checkpt{x,y};ClientToScreen(target,&checkpt);printf("target %p hit %p root %p main %p dest %p x %d y %d\n",target,WindowFromPoint(checkpt),GetAncestor(WindowFromPoint(checkpt),GA_ROOT),main,destination,x,y);fflush(stdout);SendMessage(source,WM_MOUSEMOVE,MK_LBUTTON,lp);assert(left->tip && IsWindowVisible(left->tip));assert(text(left->tip).find(expected)!=Str::npos);
         if(tab){left->since=GetTickCount64()-600;left->tick();assert(activated);}

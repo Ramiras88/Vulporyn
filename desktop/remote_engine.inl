@@ -1,7 +1,10 @@
 // Included by upload.cpp. Use the same pinned SSH processes, job and watchdog.
 #include <memory>
+#include <set>
+#include <type_traits>
 namespace {
 using EntryFn=bool(*)(void*,const wchar_t*,U,int);
+using ResolveFn=int(*)(void*,const wchar_t*,int,int,U,U,bool);
 W decodeName(const S& s) {
     check(!s.empty() && s.size()<65536 && s.find('\0')==S::npos);
     W w(s.size(),0);
@@ -25,34 +28,35 @@ W absoluteRemote(W path) {
 }
 // Do not even query a child until its parent passed LSTAT. v3 cannot pin
 // directories against concurrent substitutions between separate requests.
-void directories(Sftp& ftp,const W& path) {
+bool directories(Sftp& ftp,const W& path,size_t requiredPrefix=W::npos) {
     check(ftp.type(L"/")==DIR,unsafePath);
     if(path!=L"/") for(size_t start=1;;) {
         auto end=path.find(L'/',start);
-        check(ftp.type(path.substr(0,end))==DIR,unsafePath);
+        auto part=path.substr(0,end);
+        auto mode=ftp.type(part);
+        if(!mode && part.size()>requiredPrefix) return false;
+        check(mode==DIR,unsafePath);
         if(end==W::npos) break;
         start=end+1;
     }
+    return true;
 }
-struct Metadata { unsigned mode=0; U size=0; bool sized=false; };
-Metadata attributes(Packet& p) {
-    Metadata a;
-    auto flags=p.number(); check(!(flags&~0x8000000fu));
-    if(flags&1) { a.sized=true; a.size=U(p.number())<<32; a.size|=p.number(); }
-    if(flags&2) { p.number(); p.number(); }
-    if(flags&4) a.mode=p.number()&0170000;
-    if(flags&8) { p.number(); p.number(); }
-    if(flags&0x80000000u) for(auto n=p.number();n;--n) { p.text(); p.text(); }
-    return a;
-}
-Metadata inspect(Sftp& ftp,const W& path) {
-    ftp.st.poll(); auto q=ftp.request(7,utf(path)); auto r=ftp.reply(q);
-    check(r.s[0]==ATTRS,remote); auto a=attributes(r); check(a.mode,unsafePath); return a;
-}
-W homeDirectory(Sftp& ftp) {
-    auto q=ftp.request(16,"."); auto r=ftp.reply(q);
+W canonicalReply(Packet& r) {
     check(r.s[0]==104 && r.number()==1,remote);
     auto path=absoluteRemote(decodeName(r.text())); r.text(); attributes(r); return path;
+}
+W canonicalPath(Sftp& ftp,const W& name) {
+    ftp.st.poll(); auto q=ftp.request(16,utf(name)); auto r=ftp.reply(q);
+    return canonicalReply(r);
+}
+// Only REALPATH(".") supplies the SFTP home. Never resolve a user-provided
+// suffix through REALPATH: LSTAT must still see every symlink in that path.
+W remoteFolder(Sftp& ftp,const W& path) {
+    if(path==L"~" || path==L"~/")return canonicalPath(ftp,L".");
+    if(path.rfind(L"~/",0)!=0)return absoluteRemote(path);
+    check(path[2]!=L'/',unsafePath);
+    W suffix=absoluteRemote(path.substr(1));
+    return absoluteRemote(join(canonicalPath(ftp,L"."),suffix.substr(1)));
 }
 S getHandle(Packet r) {
     check(r.s[0]==102,remote); auto h=r.text(); check(h.size()<=256); return h;
@@ -81,13 +85,14 @@ W parentOf(const W& path) { return path.substr(0,std::max<size_t>(1,path.rfind(L
 // A response can arrive out of order or be shorter than requested. Pass its
 // actual offset to the sink and retry only the unfilled suffix of that range.
 template<class Emit>
-void receive(Sftp& ftp,const W& path,U size,Emit emit) {
+void receive(Sftp& ftp,const W& path,const Metadata& expected,Emit emit) {
+    U size=expected.size;
     directories(ftp,parentOf(path));
-    check(ftp.type(path)==FILEMODE,unsafePath);
+    inspect(ftp,path).verifySource(expected);
     auto open=ftp.request(3,utf(path)); auto h=getHandle(ftp.reply(open.num(1).num(0)));
     auto validate=[&]{
         auto q=ftp.request(8,h); auto r=ftp.reply(q); check(r.s[0]==ATTRS,remote);
-        auto a=attributes(r); check(a.mode==FILEMODE && a.sized && a.size==size,unsafePath);
+        attributes(r).verifySource(expected);
     };
     validate();
     struct Range { U offset; unsigned length; };
@@ -149,6 +154,8 @@ struct Parents {
     }
 };
 struct LocalSink {
+    using Order=Less;
+    size_t units(const W& name) { return name.size(); }
     W base;
     explicit LocalSink(const W& dest) {
         fs::path p(dest); p.make_preferred();
@@ -158,102 +165,317 @@ struct LocalSink {
     W child(const W& parent,const W& name) {
         check(windowsName(name),unsafePath); return (fs::path(parent)/name).native();
     }
-    bool put(Sftp& from,const W& source,U size,bool dir,const W& parent,const W& target) {
+    bool canReplace() const { return true; }
+    Metadata lookup(const W& parent,const W& target) {
         Parents guard(parent);
-        auto attr=GetFileAttributesW(target.c_str());
-        if(attr!=INVALID_FILE_ATTRIBUTES)
-            return dir && (attr&FILE_ATTRIBUTE_DIRECTORY) && !(attr&FILE_ATTRIBUTE_REPARSE_POINT);
-        check(GetLastError()==ERROR_FILE_NOT_FOUND,diskError);
-        if(dir) { check(CreateDirectoryW(target.c_str(),nullptr)!=0,diskError); return true; }
+        Handle f(CreateFileW(target.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+            nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
+        if(!f) { check(GetLastError()==ERROR_FILE_NOT_FOUND,diskError); return {}; }
+        BY_HANDLE_FILE_INFORMATION info{};
+        check(GetFileInformationByHandle(f.h,&info)!=0,diskError);
+        if(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) return {LINK};
+        // Never authorize an 8.3 or case alias as if it were the shown name.
+        W canonical(target.size()+1,0);
+        DWORD n=GetFinalPathNameByHandleW(f.h,canonical.data(),DWORD(canonical.size()),VOLUME_NAME_NONE);
+        if(!n || n>=canonical.size()) return {LINK};
+        canonical.resize(n);
+        if(fs::path(canonical).filename()!=fs::path(target).filename()) return {LINK};
+        bool dir=bool(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY);
+        if(!dir && (GetFileType(f.h)!=FILE_TYPE_DISK || info.nNumberOfLinks!=1)) return {LINK};
+        return {dir?DIR:FILEMODE,(U(info.nFileSizeHigh)<<32)|info.nFileSizeLow,
+            (U(info.ftLastWriteTime.dwHighDateTime)<<32)|info.ftLastWriteTime.dwLowDateTime,true,true,
+            (U(info.nFileIndexHigh)<<32)|info.nFileIndexLow,info.dwVolumeSerialNumber};
+    }
+    void put(Sftp& from,const W& source,const Metadata& incoming,const W& parent,const W& target,const Metadata* original) {
+        Parents guard(parent);
+        lookup(parent,target).require(original);
+        if(incoming.mode==DIR) { check(CreateDirectoryW(target.c_str(),nullptr)!=0,diskError); return; }
         auto tmp=child(parent,tempName());
         Handle file(CreateFileW(tmp.c_str(),GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
         check(bool(file),diskError);
         try {
-            receive(from,source,size,[&](U offset,const char* data,unsigned n){
+            receive(from,source,incoming,[&](U offset,const char* data,unsigned n){
                 LARGE_INTEGER pos; pos.QuadPart=LONGLONG(offset); DWORD written=0;
                 check(SetFilePointerEx(file.h,pos,nullptr,FILE_BEGIN) && WriteFile(file.h,data,n,&written,nullptr) && written==n,diskError);
                 std::lock_guard<std::mutex> l(from.st.mu); from.st.bytes+=n;
             });
-            // Rename this handle only, never replace an existing target.
+            // The exclusive handle identifies the exact stage, even for cleanup.
+            LARGE_INTEGER actual{};
+            check(GetFileSizeEx(file.h,&actual) && U(actual.QuadPart)==incoming.size,diskError);
+            if(original) check(FlushFileBuffers(file.h)!=0,diskError);
             check(target.size()<32768,unsafePath);
             DWORD bytes=DWORD(target.size()*sizeof(wchar_t));
             std::vector<BYTE> buffer(sizeof(FILE_RENAME_INFO)+bytes);
             auto info=reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
-            info->ReplaceIfExists=FALSE; info->FileNameLength=bytes;
+            info->ReplaceIfExists=original!=nullptr; info->FileNameLength=bytes;
             memcpy(info->FileName,target.c_str(),bytes);
+            if(original) {
+                from.st.beforeReplace();
+                lookup(parent,target).require(original);
+            }
             from.st.poll();
             check(SetFileInformationByHandle(file.h,FileRenameInfo,info,DWORD(buffer.size()))!=0,diskError);
         } catch(...) {
             FILE_DISPOSITION_INFO discard{TRUE};
             SetFileInformationByHandle(file.h,FileDispositionInfo,&discard,sizeof(discard)); throw;
         }
-        return true;
     }
 };
 
+constexpr auto overlap=L"Пути источника и назначения пересекаются.";
 struct RelaySink {
+    using Order=std::less<W>;
+    size_t units(const W& name) { return utf(name).size(); }
     W base;
     Sftp& to;
+    bool checkAliases;
     W child(const W& parent,const W& name) { return join(parent,name); }
-    bool put(Sftp& from,const W& source,U size,bool dir,const W& parent,const W& target) {
+    bool canReplace() const { return to.replace; }
+    // Unknown host aliases: test the destination namespace once for the
+    // entire selection, after validating every selected kind. No payload or
+    // user-chosen name is written. Only SSH_FX_NO_SUCH_FILE means absent.
+    bool sharesBase(Sftp& from,size_t requiredPrefix) {
+        // A deeper destination on an independent server need not exist on
+        // the source. Never accept a missing selected root or a symlink.
+        if(!directories(from,base,requiredPrefix)) return false;
+        directories(to,base);
+        W marker=join(base,tempName());
+        S tmp=utf(marker),h=to.openStage(tmp);
+        bool visible=false;
+        Metadata initial{FILEMODE,0,0,true}; // EXCL created an empty file
+        auto remove=[&]{
+            // Cleanup must work on cancellation, but never through a link
+            // or after an observable substitution of the empty marker.
+            check(initial.mode==FILEMODE && initial.sized && !initial.size,unsafePath);
+            to.verify(base,true,&marker).verifySource(initial);
+            auto p=to.request(13,tmp); to.ok(p);
+        };
+        try {
+            auto close=to.request(4,h); to.ok(close);
+            initial=to.verify(base,false,&marker);
+            check(initial.regular() && !initial.size,unsafePath);
+            visible=from.type(marker)!=0;
+        } catch(...) {
+            try { remove(); } catch(...) {}
+            throw;
+        }
+        remove(); // No result is usable if validation or cleanup fails.
+        return visible;
+    }
+    Metadata lookup(const W& parent,const W& target) {
         directories(to,parent);
-        unsigned mode=to.type(target);
-        if(mode) return dir && mode==DIR;
-        if(dir) { to.mkdir(target); check(to.type(target)==DIR,unsafePath); }
-        else to.uploadStream(parent,target,false,[&](auto emit){ receive(from,source,size,emit); });
-        return true;
+        auto existing=inspect(to,target,true);
+        if(checkAliases && (existing.mode==DIR || existing.mode==FILEMODE) &&
+           canonicalPath(to,target)!=target) return {LINK};
+        return existing;
+    }
+    void put(Sftp& from,const W& source,const Metadata& incoming,const W& parent,const W& target,const Metadata* original) {
+        lookup(parent,target).require(original);
+        if(incoming.mode==DIR) { to.mkdir(target); check(to.type(target)==DIR,unsafePath); return; }
+        to.uploadStream(parent,target,original!=nullptr,[&](auto emit){
+            receive(from,source,incoming,emit);
+        },[&](const W& stage){
+            // v3 exposes no stable inode or compare-and-swap operation. Check
+            // everything it does expose after CLOSE, just before publication.
+            if(original) {
+                from.st.beforeReplace();
+                // A subtree may be shared even when its parent is not.
+                // Check the actual closed stage through the source session
+                // for equal paths only, before the final receiver checks.
+                if(CompareStringOrdinal(source.c_str(),-1,target.c_str(),-1,TRUE)==CSTR_EQUAL) {
+                    W dir=parentOf(source),probe=join(dir,stage.substr(stage.rfind(L'/')+1));
+                    check(!from.verify(dir,false,&probe).mode,overlap);
+                }
+                lookup(parent,target).require(original);
+            }
+            // REALPATH is a separate round trip, not a validation of the
+            // previous LSTAT. Keep the final destination LSTAT last.
+            directories(to,parent);
+            auto written=inspect(to,stage);
+            check(written.mode==FILEMODE && written.sized && written.size==incoming.size,unsafePath);
+            inspect(to,target,true).require(original);
+        });
     }
 };
 
-// Snapshot names before creating anything: a relay may point back into its
-// source tree. No file contents are buffered here.
+// Only the target changes: children continue to read their original source paths.
 template<class Sink>
-int copyTree(Sftp& from,Args paths,int count,Sink& sink) {
-    struct Item { W source,name,target; size_t parent; bool dir; U size; };
+W spareName(State& st,Sink& sink,const W& parent,const W& name,bool dir,std::set<W,typename Sink::Order>& reserved) {
+    auto dot=dir?W::npos:name.rfind(L'.');
+    if(name.find_first_not_of(L'.')>=dot) dot=W::npos;
+    W stem=name.substr(0,dot),ext=dot==W::npos?L"":name.substr(dot);
+    for(int i=1;i<=20000;++i) {
+        st.poll();
+        W suffix=L" ("+std::to_wstring(i)+L")"+ext;
+        auto bytes=sink.units(suffix);
+        while(!stem.empty() && sink.units(stem)+bytes>255) {
+            if(IS_LOW_SURROGATE(stem.back())) stem.pop_back();
+            stem.pop_back();
+        }
+        check(!stem.empty(),unsafePath);
+        W candidate=stem+suffix;
+        if(reserved.count(candidate)) continue;
+        W target=sink.child(parent,candidate);
+        check(target.size()<32768,unsafePath);
+        if(!sink.lookup(parent,target).mode) { reserved.insert(candidate); return target; }
+    }
+    throw L"Нет свободного имени для копии.";
+}
+
+// Plan before publishing anything: a relay may point back into its source
+// tree. Any empty alias probe is removed before enumerating children.
+template<class Sink>
+int copyTree(Sftp& from,Args paths,int count,Sink& sink,void* ctx,ResolveFn resolve,bool sameEndpoint,
+             const int* expectedKinds) {
+    struct Item {
+        W source,name,target;
+        size_t parent;
+        Metadata incoming;
+        bool merged=false;
+        std::unique_ptr<Metadata> original;
+    };
     std::vector<Item> items;
-    auto& st=from.st; bool partial=false; U total=0; int files=0;
+    auto& st=from.st; bool partial=false,prompted=false; U total=0; int files=0;
+    // Breadth-first enumeration reserves all siblings before the first prompt.
+    std::map<size_t,std::set<W,typename Sink::Order>> reserved;
     size_t nameBudget=64*1024*1024; // UTF-16 units, independent of file sizes
     auto add=[&](const W& path,const W& name,size_t parent,Metadata a){
-        check(path.size()<32768 && items.size()<1000000,unsafePath);
+        check(path.size()<32768 && items.size()<1000000 && name.size()<=nameBudget,unsafePath);
+        nameBudget-=name.size();
+        check(reserved[parent].insert(name).second,L"Повторяющееся имя в списке копирования.");
         if(a.mode!=FILEMODE && a.mode!=DIR) { partial=true; return; }
         // Validate the entire destination namespace before making any changes.
         W target=sink.child(parent==root?sink.base:items[parent].target,name);
         size_t cost=path.size()+name.size()+target.size();
         check(target.size()<32768 && cost<=nameBudget,unsafePath); nameBudget-=cost;
-        if(a.mode==FILEMODE) {
-            check(a.sized && a.size<=LLONG_MAX && a.size<=ULLONG_MAX-total);
-            total+=a.size; ++files;
-        }
-        items.push_back({path,name,std::move(target),parent,a.mode==DIR,a.size});
+        if(a.mode==FILEMODE) check(a.sized && a.size<=LLONG_MAX);
+        items.push_back({path,name,std::move(target),parent,a});
     };
-    for(int i=0;i<count;++i) {
-        check(paths && paths[i],bad); W path=absoluteRemote(paths[i]); check(path!=L"/",bad);
-        directories(from,parentOf(path));
-        add(path,path.substr(path.rfind(L'/')+1),root,inspect(from,path));
+    // Include a separator in each comparison; /src-old is not under /src.
+    // Protect every selected branch, even if its own decision will be skip.
+    std::set<W,Less> protectedNames;
+    {
+        std::set<W> roots;
+        auto base=join(sink.base,L"");
+        auto under=[](const W& path,const W& parent) {
+            return path.size()>=parent.size() &&
+                CompareStringOrdinal(path.data(),int(parent.size()),parent.data(),int(parent.size()),TRUE)==CSTR_EQUAL;
+        };
+        for(int i=0;i<count;++i) {
+            check(paths && paths[i],bad); W path=absoluteRemote(paths[i]); check(path!=L"/",bad);
+            W key=path+L"/";
+            check(roots.insert(key).second,overlap);
+
+            directories(from,parentOf(path));
+            auto source=inspect(from,path);
+            if(expectedKinds) check(source.kind()==expectedKinds[i],
+                L"Тип выбранного объекта изменился. Обновите список и выберите файлы заново.");
+            add(path,path.substr(path.rfind(L'/')+1),root,source);
+        }
+        const W* previous=nullptr;
+        for(const auto& key:roots) {
+            check(!previous || key.compare(0,previous->size(),*previous)!=0,overlap);
+            previous=&key;
+        }
+        if constexpr(std::is_same_v<Sink,RelaySink>) {
+            // Validate both ends of the comparison even when the SSH
+            // arguments differ. Only selected roots, not every descendant.
+            Sftp::Batch batch{from};
+            for(size_t i=0;i<items.size();) {
+                st.poll();
+                while(!batch.full() && i+batch.count<items.size()) batch.append(16,items[i+batch.count].source);
+                for(auto& reply:batch.exchange()) check(canonicalReply(reply)==items[i++].source,unsafePath);
+            }
+            check(canonicalPath(sink.to,sink.base)==sink.base,unsafePath);
+            size_t ancestor=W::npos;
+            for(const auto& key:roots) {
+                if(under(base,key)) ancestor=key.size()-1;
+                else if(under(key,base))
+                    protectedNames.insert(key.substr(base.size(),key.find(L'/',base.size())-base.size()));
+            }
+            bool inside=ancestor!=W::npos;
+            bool risk=inside || std::any_of(items.begin(),items.end(),[&](const Item& i){return protectedNames.count(i.name);});
+            if(sameEndpoint || (risk && sink.sharesBase(from,ancestor))) check(!inside,overlap);
+            else protectedNames.clear();
+        }
+        reserved[root].insert(protectedNames.begin(),protectedNames.end());
     }
-    for(size_t i=0;i<items.size();++i) if(items[i].dir) {
-        W path=items[i].source;
-        directories(from,path);
-        enumerateRemote(from,path,[&](const W& name,Metadata a){ add(join(path,name),name,i,a); });
+    // Finish every decision before creating even the first free sibling. Children
+    // of newly planned directories cannot have existing destinations.
+    for(size_t i=0;i<items.size();++i) {
+        st.poll(); auto& item=items[i];
+        if(item.parent==root || items[item.parent].merged) {
+            const W& parent=item.parent==root?sink.base:items[item.parent].target;
+            auto prior=sink.lookup(parent,item.target);
+            bool protectedPath=item.parent==root && protectedNames.count(item.name);
+            check(!protectedPath || prior.mode,overlap);
+            if(prior.mode) {
+                bool merge=item.incoming.mode==DIR && prior.mode==DIR;
+                bool replace=!protectedPath && item.incoming.mode==FILEMODE && prior.regular() && sink.canReplace();
+                int action=merge?3:1; // remote_run: conservative legacy policy
+                if(resolve) {
+                    std::lock_guard<std::mutex> guard(st.callbacks);
+                    st.poll();
+                    prompted=true;
+                    action=resolve(ctx,item.target.c_str(),item.incoming.kind(),prior.kind(),
+                                   item.incoming.mode==FILEMODE?item.incoming.size:0,
+                                   prior.mode==FILEMODE?prior.size:0,replace);
+                    st.poll();
+                }
+                if(!action) throw Cancel{};
+                if(action==1) { item.target.clear(); partial=true; continue; }
+                if(action==2) {
+                    item.target=spareName(st,sink,parent,item.name,item.incoming.mode==DIR,reserved[item.parent]);
+                } else {
+                    check(!protectedPath,overlap);
+                    check((action==3 && merge) || (action==4 && replace),
+                          L"Для этих объектов безопасная замена или объединение недоступны.");
+                    item.merged=merge;
+                    item.original=std::make_unique<Metadata>(prior);
+                    if(merge && resolve) sink.lookup(parent,item.target).require(item.original.get());
+                }
+            }
+        }
+        if(item.incoming.mode==DIR) {
+            W path=item.source; // add() may reallocate items
+            directories(from,path);
+            enumerateRemote(from,path,[&](const W& name,Metadata a){ add(join(path,name),name,i,a); });
+        } else {
+            check(item.incoming.size<=ULLONG_MAX-total); total+=item.incoming.size; ++files;
+        }
+    }
+    // A user prompt may outlive either tree. Refresh the plan before the
+    // first write, then validate each source/target at the point of use too.
+    if(prompted) for(const auto& item:items) {
+        if(item.target.empty()) continue;
+        directories(from,parentOf(item.source));
+        inspect(from,item.source).verifySource(item.incoming);
+        if(item.parent==root || items[item.parent].merged) {
+            auto current=sink.lookup(item.parent==root?sink.base:items[item.parent].target,item.target);
+            current.require(item.original.get());
+        }
     }
     { std::lock_guard<std::mutex> l(st.mu); st.total=total; st.files=files; }
     for(auto& item:items) {
         st.poll(); const W& parent=item.parent==root?sink.base:items[item.parent].target;
-        if(parent.empty()) { item.target.clear(); continue; }
+        if(item.target.empty() || item.merged) continue;
         { std::lock_guard<std::mutex> l(st.mu); st.name=item.name; }
-        if(!sink.put(from,item.source,item.size,item.dir,parent,item.target)) {
-            item.target.clear(); partial=true; continue;
-        }
-        if(!item.dir) { std::lock_guard<std::mutex> l(st.mu); ++st.done; }
+        sink.put(from,item.source,item.incoming,parent,item.target,item.original.get());
+        if(item.incoming.mode==FILEMODE) { std::lock_guard<std::mutex> l(st.mu); ++st.done; }
     }
     return partial?3:0;
 }
 }
 
-extern "C" int remote_run(Args src,int nsrc,Args env,int nenv,Args dst,int ndst,Args denv,int ndenv,
-    Args paths,int count,const wchar_t* dest,void* ctx,ProgressFn progress,EntryFn entry,wchar_t* error,int cap) {
+static int remoteImpl(Args src,int nsrc,Args env,int nenv,Args dst,int ndst,Args denv,int ndenv,
+    Args paths,int count,const wchar_t* dest,void* ctx,ProgressFn progress,EntryFn entry,wchar_t* error,int cap,
+    bool sameEndpoint,ResolveFn resolve,const int* expectedKinds,bool checked) {
     return monitored([&](State& st){
         check(dest && *dest && count>=0 && ndst>=0,bad);
+        if(checked && count) {
+            check(paths && expectedKinds,bad);
+            for(int i=0;i<count;++i) check(expectedKinds[i]==0 || expectedKinds[i]==1,bad);
+        }
         Sftp from(st); from.start(src,nsrc,env,nenv);
         {
             std::lock_guard<std::mutex> lock(st.mu);
@@ -262,14 +484,19 @@ extern "C" int remote_run(Args src,int nsrc,Args env,int nenv,Args dst,int ndst,
                                   PROCESS_TERMINATE,FALSE,0)!=0,startup);
         }
         from.init();
-        if(count && !ndst) { LocalSink sink(dest); return copyTree(from,paths,count,sink); }
+        if(count && !ndst) {
+            LocalSink sink(dest); return copyTree(from,paths,count,sink,ctx,resolve,false,expectedKinds);
+        }
         if(count) {
-            Sftp to(st); RelaySink sink{absoluteRemote(dest),to};
-            to.start(dst,ndst,denv,ndenv); to.init(); directories(to,sink.base);
-            return copyTree(from,paths,count,sink);
+            Sftp to(st); to.start(dst,ndst,denv,ndenv); to.init();
+            RelaySink sink{remoteFolder(to,dest),to,resolve!=nullptr};
+            directories(to,sink.base);
+            bool identical=nsrc==ndst && std::equal(src,src+nsrc,dst,
+                [](const wchar_t* a,const wchar_t* b){ return !wcscmp(a,b); });
+            return copyTree(from,paths,count,sink,ctx,resolve,sameEndpoint || identical,expectedKinds);
         }
         check(entry!=nullptr,bad);
-        W path=W(dest)==L"." ? homeDirectory(from) : absoluteRemote(dest);
+        W path=W(dest)==L"." ? canonicalPath(from,L".") : remoteFolder(from,dest);
         directories(from,path);
         auto notify=[&](const W& name,U size,int kind){
             std::lock_guard<std::mutex> guard(st.callbacks);
@@ -282,4 +509,23 @@ extern "C" int remote_run(Args src,int nsrc,Args env,int nenv,Args dst,int ndst,
         });
         return 0;
     },ctx,progress,nullptr,error,cap,true);
+}
+
+extern "C" int remote_checked(Args src,int nsrc,Args env,int nenv,Args dst,int ndst,Args denv,int ndenv,
+    Args paths,int count,const wchar_t* dest,void* ctx,ProgressFn progress,EntryFn entry,wchar_t* error,int cap,
+    bool sameEndpoint,ResolveFn resolve,const int* expectedKinds) {
+    return remoteImpl(src,nsrc,env,nenv,dst,ndst,denv,ndenv,paths,count,dest,ctx,progress,entry,error,cap,
+                      sameEndpoint,resolve,expectedKinds,true);
+}
+
+extern "C" int remote_resolve(Args src,int nsrc,Args env,int nenv,Args dst,int ndst,Args denv,int ndenv,
+    Args paths,int count,const wchar_t* dest,void* ctx,ProgressFn progress,EntryFn entry,wchar_t* error,int cap,
+    bool sameEndpoint,ResolveFn resolve) {
+    return remoteImpl(src,nsrc,env,nenv,dst,ndst,denv,ndenv,paths,count,dest,ctx,progress,entry,error,cap,
+                      sameEndpoint,resolve,nullptr,false);
+}
+
+extern "C" int remote_run(Args src,int nsrc,Args env,int nenv,Args dst,int ndst,Args denv,int ndenv,
+    Args paths,int count,const wchar_t* dest,void* ctx,ProgressFn progress,EntryFn entry,wchar_t* error,int cap) {
+    return remote_resolve(src,nsrc,env,nenv,dst,ndst,denv,ndenv,paths,count,dest,ctx,progress,entry,error,cap,false,nullptr);
 }

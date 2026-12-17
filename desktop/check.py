@@ -49,6 +49,8 @@ try:
  kids=proc.children(recursive=True)
  g.PostMessage(h,16,0,0);assert p.wait(5)==0;time.sleep(.5);assert not any(c.is_running() for c in kids);print('PASS: startup, tabs, scroll, resize, shutdown')
 finally:
- if windows():g.PostMessage(windows()[0],16,0,0)
- try:p.wait(4)
- except subprocess.TimeoutExpired:p.terminate()
+ if p.poll() is None:
+  remaining=windows()
+  if remaining:g.PostMessage(remaining[0],16,0,0)
+  try:p.wait(4)
+  except subprocess.TimeoutExpired:p.terminate();p.wait(4)

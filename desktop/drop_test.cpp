@@ -25,6 +25,11 @@ int wmain(int argc,wchar_t**argv){
  {std::ofstream f(config,std::ios::binary);f.write(reinterpret_cast<const char*>(legacy.data()),keys::Browser*sizeof(int));assert(f.good());}
  keys::load();assert(keys::current[keys::Left]==keys::CH+'F'&&keys::current[keys::Browser]==0&&keys::current[keys::Upload]==keys::CH+'M');
  assert(std::filesystem::remove(config));puts("PASS 0.0.10 binding priority over SFTP browser");
+ legacy=keys::defaults();legacy[keys::Left]=keys::CH+'G';
+ {std::ofstream f(config,std::ios::binary);f.write(reinterpret_cast<const char*>(legacy.data()),41*sizeof(int));assert(f.good());}
+ keys::load();assert(keys::current[keys::Left]==keys::CH+'G' && keys::current[keys::Dual]==0);
+ assert(keys::find(keys::C+keys::A+'C')==keys::QuickCopy && keys::find(keys::C+keys::A+'V')==keys::QuickPaste);
+ assert(std::filesystem::remove(config));puts("PASS 0.0.18: older hotkey wins, unclaimed quick keys available");
  HWND h=CreateWindowW(L"STATIC",L"Private destination",WS_POPUP,40,40,900,520,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);assert(h);
  W=900;H=520;scale=1;
  files::attach(h);assert(files::registered);

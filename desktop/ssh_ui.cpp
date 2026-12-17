@@ -12,11 +12,13 @@
 #include <uxtheme.h>
 #include <algorithm>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "keys.h"
 
 extern "C" bool ssh_open(HWND,const wchar_t*,const wchar_t*,int,const wchar_t*,unsigned);
 extern "C" bool ssh_valid(const wchar_t*,int,const wchar_t*);
+bool ssh_wide_editor();
 
 namespace {
 using Str = std::wstring;
@@ -41,7 +43,7 @@ Str text(HWND w){
     auto i=s.find_first_not_of(L" \t\r\n");
     return i==Str::npos ? Str{} : s.substr(i,s.find_last_not_of(L" \t\r\n")-i+1);
 }
-Str dataPath(){
+Str dataPath(LPCWSTR name,bool create=true){
     Str path(32768,0);
     SetLastError(ERROR_SUCCESS);
     DWORD n=GetEnvironmentVariable(L"VULPORYN_TEST_DIR",path.data(),DWORD(path.size()));
@@ -50,8 +52,23 @@ Str dataPath(){
     if(!n || n>=path.size()) return {};
     path.resize(n);
     if(!test) path+=L"\\Vulporyn";
-    if(!CreateDirectory(path.c_str(),nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS) return {};
-    return path+L"\\ssh-profiles.v1";
+    if(create && !CreateDirectory(path.c_str(),nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS) return {};
+    return path+L"\\"+name;
+}
+constexpr auto layoutFile=L"ssh-editor-layout";
+bool writeLayout(bool wide){
+    Str file=dataPath(layoutFile);
+    if(file.empty()) return false;
+    Str tmp=file+L"."+std::to_wstring(GetCurrentProcessId())+L"."+std::to_wstring(GetTickCount64())+L".tmp";
+    HANDLE f=CreateFile(tmp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(f==INVALID_HANDLE_VALUE) return false;
+    std::string_view value=wide?"wide\n":"inline\n";
+    DWORD n=0;
+    bool ok=WriteFile(f,value.data(),DWORD(value.size()),&n,nullptr) && n==value.size() && FlushFileBuffers(f);
+    CloseHandle(f);
+    if(ok && MoveFileEx(tmp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) return true;
+    DeleteFile(tmp.c_str());
+    return false;
 }
 // UTF-16, version + view, then length-delimited metadata. Never read a key file.
 struct Store {
@@ -74,7 +91,7 @@ struct Store {
         return ok;
     }
     bool load(){
-        file=dataPath();
+        file=dataPath(L"ssh-profiles.v1");
         if(!read(snapshot)) return false;
         if(snapshot.empty()) return true;
         if(snapshot.compare(0,4,L"VSH1") || snapshot[4]>2) return false;
@@ -187,7 +204,11 @@ struct UI {
     std::vector<Str> groups;
     Str error,filter;
     int mode=0,dpi=96,width=0,height=0,split=0,editing=-2,color=0;
-    bool favorite=false,building=false,onlyStars=false;
+    bool favorite=false,building=false,onlyStars=false,withKey=false,wide=false;
+    // Logical coordinates shared by field frames, child controls and popup sizing.
+    static constexpr int margin=13, column=95, rowHeight=30, pitch=36, firstRow=47;
+    int optionsY() const {return firstRow+(withKey?5:4)*pitch+21;}
+    int footerY() const {return optionsY()+(wide?38:49);}
     int px(int v) const {return MulDiv(v,dpi,96);}
     RECT rect(int x,int y,int w,int ht) const {return {px(x),px(y),px(x+w),px(y+ht)};}
     HWND ctl(int id) const {return GetDlgItem(h,id);}
@@ -226,9 +247,11 @@ struct UI {
         RECT a=mi.rcWork;
         dpi=GetDpiForWindow(owner); if(!dpi) dpi=96;
         bool side=editing==-2 && mode==1;
-        int w=editing!=-2?460:side?335:mode==0?540:std::clamp(MulDiv(r.right-r.left,96,dpi)-48,650,940);
-        int ht=editing!=-2?424:mode==0?354:std::clamp(MulDiv(r.bottom-r.top,96,dpi)-(side?30:54),450,side?1400:740);
-        dpi=std::min({dpi,MulDiv(a.right-a.left,96,w),MulDiv(a.bottom-a.top,96,ht)});
+        int w=editing!=-2?454:side?335:mode==0?540:std::clamp(MulDiv(r.right-r.left,96,dpi)-48,650,940);
+        int ht=editing!=-2?footerY()+32+margin:mode==0?354:std::clamp(MulDiv(r.bottom-r.top,96,dpi)-(side?30:54),450,side?1400:740);
+        // Keep the same font scale when the optional key row appears.
+        int fullHeight=ht+(editing!=-2 && !withKey?pitch:0);
+        dpi=std::min({dpi,MulDiv(a.right-a.left,96,w),MulDiv(a.bottom-a.top,96,fullHeight)});
         width=w;height=ht;split=mode==2?w-246:w;
         int x=side?r.left:(r.left+r.right-px(w))/2;
         int y=side?r.top+px(30):mode==0 && editing==-2?r.top+px(95):(r.top+r.bottom-px(ht)+px(30))/2;
@@ -280,27 +303,36 @@ struct UI {
         building=true;
         SendMessage(h,WM_SETREDRAW,FALSE,0);
         while(HWND c=GetWindow(h,GW_CHILD)) DestroyWindow(c);
-        editing=edit;error.clear();place();fonts();
+        editing=edit;error.clear();
+        if(editing!=-2){
+            withKey=(edit<0?quick:db.items[edit]).auth==2;
+            wide=ssh_wide_editor();
+        }
+        place();fonts();
         groups.clear();
         for(auto& p:db.items) if(!p.group.empty()) groups.push_back(p.group);
         std::sort(groups.begin(),groups.end());groups.erase(std::unique(groups.begin(),groups.end()),groups.end());
         int w=width;
         button(Close,L"Закрыть",w-42,9,30);
         if(editing!=-2){
-            Profile p=edit<0?quick:db.items[edit];
+            const Profile& p=edit<0?quick:db.items[edit];
             color=p.color;favorite=p.favorite;
-            input(Name,p.name,24,76,w-48,96); input(Address,p.address,24,136,w-48,512);
-            input(Group,p.group,24,196,169,96);
-            if(!groups.empty()) button(Groups,L"Группы",196,191,30);
-            combo(Auth,236,191,w-252);
+            if(edit>=0) button(Remove,L"Удалить",w-134,9,84);
+            int len=w-margin-column;
+            input(Name,p.name,column+8,firstRow+5,len-16,96);
+            input(Address,p.address,column+8,firstRow+pitch+5,len-16,512);
+            input(Group,p.group,column+8,firstRow+2*pitch+5,len-16-(groups.empty()?0:pitch),96);
+            if(!groups.empty()) button(Groups,L"Группы",w-margin-30,firstRow+2*pitch,30);
+            combo(Auth,column,firstRow+3*pitch,len);
             for(auto m:methods) send(Auth,CB_ADDSTRING,0,LPARAM(m));
             send(Auth,CB_SETCURSEL,p.auth);
-            input(Key,p.key,24,256,w-141,32767);button(Browse,L"Обзор…",w-100,251,84);
-            for(int i=0;i<int(std::size(colors));++i) button(Swatch+i,L"Цвет",16+i*32,300,30);
-            button(Favorite,L"Избранное",w-159,300,143);
-            button(Save,L"Сохранить",w-138,372,122,35);button(Cancel,L"Отмена",w-233,372,86,35);
-            if(edit>=0) button(Remove,L"Удалить",16,372,90,35);
-            keyState();
+            input(Key,p.key,column+8,firstRow+4*pitch+5,len-16-80,32767);
+            button(Browse,L"Обзор…",w-margin-74,firstRow+4*pitch,74);
+            for(int i=0;i<int(std::size(colors));++i) button(Swatch+i,L"Цвет",0,0,30);
+            button(Favorite,L"В избранном",0,0,130,32);
+            button(Cancel,L"Отмена",0,0,84,32);
+            button(Save,L"Сохранить",0,0,110,32);
+            layoutEditor();
         }else{
             button(Add,L"+ Новый",w-136,9,90);
             input(Search,L"",46,56,w-105,512);
@@ -330,10 +362,22 @@ struct UI {
         RedrawWindow(h,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_ERASE);
         SetFocus(ctl(edit==-2?Search:Name));
     }
-    void keyState(){
-        bool enabled=send(Auth,CB_GETCURSEL)==2;
-        for(int id:{Key,Browse}) ShowWindow(ctl(id),enabled?SW_SHOWNA:SW_HIDE);
-        InvalidateRect(h,nullptr,FALSE);
+    // Reflow existing controls in place: layout changes must not reset the draft.
+    void layoutEditor(){
+        if(!building) place();
+        for(int id:{Key,Browse}) ShowWindow(ctl(id),withKey?SW_SHOWNA:SW_HIDE);
+        constexpr int gap=8, favoriteWidth=130;
+        int right=width-margin, y=footerY(), colorEnd=wide?right-favoriteWidth-gap:right;
+        for(int i=0;i<int(std::size(colors));++i){
+            int x=column+MulDiv(i,colorEnd-column-30,int(std::size(colors))-1);
+            MoveWindow(ctl(Swatch+i),px(x),px(optionsY()),px(30),px(30),FALSE);
+        }
+        int half=(right-margin-gap)/2;
+        int cancelWidth=wide?half:84, saveWidth=wide?half:110;
+        MoveWindow(ctl(Favorite),px(wide?right-favoriteWidth:margin),px(wide?optionsY():y),px(favoriteWidth),px(wide?30:32),FALSE);
+        MoveWindow(ctl(Cancel),px(right-saveWidth-gap-cancelWidth),px(y),px(cancelWidth),px(32),FALSE);
+        MoveWindow(ctl(Save),px(right-saveWidth),px(y),px(saveWidth),px(32),FALSE);
+        if(!building) RedrawWindow(h,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_ERASE);
     }
     void drawItem(DRAWITEMSTRUCT& d){
         RECT r=d.rcItem; HDC dc=d.hDC;int id=d.CtlID;
@@ -375,7 +419,7 @@ struct UI {
         bool chosen=(id==Palette+mode)||(id==All&&!onlyStars&&filter.empty())||(id==Stars&&onlyStars)||(id==Favorite&&favorite);
         bool hot=GetProp(d.hwndItem,L"JadeHover") || (d.itemState&(ODS_HOTLIGHT|ODS_SELECTED));
         box(dc,r,panel,panel);
-        unsigned bg=primary?(hot?0x8df1cb:jade):hot?0x29364b:chosen?active:panel;
+        unsigned bg=primary?(hot?0x8df1cb:jade):hot?0x29364b:chosen?active:(id==Cancel||id==Browse)?0x222d40:panel;
         unsigned fg=primary?field:id==Remove?red:chosen||id==Add?jade:ink;
         box(dc,r,bg,focus?(primary?ink:jade):bg,px(8));
         if(id>=Swatch){
@@ -394,25 +438,31 @@ struct UI {
     void paint(HDC dc){
         int w=width;
         box(dc,rect(0,0,w,height),panel,line);
-        auto fieldBox=[&](int id,int x,int y,int len,LPCWSTR hint){
+        auto fieldBox=[&](int id,int x,int y,int len,int ht=34){
             bool focus=GetFocus()==ctl(id);
-            box(dc,rect(x,y,len,34),field,focus?jade:line,px(9));
-            (void)hint;
+            box(dc,rect(x,y,len,ht),field,focus?jade:line,px(9));
         };
         if(editing!=-2){
-            label(dc,rect(16,8,w-70,32),editing<0?L"Новый сервер":L"Профиль",heading);
-            label(dc,rect(16,46,200,21),L"Название",captionFont,muted);fieldBox(Name,16,69,w-32,L"Домашний сервер");
-            label(dc,rect(16,106,200,21),L"Адрес",captionFont,muted);fieldBox(Address,16,129,w-32,L"user@host:22");
-            label(dc,rect(16,166,200,21),L"Группа",captionFont,muted);fieldBox(Group,16,189,groups.empty()?210:180,L"Без группы");
-            label(dc,rect(236,166,200,21),L"Вход",captionFont,muted);
-            if(send(Auth,CB_GETCURSEL)==2){
-                label(dc,rect(16,226,250,21),L"Файл закрытого ключа",captionFont,muted);fieldBox(Key,16,249,w-124,L"Путь к файлу");
-            }else label(dc,rect(16,232,w-32,32),L"При необходимости OpenSSH запросит пароль в терминале.",normal,muted);
-            label(dc,rect(16,336,w-32,29),error,captionFont,red);
+            label(dc,rect(margin,8,w-160,32),editing<0?L"Новый сервер":L"Профиль SSH",heading);
+            auto caption=[&](int y,LPCWSTR title){label(dc,rect(margin,y,column-margin-6,rowHeight),title,captionFont,muted);};
+            int len=w-margin-column;
+            caption(firstRow,L"Название");fieldBox(Name,column,firstRow,len,rowHeight);
+            caption(firstRow+pitch,L"Адрес");fieldBox(Address,column,firstRow+pitch,len,rowHeight);
+            caption(firstRow+2*pitch,L"Группа");fieldBox(Group,column,firstRow+2*pitch,len-(groups.empty()?0:pitch),rowHeight);
+            caption(firstRow+3*pitch,L"Вход");
+            if(withKey){caption(firstRow+4*pitch,L"Ключ");fieldBox(Key,column,firstRow+4*pitch,len-80,rowHeight);}
+            int method=int(send(Auth,CB_GETCURSEL));
+            LPCWSTR hint=withKey?L"Сохранится только путь к закрытому ключу.":
+                         method==1?L"Пароль запрашивается при входе и не сохраняется.":
+                         method==3?L"Нужен запущенный SSH-агент с добавленным ключом.":L"Способ входа выберет OpenSSH.";
+            if(error.empty()) label(dc,rect(column,optionsY()-26,len,21),hint,captionFont,muted);
+            else label(dc,rect(margin,optionsY()-26,w-2*margin,21),error,captionFont,red);
+            caption(optionsY(),L"Цвет");
+            if(!wide) box(dc,rect(margin,footerY()-11,w-2*margin,1),line,line);
             return;
         }
         label(dc,rect(14,8,w-148,31),titles[mode],heading);
-        fieldBox(Search,13,49,w-26,L"Имя или user@host:port");
+        fieldBox(Search,13,49,w-26);
         label(dc,rect(18,49,27,34),L"\uE721",symbol,muted,DT_CENTER);
         label(dc,rect(w-53,49,36,34),L"Esc",captionFont,muted,DT_CENTER);
         if(rows.empty()){
@@ -481,7 +531,7 @@ struct UI {
         }
         if(code==CBN_SELCHANGE){
             InvalidateRect(ctl(id),nullptr,FALSE);
-            if(id==Auth) keyState();
+            if(id==Auth){error.clear();withKey=send(Auth,CB_GETCURSEL)==2;layoutEditor();}
             if(id==Groups){int n=int(send(Groups,CB_GETCURSEL));filter=n>0?groups[n-1]:Str{};onlyStars=false;update();InvalidateRect(ctl(Stars),nullptr,FALSE);InvalidateRect(ctl(All),nullptr,FALSE);}
             return;
         }
@@ -559,6 +609,29 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     return DefWindowProc(h,msg,wp,lp);
 }
 } // namespace
+
+bool ssh_wide_editor(){
+    Str file=dataPath(layoutFile,false);
+    if(file.empty()) return false;
+    HANDLE f=CreateFile(file.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    if(f==INVALID_HANDLE_VALUE) return false;
+    // Read one byte beyond the only accepted wide token to reject trailing junk.
+    char bytes[6]; DWORD n=0;
+    bool wide=ReadFile(f,bytes,sizeof(bytes),&n,nullptr) && std::string_view(bytes,n)=="wide\n";
+    CloseHandle(f);
+    return wide;
+}
+
+void ssh_set_wide_editor(HWND owner,bool wide){
+    if(!writeLayout(wide)){
+        MessageBox(owner,L"Не удалось сохранить вид формы SSH. Проверьте доступ к папке настроек.",L"SSH",MB_OK|MB_ICONWARNING);
+        return;
+    }
+    if(ui && ui->owner==owner && ui->editing!=-2){
+        ui->wide=wide;
+        ui->layoutEditor();
+    }
+}
 
 extern "C" void ssh_manager(HWND owner,int mode){
     if(ui && ui->owner!=owner) DestroyWindow(ui->h);

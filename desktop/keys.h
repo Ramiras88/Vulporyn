@@ -49,6 +49,9 @@ enum Id {
   Upload,
   FilePaste,
   Browser,
+  Dual,
+  QuickCopy,
+  QuickPaste,
   Count
 };
 constexpr int C = 256, A = 512, H = 1024, CH = C | H;
@@ -96,7 +99,10 @@ constexpr Item items[] = {{L"Область слева", A + VK_LEFT},
                           {L"SSH · выделить текст", C + 'A'},
                           {L"SFTP · выбрать файлы", CH + 'U'},
                           {L"SFTP · файлы из буфера", A + 'V'},
-                          {L"SFTP · файлы сервера", CH + 'F'}};
+                          {L"SFTP · файлы сервера", CH + 'F'},
+                          {L"SFTP · две панели", CH + 'G'},
+                          {L"SFTP · быстро скопировать", C + A + 'C'},
+                          {L"SFTP · вставить файлы", C + A + 'V'}};
 static_assert(std::size(items) == Count);
 using Map = std::array<int, Count>;
 inline Map defaults() {
@@ -157,7 +163,7 @@ inline bool valid(int id, int n) {
     return false;
   int k = n & 255;
   bool f = k >= VK_F1 && k <= VK_F12;
-  if ((n & A) && (n & C))
+  if ((n & A) && (n & C) && id != QuickCopy && id != QuickPaste)
     return false;
   if ((n & A) && (k == VK_F4 || k == VK_TAB || k == VK_SPACE || k == VK_ESCAPE))
     return false;
@@ -176,7 +182,7 @@ inline bool valid(int id, int n) {
 }
 inline int chord(const MSG &m) {
   auto held = [](int k) { return GetKeyState(k) < 0; };
-  if (held(VK_LWIN) || held(VK_RWIN))
+  if (held(VK_LWIN) || held(VK_RWIN) || (held(VK_RMENU) && held(VK_CONTROL)))
     return -1;
   return int(m.wParam) | (held(VK_CONTROL) ? C : 0) | (held(VK_SHIFT) ? H : 0) |
          ((held(VK_MENU) ||
@@ -221,7 +227,8 @@ inline void load() {
   Map v = defaults();
   const DWORD size = GetFileSize(f, nullptr);
   const DWORD legacy = Upload * sizeof(int);
-  bool ok = (size == sizeof v || size == legacy || size == Browser * sizeof(int)) &&
+  bool ok = (size == sizeof v || size == legacy || size == Browser * sizeof(int) ||
+             size == Dual * sizeof(int)) &&
             ReadFile(f, v.data(), size, &bytes, nullptr) && bytes == size;
   CloseHandle(f);
   if (!ok)

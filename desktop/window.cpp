@@ -2,6 +2,9 @@
 #include "window_state.h"
 #include "files_ui.h"
 #include "transfers.h"
+extern "C" const wchar_t* directory_hint(Tab*,bool);
+bool ssh_wide_editor();
+void ssh_set_wide_editor(HWND,bool);
 extern "C" bool files_target(const Tab*,void*);
 // Rust keeps argv and guard alive only through this callback. The UI duplicates
 // these temporary handles again when it takes ownership of the session list.
@@ -11,6 +14,7 @@ struct CapturedFiles {
     if (!tab || stopped(tab) || !files_target(tab, this))
       return false;
     list.back().tab = tab;
+    list.back().hint = directory_hint(tab, true);
     return true;
   }
   ~CapturedFiles(){for(auto& x:list) if(x.guard) CloseHandle(x.guard);}
@@ -54,14 +58,14 @@ static bool filesPanel(HWND owner, HWND panel) {
          GetClassNameW(panel, name, 64) && !wcscmp(name, L"VulporynFiles");
 }
 static constexpr auto panelTab = L"Vulporyn.FilesTab";
-static void browseFiles(HWND h){
+static void browseFiles(HWND h, FileMode mode=FileMode::Browse){
   CapturedFiles c;
   if(tabs.empty() || !c.capture(cur())){
     fail(L"Откройте SSH через Ctrl+K или выполните ssh в локальной вкладке.");return;
   }
   for(auto& page:tabs)for(Tab* tab:{page.p,page.other})
     if(tab != cur()) c.capture(tab);
-  files_show(h,c.list);
+  files_show(h,c.list,mode,mode==FileMode::Pick ? selection(cur()) : L"");
   // Expanded panels float independently of the split. Remember their origin
   // as an identity only; never dereference the property as a Tab pointer.
   HWND panel = GetActiveWindow();
@@ -363,7 +367,7 @@ static bool allowClose(HWND h, const Page &t) {
 static void removeTab(HWND h, int i) {
   if (tabs.size() == 1 && (!upload_can_close(h) || !files_can_close(h)))
     return;
-  if (!allowClose(h, tabs[i]))
+  if (files_in_use(tabs[i].p) || files_in_use(tabs[i].other) || !allowClose(h, tabs[i]))
     return;
   if (tabs.size() == 1) {
     DestroyWindow(h);
@@ -430,9 +434,20 @@ static void menu(HWND h) {
   keys::menuItem(m, 6, L"Каталог серверов", keys::Library);
   AppendMenu(m, MF_SEPARATOR, 0, nullptr);
   keys::menuItem(m, 7, L"Горячие клавиши…", keys::Settings);
+  HMENU themes=CreatePopupMenu(), form=CreatePopupMenu(), transfersMenu=CreatePopupMenu();
+  AppendMenu(form, MF_STRING, 50010, L"В одну строку");
+  AppendMenu(form, MF_STRING, 50011, L"Широкие кнопки");
+  CheckMenuRadioItem(form,50010,50011,ssh_wide_editor()?50011:50010,MF_BYCOMMAND);
+  AppendMenu(themes, MF_POPUP, UINT_PTR(form), L"Форма SSH");
+  AppendMenu(m, MF_POPUP, UINT_PTR(themes), L"Темы");
+  AppendMenu(transfersMenu, MF_STRING|(files_compare()?MF_CHECKED:0), 50012, L"Сравнивать файлы по центру");
+  AppendMenu(m, MF_POPUP, UINT_PTR(transfersMenu), L"Передачи");
   if (!transfers::rows.empty()) AppendMenu(m, MF_STRING, 50002, L"История передач…");
   if (!tabs.empty() && (tabs[active].remote() || manual_available(cur()))) {
     keys::menuItem(m, 50001, L"Файлы сервера…", keys::Browser);
+    keys::menuItem(m, 50003, L"Две панели", keys::Dual);
+    keys::menuItem(m, 50004, L"Скопировать с сервера…", keys::QuickCopy);
+    keys::menuItem(m, 50005, L"Вставить на сервер…", keys::QuickPaste);
     keys::menuItem(m, 8, L"Загрузить файлы…", keys::Upload);
     keys::menuItem(m, 9, L"Файлы из буфера…", keys::FilePaste);
   }
@@ -454,6 +469,11 @@ static void menu(HWND h) {
     keys::show(h);
   else if(n==50001) browseFiles(h);
   else if(n==50002) transfers::history();
+  else if(n==50003) browseFiles(h, FileMode::Dual);
+  else if(n==50004) browseFiles(h, FileMode::Pick);
+  else if(n==50005) browseFiles(h, FileMode::Paste);
+  else if(n==50010 || n==50011) ssh_set_wide_editor(h,n==50011);
+  else if(n==50012) files_toggle_compare(h);
   else if (n == 8 || n == 9)
     files::choose(h, false, n == 9);
   else if (n >= 10 && n - 10 < int(tabs.size())) {
@@ -476,7 +496,8 @@ enum Action {
   SendFolders,
   SendClipboard,
   BrowseFiles = 213,
-  TransferHistory = 214
+  TransferHistory = 214,
+  DualFiles, QuickCopyFiles, QuickPasteFiles
 };
 static void finishName(HWND h, bool save) {
   if (!editor)
@@ -507,6 +528,9 @@ static void action(HWND h, int n) {
   auto &t = tabs[active];
   switch (n) {
   case BrowseFiles: browseFiles(h);return;
+  case DualFiles: browseFiles(h, FileMode::Dual);return;
+  case QuickCopyFiles: browseFiles(h, FileMode::Pick);return;
+  case QuickPasteFiles: browseFiles(h, FileMode::Paste);return;
   case TransferHistory: transfers::history();return;
   case SendFiles:
   case SendFolders:
@@ -533,6 +557,7 @@ static void action(HWND h, int n) {
     if (!t.remote())
       return;
     auto &slot = t.second ? t.other : t.p;
+    if (files_in_use(slot)) return;
     if (!stopped(slot) &&
         MessageBox(h,
                    L"Завершить текущий SSH-сеанс и открыть новый? Команды не "
@@ -600,7 +625,7 @@ static void action(HWND h, int n) {
     break;
   case ClosePane:
     if (t.other) {
-      if (tab_busy(cur()) && !confirmBusy(h))
+      if (files_in_use(cur()) || (tab_busy(cur()) && !confirmBusy(h)))
         return;
       auto old = cur();
       if (!t.second) {
@@ -630,6 +655,9 @@ static void tabMenu(HWND h, int i) {
   if (!transfers::rows.empty()) AppendMenu(m, MF_STRING, TransferHistory, L"История передач…");
   if (tabs[i].remote() || manual_available(tabs[i].focused())) {
     keys::menuItem(m, BrowseFiles, L"Файлы сервера…", keys::Browser);
+    keys::menuItem(m, DualFiles, L"Две панели", keys::Dual);
+    keys::menuItem(m, QuickCopyFiles, L"Скопировать с сервера…", keys::QuickCopy);
+    keys::menuItem(m, QuickPasteFiles, L"Вставить на сервер…", keys::QuickPaste);
     keys::menuItem(m, SendFiles, L"Загрузить файлы…", keys::Upload);
     AppendMenu(m, MF_STRING, SendFolders, L"Загрузить папки…");
     keys::menuItem(m, SendClipboard, L"Файлы из буфера…", keys::FilePaste);
@@ -660,24 +688,33 @@ static void tabMenu(HWND h, int i) {
   if (n)
     action(h, n);
 }
-static bool copyText(HWND h) {
+// True consumes the gesture, not necessarily a successful clipboard write.
+// Ctrl+C must not interrupt the PTY if copying an existing selection failed.
+static bool copyText(HWND h, bool clearOnSuccess = false) {
   auto s = selection(cur());
   if (!*s)
     return false;
   size_t n = (wcslen(s) + 1) * sizeof(wchar_t);
-  if (!OpenClipboard(h))
-    return true;
   auto mem = GlobalAlloc(GMEM_MOVEABLE, n);
+  if (!mem)
+    return true;
   auto dst = GlobalLock(mem);
   if (dst) {
     memcpy(dst, s, n);
     GlobalUnlock(mem);
-    if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem))
-      mem = nullptr;
+    if (OpenClipboard(h)) {
+      bool copied = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem);
+      CloseClipboard();
+      if (copied) {
+        if (clearOnSuccess) {
+          mark(cur(), -1, 0, false);
+          InvalidateRect(h, nullptr, FALSE);
+        }
+        return true; // Windows owns mem now.
+      }
+    }
   }
-  if (mem)
-    GlobalFree(mem);
-  CloseClipboard();
+  GlobalFree(mem);
   return true;
 }
 static void paste(HWND h) {
@@ -851,10 +888,8 @@ static bool shortcut(HWND h, const MSG &msg) {
       copyText(h);
       break;
     case keys::CopySel:
-      if (!copyText(h))
+      if (!copyText(h, true))
         return code != keys::C + 'C';
-      mark(cur(), -1, 0, false);
-      InvalidateRect(h, nullptr, FALSE);
       break;
     case keys::Paste:
     case keys::Paste2:
@@ -870,6 +905,9 @@ static bool shortcut(HWND h, const MSG &msg) {
       keys::show(h);
       break;
     case keys::Browser: browseFiles(h);return true;
+    case keys::Dual: browseFiles(h,FileMode::Dual);return true;
+    case keys::QuickCopy: browseFiles(h,FileMode::Pick);return true;
+    case keys::QuickPaste: browseFiles(h,FileMode::Paste);return true;
     case keys::Upload:
     case keys::FilePaste:
       files::choose(h, false, id == keys::FilePaste);
@@ -1013,6 +1051,10 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     files::legacy(h, reinterpret_cast<HDROP>(w));
     return 0;
   case WM_COMMAND:
+    if (!l && (w==50010 || w==50011 || w==50012)) {
+      if(w==50012) files_toggle_compare(h); else ssh_set_wide_editor(h,w==50011);
+      return 0;
+    }
     if (!l && w == 310) {
       keys::show(h);
       return 0;
@@ -1025,7 +1067,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       openManager(h, int(w) - 301);
       return 0;
     }
-    if (l == 0 && LOWORD(w) >= Rename && LOWORD(w) <= TransferHistory)
+    if (l == 0 && LOWORD(w) >= Rename && LOWORD(w) <= QuickPasteFiles)
       action(h, LOWORD(w));
     return 0;
   case WM_CTLCOLOREDIT: {
@@ -1178,8 +1220,30 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       auto &t = tabs[active];
       t.second = paneAt(t, x, y);
       InvalidateRect(h, nullptr, FALSE);
-      if (!copyText(h))
-        paste(h);
+      auto target=cur();
+      if (!(w & MK_SHIFT) && !down(VK_SHIFT) && copyText(h, true)) {
+        return 0;
+      }
+      HMENU popup=CreatePopupMenu();
+      AppendMenuW(popup,MF_STRING|(*selection(target)?0:MF_GRAYED),1,L"Копировать");
+      keys::menuItem(popup,2,L"Вставить",keys::Paste);
+      if(t.remote() || manual_available(target)){
+        AppendMenuW(popup,MF_SEPARATOR,0,nullptr);
+        keys::menuItem(popup,3,L"Файлы сервера…",keys::Browser);
+        keys::menuItem(popup,4,L"Две панели",keys::Dual);
+        keys::menuItem(popup,5,L"Скопировать с сервера…",keys::QuickCopy);
+        keys::menuItem(popup,6,L"Вставить на сервер…",keys::QuickPaste);
+      }
+      POINT pt{GET_X_LPARAM(l),GET_Y_LPARAM(l)};ClientToScreen(h,&pt);
+      int n=TrackPopupMenu(popup,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,h,nullptr);
+      DestroyMenu(popup);
+      if(tabs.empty() || target!=cur())return 0;
+      if(n==1)copyText(h);
+      else if(n==2)paste(h);
+      else if(n==3)browseFiles(h);
+      else if(n==4)browseFiles(h,FileMode::Dual);
+      else if(n==5)browseFiles(h,FileMode::Pick);
+      else if(n==6)browseFiles(h,FileMode::Paste);
     }
     return 0;
   }

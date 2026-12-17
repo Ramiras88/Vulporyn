@@ -1,0 +1,111 @@
+"""Offline Linux Desktop distribution tests. No installation or live SSH."""
+import os
+import re
+import subprocess as sp
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SRC = HERE.parent / 'desktop'
+VERSION, = re.findall(r'^VERSION = "([0-9.]+)"', (SRC/'vp_core.py').read_text('utf8'), re.M)
+
+
+class Launch(unittest.TestCase):
+    def test_direct_isolated_launch(self):
+        entry = SRC / 'vulporyn'
+        self.assertNotIn(b'/sh', entry.read_bytes().splitlines()[0], 'launcher still requires sh')
+        with tempfile.TemporaryDirectory(prefix='Проверка запуска ') as tmp:
+            link = Path(tmp) / 'vulporyn'
+            link.symlink_to(entry)
+            (Path(tmp) / 'sitecustomize.py').write_text('raise SystemExit(90)')
+            env = dict(os.environ, PYTHONPATH=tmp, HOME=tmp, PATH='/missing', DISPLAY='')
+            version = sp.check_output([link, '--version'], env=env, cwd=tmp, text=True, timeout=10)
+            self.assertEqual(version.strip(), 'Vulporyn Desktop ' + VERSION)
+            bad = sp.run([link, '--command', 'touch unexpected'], cwd=tmp, capture_output=True, timeout=10)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertFalse((Path(tmp) / 'unexpected').exists())
+
+
+class Distribution(unittest.TestCase):
+    def test_deb_menu(self):
+        import configparser
+        entry = configparser.ConfigParser(interpolation=None)
+        entry.read(HERE / 'vulporyn.desktop', encoding='utf8')
+        self.assertIn('Desktop Entry', entry, 'no menu launcher')
+        item = entry['Desktop Entry']
+        self.assertEqual(item['Exec'], 'vulporyn')
+        self.assertFalse(item.getboolean('Terminal'))
+        self.assertEqual(item['Icon'], 'vulporyn')
+        self.assertEqual(item['StartupWMClass'], 'Vulporyn')
+        self.assertIn('TerminalEmulator;', item['Categories'])
+        sp.run(['desktop-file-validate', HERE / 'vulporyn.desktop'], check=True)
+        with tempfile.TemporaryDirectory(prefix='Test package ') as tmp:
+            out = Path(tmp) / 'packages'
+            self.build(out)
+            deb, = out.glob('*.deb')
+            info = sp.check_output(['dpkg-deb', '-f', deb], text=True)
+            for field in ['Package: vulporyn', 'Version: ' + VERSION, 'Architecture: amd64',
+                          'python3-gi', 'gir1.2-vte-2.91', 'openssh-client']:
+                self.assertIn(field, info)
+            root = Path(tmp) / 'unpacked'
+            sp.run(['dpkg-deb', '-R', deb, root], check=True)
+            self.assertEqual({p.name for p in (root/'DEBIAN').iterdir()}, {'control'})
+            self.assertEqual((root/'usr/share/applications/vulporyn.desktop').read_bytes(),
+                             (HERE/'vulporyn.desktop').read_bytes())
+            icon = root/'usr/share/icons/hicolor/128x128/apps/vulporyn.png'
+            self.assertEqual(icon.read_bytes(), (SRC/'jade.png').read_bytes())
+            link = root/'usr/bin/vulporyn'
+            self.assertTrue(link.resolve().is_relative_to(root))
+            self.assertEqual(sp.check_output([link, '--version'], text=True).strip(),
+                             'Vulporyn Desktop ' + VERSION)
+            self.assertFalse(any(root.rglob('test_*')))
+            self.assertFalse(any(root.rglob('*.pyc')))
+            self.assertFalse(any(root.rglob('*.sh')))
+            expected = deb.read_bytes()
+            self.assertNotEqual(self.build(out, check=False).returncode, 0)
+            self.assertEqual(deb.read_bytes(), expected)
+
+    @unittest.skipUnless(os.environ.get('VP_RUNTIME'), 'provide VP_RUNTIME and its adjacent runtime.LICENSE')
+    def test_portable(self):
+        runtime = Path(os.environ['VP_RUNTIME']).resolve()
+        with tempfile.TemporaryDirectory(prefix='Проверка AppImage ') as tmp:
+            out = Path(tmp) / 'packages'
+            build = self.build(out, '--runtime', runtime, check=False)
+            self.assertEqual(build.returncode, 0, build.stderr.decode(errors='replace'))
+            image, = out.glob('*.AppImage')
+            self.assertTrue(os.access(image, os.X_OK))
+            self.assertEqual(image.read_bytes()[:runtime.stat().st_size], runtime.read_bytes())
+            self.assertEqual(image.read_bytes()[runtime.stat().st_size:][:4], b'hsqs')
+            env = dict(os.environ, HOME=tmp, PYTHONHOME='/missing', PYTHONPATH=tmp)
+            (Path(tmp)/'sitecustomize.py').write_text('raise SystemExit(90)')
+            version = sp.check_output([image, '--version'], cwd=tmp, env=env, text=True, timeout=30)
+            self.assertEqual(version.strip(), 'Vulporyn Desktop ' + VERSION)
+            sp.run([image, '--appimage-extract'], cwd=tmp, check=True, stdout=sp.DEVNULL, timeout=60)
+            tree = Path(tmp)/'squashfs-root'
+            self.assertEqual((tree/'AppRun').read_bytes()[:4], b'\x7fELF')
+            self.assertEqual((tree/'.DirIcon').read_bytes(), (SRC/'jade.png').read_bytes())
+            self.assertEqual((tree/'vulporyn.desktop').read_bytes(), (HERE/'vulporyn.desktop').read_bytes())
+            self.assertTrue((tree/'usr/bin/python3.12').is_file())
+            self.assertTrue((tree/'usr/lib/libvte-2.91.so.0').is_file())
+            self.assertFalse(any(tree.rglob('*.pyc')))
+            self.assertFalse(any(tree.rglob('*.sh')))
+            self.assertFalse(any(tree.rglob('ssh-profiles.v1')))
+            for path in tree.rglob('*'):
+                self.assertTrue(path.resolve(strict=True).is_relative_to(tree))
+            self.assertEqual(sp.check_output([tree/'AppRun', '--version'], text=True).strip(), version.strip())
+            bad = Path(tmp)/'invalid'
+            bad.write_bytes(runtime.read_bytes() + b'X')
+            rejected = self.build(Path(tmp)/'bad-output', '--runtime', bad, check=False)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b'SHA256', rejected.stderr)
+            self.assertFalse((Path(tmp)/'bad-output').exists())
+
+    def build(self, out, *options, check=True):
+        self.assertTrue((HERE/'build.py').is_file(), 'missing distribution builder')
+        return sp.run(['/usr/bin/python3', '-IB', HERE/'build.py', out, *options],
+                      check=check, stderr=None if check else sp.PIPE, timeout=160)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -54,7 +54,7 @@ def run(exe,a,b):
         select();g.SendMessage(ctl(407),12,0,str(local));press(406)
         wait(lambda:copied(local),'downloaded tree mismatch',18);assert any(g.GetClassName(w)=='VulporynTransfers' for w in owned_windows(app.h)), 'download missing from center';print('PASS: recursive download bytes, hidden, Unicode, empty dirs')
         time.sleep(.5);press(405);wait(lambda:g.IsWindowVisible(ctl(425)),'second pane')
-        combo=ctl(425);index=g.SendMessage(combo,wc.CB_GETCOUNT,0,0)-1;assert index>=0
+        combo=ctl(425);index=0;assert g.SendMessage(combo,wc.CB_GETCOUNT,0,0)==2  # peer, same SSH
         g.SendMessage(combo,wc.CB_SETCURSEL,index,0);g.PostMessage(h,273,425|(wc.CBN_SELCHANGE<<16),combo)
         wait(lambda:count(422)>=1,'right list',12);capture(h,'files-twin');select();press(410)
         ask=wait(lambda:windows(app.p.pid,'#32770'),'copy confirmation')[0]

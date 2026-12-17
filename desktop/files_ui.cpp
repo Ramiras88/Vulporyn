@@ -12,14 +12,18 @@
 #include <windowsx.h>
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <chrono>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <thread>
 
-extern "C" int remote_run(const wchar_t* const*,int,const wchar_t* const*,int,
+using Resolver=int(*)(void*,const wchar_t*,int,int,unsigned long long,unsigned long long,bool);
+extern "C" int remote_checked(const wchar_t* const*,int,const wchar_t* const*,int,
     const wchar_t* const*,int,const wchar_t* const*,int,const wchar_t* const*,int,
     const wchar_t*,void*,bool(*)(void*,unsigned long long,unsigned long long,int,int,const wchar_t*),
-    bool(*)(void*,const wchar_t*,unsigned long long,int),wchar_t*,int);
+    bool(*)(void*,const wchar_t*,unsigned long long,int),wchar_t*,int,bool,Resolver,const int*);
 
 namespace {
 using Str=std::wstring;
@@ -43,6 +47,7 @@ struct Session {
     }
     Session(const Session&)=delete;
     ~Session(){if(target.guard) CloseHandle(target.guard);}
+    Str endpoint() const {return target.label.substr(0,target.label.find(L"  ·  ssh "));}
     bool live() const {return valid && (!target.guard || WaitForSingleObject(target.guard,0)==WAIT_TIMEOUT);}
 };
 using Server=std::shared_ptr<Session>;
@@ -71,6 +76,7 @@ struct Job {
     transfers::Ticket ticket;
     Server src,dst;
     Strings paths;
+    std::vector<int> kinds;
     Str dest,cwd;
     int side=0,result=2;
     wchar_t error[2048]{};
@@ -78,8 +84,39 @@ struct Job {
     std::mutex lock;
     std::vector<Row> rows;
     Str progress;
+    struct Conflict {
+        Str path;
+        int incoming,existing;
+        U64 from,to;
+        bool replace;
+    } question{};
+    std::condition_variable answered;
+    bool waiting=false;
+    int answer=0, policy[2][3]{};
+    static int resolve(void* ctx,const wchar_t* path,int in,int out,U64 from,U64 to,bool replace) noexcept {
+        auto& j=*static_cast<Job*>(ctx);
+        if(!path || in<0 || in>1 || out<0 || out>2) return 0;
+        try {
+            std::unique_lock<std::mutex> guard(j.lock);
+            if(!j.running()) return 0;
+            int rule=j.policy[in][out];
+            if(rule && (rule!=4 || replace)) return rule;
+            j.question={path,in,out,from,to,replace};
+            j.waiting=true;
+            while(j.waiting && j.running()) j.answered.wait_for(guard,std::chrono::milliseconds(80));
+            return j.running()?j.answer:0;
+        }catch(...){return 0;}
+    }
+    void decide(int decision,bool all){
+        std::lock_guard<std::mutex> guard(lock);
+        if(!waiting)return;
+        if(all && decision)policy[question.incoming][question.existing]=decision;
+        answer=decision;waiting=false;answered.notify_one();
+    }
     bool live() const {return src->live() && (!dst || dst->live());}
-    bool running() const {return !stop && live();}
+    // A nested replacement dialog can prevent WM_COMMAND from reaching stop().
+    // The hub sets its atomic flag before dispatching that message.
+    bool running() const {return !stop && (!ticket || !ticket->stop) && live();}
     static bool report(void* p,U64 n,U64 total,int i,int count,const wchar_t* name) noexcept {
         auto& j=*static_cast<Job*>(p);
         if(!j.running()) return false;
@@ -113,9 +150,10 @@ struct Job {
             auto a=argvOf(src->target.args),e=argvOf(src->target.env),p=argvOf(paths);
             std::vector<const wchar_t*> b,f;
             if(dst){b=argvOf(dst->target.args);f=argvOf(dst->target.env);}
-            if(running() && !a.empty() && (!dst || !b.empty()))
-                result=remote_run(a.data(),int(a.size()),e.data(),int(e.size()),b.data(),int(b.size()),
-                    f.data(),int(f.size()),p.data(),int(p.size()),dest.c_str(),this,report,entry,error,int(_countof(error)));
+            if(running() && !a.empty() && (!dst || !b.empty()) && kinds.size()==paths.size())
+                result=remote_checked(a.data(),int(a.size()),e.data(),int(e.size()),b.data(),int(b.size()),
+                    f.data(),int(f.size()),p.data(),int(p.size()),dest.c_str(),this,report,entry,error,int(_countof(error)),
+                    dst && src->endpoint()==dst->endpoint(),resolve,kinds.empty()?nullptr:kinds.data());
             if(paths.empty() && !result){
                 if(cwd.empty() || cwd.front()!=L'/') result=2;
                 std::sort(rows.begin(),rows.end(),[](const Row& x,const Row& y){
@@ -140,7 +178,11 @@ void label(HDC dc,RECT r,const Str& s,COLORREF color,UINT align=DT_LEFT){
 struct UI;
 using PanelPtr=std::shared_ptr<UI>;
 std::vector<PanelPtr> panels;
-struct Selection { Server src; Strings paths; Str cwd; } copied;
+struct Selection {
+    Server src; Strings paths; Str cwd; std::vector<int> kinds;
+    void add(Str path,int kind){paths.push_back(std::move(path));kinds.push_back(kind);}
+    void moveTo(Job& j){j.src=src;j.paths=std::move(paths);j.kinds=std::move(kinds);}
+} copied;
 struct Folder {Server server; Str path;};
 std::vector<Folder> folders;
 bool same(const Server& a,const Server& b){
@@ -158,12 +200,28 @@ void dragMove(UI& source,POINT pt,bool drop);
 void finishDrag(UI& source);
 void refreshDestination(const Server& server,const Str& path);
 
+// Conflict dialogs live on the window thread only. One visible card at a time;
+// other jobs keep their own cancellable question, never another job's answer.
+constexpr auto conflictClass=L"VulporynConflict";
+HWND activeCard{};
+constexpr int CardSkip=601,CardBoth=602,CardAct=603,CardStop=604,CardAll=605;
+LRESULT CALLBACK cardProc(HWND,UINT,WPARAM,LPARAM);
 struct UI {
     HWND h=nullptr,owner=nullptr;
     UINT dpi=96;
     HFONT font=nullptr,bold=nullptr;
     HBRUSH bg=CreateSolidBrush(panel),edit=CreateSolidBrush(field);
     bool twin=false,drag=false,modal=false,closing=false;
+    bool picker=false,background=false;
+    Str literal;
+    HWND card{};
+    Job::Conflict current{};
+    void showQuestion();
+    void answerQuestion(int id);
+    void dismiss(){
+        if(card){auto old=card;card=nullptr;DestroyWindow(old);}
+        if(job && job->ticket) job->ticket->asking=false;
+    }
     int reserved=0,fromSide=0;
     const Tab* hovered=nullptr;
     ULONGLONG since=0;
@@ -177,6 +235,7 @@ struct UI {
     std::thread worker;
     ~UI(){
         if(job) job->stop=true;
+        dismiss();
         if(worker.joinable()) worker.join();
         DeleteObject(font);DeleteObject(bold);DeleteObject(bg);DeleteObject(edit);
     }
@@ -213,7 +272,7 @@ struct UI {
         auto& pane=panes[side];
         if(job || !pane.server || (side && !twin)) return;
         if(dest.empty()) dest=L".";
-        if(dest!=L"." && dest.front()!=L'/'){status(L"Введите абсолютный путь, начиная с /");return;}
+        if(dest!=L"." && dest!=L"~" && dest.rfind(L"~/",0)!=0 && dest.front()!=L'/'){status(L"Введите абсолютный путь, начиная с /");return;}
         auto j=std::make_shared<Job>();j->side=side;j->src=pane.server;j->dest=std::move(dest);start(j);
     }
     void enter(int side,int i){
@@ -224,7 +283,7 @@ struct UI {
         else if(row.kind!=0) status(L"Ссылки и специальные файлы не поддерживаются");
     }
     static Str join(const Str& cwd,const Str& name){return cwd+(cwd==L"/"?L"":L"/")+name;}
-    void stop(){if(job){job->stop=true;status(L"Остановка…");update();}}
+    void stop(){if(job){job->stop=true;dismiss();status(L"Остановка…");update();}}
     void tick(){
         if(drag){dragMove(*this,mouse,false);return;}
         if(!modal && !job && !panes[0].live()){DestroyWindow(h);return;}
@@ -236,24 +295,31 @@ struct UI {
             return;
         }
         if(!job->done){
-            if(!job->running()) return;
+            if(!job->running()){dismiss();return;}
+            if(card)return;
+            if(job->ticket){showQuestion();if(card)return;}
             if(job->ticket && !job->ticket->ready){status(L"В очереди…");return;}
             Str s;{std::lock_guard<std::mutex> guard(job->lock);s.swap(job->progress);}
             if(!s.empty()) status(s);
             return;
         }
-        worker.join();auto j=std::move(job);transfers::finish(j->ticket,j->result);
-        if(closing){DestroyWindow(h);return;}
+        dismiss();worker.join();auto j=std::move(job);transfers::finish(j->ticket,j->result);
+        if(closing || background){
+            DestroyWindow(h);
+            if(j->dst && (j->result==0||j->result==3))refreshDestination(j->dst,j->dest);
+            if(background && j->result==2)MessageBoxW(owner,*j->error?j->error:L"Ошибка SFTP",L"Копирование",MB_ICONWARNING);
+            return;
+        }
         auto& pane=panes[j->side];
         if(!j->live()) status(L"Сеанс SSH завершён");
         else if(j->result==1 || (j->stop && j->paths.empty())) status(L"Отменено");
         else if(j->result==2 || j->result<0 || j->result>3) status(*j->error?j->error:L"Ошибка SFTP");
         else if(j->result==3) status(L"Частично: "+Str(*j->error?j->error:L"некоторые файлы пропущены"));
-        else if(!j->paths.empty()) status(*j->error?j->error:L"Готово · без перезаписи");
+        else if(!j->paths.empty()) status(*j->error?j->error:L"Готово");
         else {
             HWND w=list(j->side);SendMessage(w,WM_SETREDRAW,FALSE,0);ListView_DeleteAllItems(w);
             pane.cwd=std::move(j->cwd);pane.rows=std::move(j->rows);pane.marking=false;
-            remember(pane.server,pane.cwd);
+            if(!picker)remember(pane.server,pane.cwd);
             for(int i=0;i<int(pane.rows.size());++i){
                 LVITEM item{};item.mask=LVIF_TEXT;item.iItem=i;item.pszText=pane.rows[i].name.data();
                 ListView_InsertItem(w,&item);
@@ -265,6 +331,16 @@ struct UI {
         }
         SetWindowText(path(j->side),pane.cwd.c_str());update();layout();
         if(j->dst && (j->result==0||j->result==3))refreshDestination(j->dst,j->dest);
+        if(picker && j->result==0 && j->paths.empty()){
+            status(L"Insert — отметить   ·   Enter — скопировать   ·   Esc — отмена");
+            int selectedRow=0;
+            for(int i=0;i<int(pane.rows.size());++i)if(pane.rows[i].name==literal){selectedRow=i;break;}
+            if(!pane.rows.empty()){
+                ListView_SetItemState(list(0),selectedRow,LVIS_FOCUSED,LVIS_FOCUSED);
+                ListView_EnsureVisible(list(0),selectedRow,FALSE);
+            }
+            literal.clear();
+        }
         if(GetActiveWindow()==h) SetFocus(list(j->side));
     }
     bool pick(){
@@ -315,9 +391,21 @@ struct UI {
         s.src=p.server;s.cwd=p.cwd;
         for(int i=ListView_GetNextItem(list(side),-1,LVNI_SELECTED);i>=0;i=ListView_GetNextItem(list(side),i,LVNI_SELECTED)){
             if(size_t(i)>=p.rows.size() || p.rows[i].kind>1)return {};
-            s.paths.push_back(join(p.cwd,p.rows[i].name));
+            s.add(join(p.cwd,p.rows[i].name),p.rows[i].kind);
         }
         return s;
+    }
+    void acceptPick(){
+        if(job || drag || modal || !panes[0].live())return;
+        auto s=selection(0);
+        if(!s.src)return;
+        if(s.paths.empty() && !ListView_GetSelectedCount(list(0))){
+            int i=ListView_GetNextItem(list(0),-1,LVNI_FOCUSED);
+            if(i>=0 && size_t(i)<panes[0].rows.size() && panes[0].rows[i].kind<=1)
+                s.add(join(s.cwd,panes[0].rows[i].name),panes[0].rows[i].kind);
+        }
+        if(s.paths.empty()){status(L"Выберите обычные файлы или папки");return;}
+        copied=std::move(s);DestroyWindow(h);SetActiveWindow(owner);SetFocus(owner);
     }
     void stash(int side){
         copied=selection(side);
@@ -327,17 +415,19 @@ struct UI {
         if(job || modal || drag || !h)return;
         if(!sel.src || sel.paths.empty()){status(L"Сначала скопируйте файлы в списке SFTP");return;}
         if(!dst || !dst->live() || !sel.src->live()){status(L"Сеанс SSH завершён");return;}
-        if(dest.empty() || dest.front()!=L'/'){status(L"Сначала откройте папку назначения");return;}
+        if(dest.empty() || (dest.front()!=L'/' && dest!=L"~" && dest.rfind(L"~/",0)!=0)){status(L"Сначала откройте папку назначения");return;}
         if(same(sel.src,dst)){
-            for(auto& path:sel.paths)if(dest==sel.cwd || dest==path || dest.find(path+L"/")==0){status(L"Выберите другую папку вне источника");return;}
+            for(auto& path:sel.paths)if(dest==path || dest.find(path+L"/")==0){
+                MessageBoxW(owner,L"Выберите папку вне исходного каталога.",L"Копирование",MB_ICONINFORMATION);return;
+            }
         }
         Str message=L"Копировать: "+to_wstring(sel.paths.size())+L"\n\nИз: "+sel.src->target.label+L"\n"+sel.paths.front();
         if(sel.paths.size()>1)message+=L"  и ещё "+to_wstring(sel.paths.size()-1);
-        message+=L"\n\nВ: "+dst->target.label+L"\n"+dest+L"\n\nПапки объединятся. Существующие файлы будут пропущены.";
-        modal=true;int choice=MessageBoxW(h,message.c_str(),L"Копирование SFTP",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION);modal=false;
+        message+=L"\n\nВ: "+dst->target.label+L"\n"+dest+L"\n\nПри совпадении имён вы сможете выбрать действие.";
+        modal=true;int choice=MessageBoxW(background?owner:h,message.c_str(),L"Копирование SFTP",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION);modal=false;
         if(!h || choice!=IDYES)return;
         if(!sel.src->live() || !dst->live()){status(L"Сеанс SSH завершён · передача отменена");return;}
-        auto j=std::make_shared<Job>();j->src=sel.src;j->dst=dst;j->dest=dest;j->paths=std::move(sel.paths);start(j);
+        auto j=std::make_shared<Job>();sel.moveTo(*j);j->dst=dst;j->dest=dest;start(j);
     }
     void paste(int side){
         auto& p=panes[side];
@@ -350,17 +440,14 @@ struct UI {
         if(text(path(0))!=a.cwd || (remote && text(path(1))!=b.cwd)){
             status(L"Нажмите Enter в строке пути, чтобы открыть папку");return;
         }
-        auto j=std::make_shared<Job>();j->src=a.server;
-        HWND w=list(0);
-        for(int i=ListView_GetNextItem(w,-1,LVNI_SELECTED);i>=0;i=ListView_GetNextItem(w,i,LVNI_SELECTED)){
-            if(size_t(i)>=a.rows.size() || a.rows[i].kind>1){status(L"Снимите выделение со ссылок и специальных файлов");return;}
-            j->paths.push_back(join(a.cwd,a.rows[i].name));
-        }
-        if(j->paths.empty()) return;
+        auto sel=selection(0);
+        if(!sel.src){status(L"Снимите выделение со ссылок и специальных файлов");return;}
+        if(sel.paths.empty())return;
+        auto j=std::make_shared<Job>();sel.moveTo(*j);
         if(remote){
             j->dst=b.server;j->dest=b.cwd;
             Str message=L"Скопировать объектов: "+to_wstring(j->paths.size())+L"?\n\nИз: "+a.server->target.label+L"  "+a.cwd+
-                L"\nВ: "+b.server->target.label+L"  "+b.cwd+L"\n\nПапки будут объединены. Существующие файлы будут пропущены.";
+                L"\nВ: "+b.server->target.label+L"  "+b.cwd+L"\n\nПри совпадении имён вы сможете выбрать действие.";
             modal=true;int choice=MessageBox(h,message.c_str(),L"Копирование между серверами",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION);modal=false;
             if(!h || choice!=IDYES) return;
         } else {
@@ -376,59 +463,51 @@ struct UI {
     void position(){
         RECT r{},old{};GetClientRect(owner,&r);MapWindowPoints(owner,nullptr,(POINT*)&r,2);GetWindowRect(h,&old);
         r.top+=px(30);
-        if(twin){
-            MONITORINFO m{};m.cbSize=sizeof(m);GetMonitorInfo(MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST),&m);
-            RECT w=m.rcWork;
-            int width=std::min<int>(px(850),w.right-w.left),height=std::min<int>(px(530),w.bottom-w.top);
-            r.left=std::clamp<LONG>((r.left+r.right-width)/2,w.left,w.right-width);
-            r.top=std::clamp<LONG>((r.top+r.bottom-height)/2,w.top,w.bottom-height);
-            r.right=r.left+width;r.bottom=r.top+height;
-        } else {
-            if(!files_area(owner,tab(),&r))return;
-            int height=r.bottom-r.top;
-            reserved=std::max(0,std::min(height-px(72),std::clamp(height/2,px(210),px(370))));
-            if(reserved<px(130))reserved=0;
-            r.bottom=r.top+(reserved?reserved:std::max(1,height));
-        }
+        if(!files_area(owner,tab(),&r))return;
+        int height=r.bottom-r.top;
+        reserved=std::max(0,std::min(height-px(72),std::clamp(height/2,px(210),px(370))));
+        if(reserved<px(130))reserved=0;
+        r.bottom=r.top+(reserved?reserved:std::max(1,height));
         if(!EqualRect(&r,&old)) SetWindowPos(h,nullptr,r.left,r.top,r.right-r.left,std::max<int>(1,r.bottom-r.top),SWP_NOACTIVATE|SWP_NOZORDER);
     }
     void layout(){
         if(!c(Status)) return;
         RECT r;GetClientRect(h,&r);int w=r.right,b=r.bottom;
-        int half=twin?w/2:w,m=px(12),unit=px(31),bottom=b-px(83);
+        int half=twin?w/2:w;
         auto place=[&](int id,int x,int y,int width,int height){MoveWindow(c(id),x,y,std::max(1,width),std::max(1,height),TRUE);};
-        for(int id:{PathR,ListR,UpR,RefreshR,Combo,HomeR,Copy}) ShowWindow(c(id),twin?SW_SHOWNA:SW_HIDE);
+        for(int id:{PathR,UpR,RefreshR,Combo,HomeR,Copy}) ShowWindow(c(id),twin?SW_SHOWNA:SW_HIDE);
+        ShowWindow(list(1),twin && panes[1].server?SW_SHOWNA:SW_HIDE);
         if(!twin){
-            bool compact=b<px(175);int pad=px(6),u=px(26),foot=b-px(compact?31:59);
+            ShowWindow(c(Expand),picker?SW_HIDE:SW_SHOWNA);
+            bool compact=b<px(175) || picker;int pad=px(6),u=px(26),foot=b-px(compact?31:59);
             place(Title,pad,pad,w-px(134),u);place(Expand,w-px(126),pad,px(92),u);place(Close,w-u-pad,pad,u,u);
             place(Up,pad,px(34),u,u);place(Home,pad+u,px(34),u,u);place(Refresh,w-pad-u,px(34),u,u);
             place(Path,pad+2*u,px(37),w-2*pad-3*u,px(21));place(List,pad,px(64),w-2*pad,foot-px(67));
             RECT lr;GetClientRect(list(0),&lr);ListView_SetColumnWidth(list(0),0,lr.right);
             place(Download,pad,foot,px(121),u);place(Local,px(133),foot+px(3),w-px(169),px(21));place(Browse,w-pad-u,foot,u,u);
-            for(int id:{Download,Local,Browse})ShowWindow(c(id),compact && job?SW_HIDE:SW_SHOWNA);
-            ShowWindow(c(Status),compact && !job?SW_HIDE:SW_SHOWNA);
+            for(int id:{Download,Local,Browse})ShowWindow(c(id),picker || (compact && job)?SW_HIDE:SW_SHOWNA);
+            ShowWindow(c(Status),compact && !job && !picker?SW_HIDE:SW_SHOWNA);
             ShowWindow(c(Cancel),compact && !job?SW_HIDE:SW_SHOWNA);
             place(Status,pad,foot+(compact?0:u),w-px(84),u);place(Cancel,w-px(75),foot+(compact?0:u),px(70),u);
             InvalidateRect(h,nullptr,TRUE);return;
         }
-        for(int id:{Download,Local,Browse,Status,Cancel})ShowWindow(c(id),SW_SHOWNA);
-        place(Title,m,px(8),half-m-px(twin?106:139),unit);
-        place(Expand,half-px(twin?105:140),px(8),px(98),unit);
-        place(Close,w-m-unit,px(8),unit,unit);
-        place(Combo,half+m,px(11),w-half-2*m-unit-px(6),px(240));
-        for(int i=0;i<=(twin?1:0);++i){
-            int x=i*half+m,width=half-2*m,y=px(45);
-            place(i?UpR:Up,x,y,unit,unit);place(i?HomeR:Home,x+unit,y,unit,unit);
-            place(i?PathR:Path,x+unit*2+px(3),y+px(6),width-3*unit-px(6),px(21));
-            place(i?RefreshR:Refresh,x+width-unit,y,unit,unit);
-            place(i?ListR:List,x,px(84),width,bottom-px(90));
+        // A single compact footer; no permanent arrows between the lists.
+        int pad=px(6),u=px(26),foot=b-px(32);
+        place(Title,pad,pad,half-px(108),u);place(Expand,half-px(101),pad,px(95),u);
+        place(Combo,half+pad,pad,w-half-3*pad-u,px(240));place(Close,w-pad-u,pad,u,u);
+        for(int i=0;i<2;++i){
+            int x=i*half+pad,width=half-2*pad;
+            place(i?UpR:Up,x,px(34),u,u);
+            place(i?HomeR:Home,x+u,px(34),u,u);
+            place(i?PathR:Path,x+u*2,px(37),width-3*u,px(21));
+            place(i?RefreshR:Refresh,x+width-u,px(34),u,u);
+            place(i?ListR:List,x,px(64),width,foot-px(68));
             RECT lr;GetClientRect(list(i),&lr);ListView_SetColumnWidth(list(i),0,lr.right);
         }
-        int y=bottom+px(10),x=m;
-        if(twin){place(Copy,x,y,px(128),unit);x+=px(136);}
-        place(Download,x,y,px(132),unit);x+=px(141);
-        place(Local,x,y+px(6),w-m-unit-x-px(4),px(21));place(Browse,w-m-unit,y,unit,unit);
-        place(Status,m,y+unit+px(5),w-2*m-px(84),px(28));place(Cancel,w-m-px(78),y+unit+px(4),px(78),px(28));
+        for(int id:{Download,Local,Browse})ShowWindow(c(id),SW_HIDE);
+        ShowWindow(c(Status),SW_SHOWNA);ShowWindow(c(Cancel),job?SW_SHOWNA:SW_HIDE);
+        place(Copy,pad,foot,px(129),u);place(Status,px(142),foot,w-px(224),u);
+        place(Cancel,w-px(76),foot,px(70),u);
         InvalidateRect(h,nullptr,TRUE);
     }
     void build(){
@@ -459,7 +538,7 @@ struct UI {
             ListView_SetExtendedListViewStyle(view,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER);
             LVCOLUMN col{};col.mask=LVCF_WIDTH;col.cx=1;ListView_InsertColumn(view,0,&col);
         }
-        button(Copy,L"Копировать →");button(Download,L"↓ Скачать на ПК");input(Local,L"Папка на ПК");button(Browse,L"…");
+        button(Copy,L"Копировать");button(Download,L"↓ Скачать на ПК");input(Local,L"Папка на ПК");button(Browse,L"…");
         button(Cancel,L"Отмена");add(Status,L"STATIC",L"",SS_CENTERIMAGE|SS_NOPREFIX|SS_ENDELLIPSIS);
         position();layout();update();
     }
@@ -497,17 +576,27 @@ struct UI {
         int side=id>=PathR;
         switch(id){
         case Expand:
+            if(picker)break;
             twin=!twin;
-            SetWindowLongPtr(h,GWL_STYLE,(GetWindowLongPtr(h,GWL_STYLE)&~WS_THICKFRAME)|(twin?WS_THICKFRAME:0));
-            SetWindowPos(h,nullptr,0,0,0,0,SWP_FRAMECHANGED|SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
             SetWindowText(c(Expand),twin?L"Одна панель":L"Две панели");
             reserved=0;position();layout();update();PostMessage(owner,WM_APP+79,0,0);if(twin && !panes[1].server) status(servers.size()>1?L"Выберите сервер справа":L"Откройте второй сеанс SSH в терминале");break;
         case Combo:
             if(twin && (event==CBN_SELCHANGE || event==CBN_CLOSEUP) && !SendMessage(c(Combo),CB_GETDROPPEDSTATE,0,0)){
                 int k=int(SendMessage(c(Combo),CB_GETCURSEL,0,0))+1;
                 if(k<=0 || size_t(k)>=servers.size() || panes[1].server==servers[k]) break;
-                panes[1]=Pane{};panes[1].server=servers[k];ListView_DeleteAllItems(list(1));SetWindowText(path(1),L"");
-                open(1,L".");
+                auto server=servers[k];
+                panes[1]=Pane{};ListView_DeleteAllItems(list(1));SetWindowText(path(1),L"");
+                FilesTarget now;
+                if(!server->live() || !files_resolve(server->target.tab,now)){
+                    status(L"Сеанс назначения завершён");update();break;
+                }
+                const DWORD pid=GetProcessId(now.guard);
+                CloseHandle(now.guard);
+                if(!pid || pid!=GetProcessId(server->target.guard) || now.label!=server->target.label || !server->live()){
+                    status(L"Сеанс назначения изменился · откройте панели заново");update();break;
+                }
+                panes[1].server=server;
+                open(1,now.hint);
             }break;
         case Up:case UpR:{
             auto d=panes[side].cwd;auto slash=d.find_last_of(L'/');open(side,d.empty()?L".":slash?d.substr(0,slash):L"/");break;
@@ -531,7 +620,7 @@ struct UI {
             if(n->code==NM_DBLCLK) enter(side,((NMITEMACTIVATE*)n)->iItem);
             if(n->code==LVN_ITEMCHANGED && !side && c(Status)){
                 update();int count=int(ListView_GetSelectedCount(list(0)));
-                if(count) status(L"Выбрано: "+to_wstring(count)+L" · без перезаписи");
+                if(count) status(L"Выбрано: "+to_wstring(count)+(picker?L" · Enter — скопировать":L" · Insert — отметить"));
                 else status(L"Объектов: "+to_wstring(panes[0].rows.size()));
             }
             if(n->code==LVN_BEGINDRAG){
@@ -541,6 +630,108 @@ struct UI {
         }
     }
 };
+PanelPtr byCard(HWND h){
+    if(h)for(auto& u:panels)if(u->card==h)return u;
+    return {};
+}
+void UI::showQuestion(){
+    {
+        std::lock_guard<std::mutex> guard(job->lock);
+        if(!job->waiting)return;
+        job->ticket->asking=true;
+        if(activeCard)return;
+        current=job->question;
+    }
+    bool compare=files_compare(), merge=current.incoming==1 && current.existing==1;
+    int height=compare?145:105;
+    RECT r{};GetClientRect(owner,&r);MapWindowPoints(owner,nullptr,(POINT*)&r,2);
+    int x=compare?(r.right+r.left-px(288))/2:r.right-px(296);
+    int y=compare?(r.top+r.bottom-px(height))/2:r.bottom-px(height+39);
+    MONITORINFO mi{sizeof(mi)};
+    if(GetMonitorInfo(MonitorFromWindow(owner,MONITOR_DEFAULTTONEAREST),&mi)){
+        x=std::max<int>(mi.rcWork.left,std::min<int>(x,mi.rcWork.right-px(288)));
+        y=std::max<int>(mi.rcWork.top,std::min<int>(y,mi.rcWork.bottom-px(height)));
+    }
+    WNDCLASS wc{};wc.hInstance=GetModuleHandle(nullptr);wc.lpfnWndProc=cardProc;
+    wc.hCursor=LoadCursor(nullptr,IDC_ARROW);wc.lpszClassName=conflictClass;
+    RegisterClass(&wc);
+    activeCard=card=CreateWindowEx(WS_EX_TOOLWINDOW|WS_EX_CONTROLPARENT,conflictClass,L"Совпадение имён",
+        WS_POPUP|WS_CLIPCHILDREN,x,y,px(288),px(height),owner,nullptr,wc.hInstance,nullptr);
+    if(!card){stop();return;}
+    auto add=[&](int id,int left,int top,int width,int tall,const Str& caption){
+        bool button=id<=CardAll;
+        DWORD style=button ? WS_TABSTOP|(id==CardAll?BS_AUTOCHECKBOX:BS_OWNERDRAW) :
+            SS_CENTERIMAGE|SS_NOPREFIX|(id==607?SS_PATHELLIPSIS:SS_ENDELLIPSIS);
+        HWND child=CreateWindow(button?L"BUTTON":L"STATIC",caption.c_str(),WS_CHILD|WS_VISIBLE|style,
+           px(left),px(top),px(width),px(tall),card,HMENU(INT_PTR(id)),wc.hInstance,nullptr);
+        SendMessage(child,WM_SETFONT,WPARAM(id==607?bold:font),FALSE);
+        return child;
+    };
+    auto& q=current;
+    Str target=job->dst?job->dst->target.label:L"ПК";
+    add(606,9,3,242,20,(merge?L"Папка · ":q.incoming!=q.existing?L"Разные типы · ":L"Совпадение · ")+target);
+    add(607,9,23,270,21,q.path);
+    add(CardStop,254,1,29,25,L"×");
+    if(compare){
+        add(608,9,44,270,20,L"Источник: "+(q.incoming?Str(L"папка"):bytes(q.from)));
+        add(609,9,64,270,20,L"Здесь: "+(q.existing?Str(q.existing==1?L"папка":L"другой тип"):bytes(q.to)));
+    }
+    add(CardAll,9,height-59,271,21,L"Для таких же в этой передаче");
+    add(CardSkip,7,height-32,94,26,L"Пропустить");
+    add(CardBoth,104,height-32,79,26,L"Оба");
+    HWND action=add(CardAct,186,height-32,95,26,merge?L"Объединить":L"Заменить");
+    EnableWindow(action,merge || q.replace);
+    ShowWindow(card,compare?SW_SHOW:SW_SHOWNOACTIVATE);
+    if(compare) SetFocus(GetDlgItem(card,CardSkip));
+}
+void UI::answerQuestion(int id){
+    if(!card || modal || !job)return;
+    if(id==CardStop){stop();return;}
+    bool all=SendDlgItemMessage(card,CardAll,BM_GETCHECK,0,0)==BST_CHECKED;
+    int action=0;
+    if(id==CardSkip) action=1;
+    else if(id==CardBoth) action=2;
+    else if(id==CardAct && current.incoming==1 && current.existing==1) action=3;
+    else if(id==CardAct && current.replace){
+        auto message=(all?L"Заменить этот и остальные совпавшие обычные файлы в этой передаче?\n\n":
+            L"Заменить существующий файл?\n\n")+current.path+L"\n\n"+bytes(current.to)+L" → "+bytes(current.from);
+        modal=true;
+        int reply=MessageBoxW(card,message.c_str(),L"Подтвердите замену",MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING);
+        modal=false;
+        if(reply!=IDYES || !card || !job || !job->running())return;
+        action=4;
+    }else return;
+    dismiss();job->decide(action,all);
+}
+LRESULT CALLBACK cardProc(HWND h,UINT m,WPARAM wp,LPARAM lp){
+    if(m==WM_NCDESTROY && h==activeCard)activeCard=nullptr;
+    auto u=byCard(h);
+    if(!u)return DefWindowProc(h,m,wp,lp);
+    switch(m){
+    case WM_CLOSE:u->answerQuestion(CardStop);return 0;
+    case WM_COMMAND:
+        if(HIWORD(wp)==BN_CLICKED)u->answerQuestion(LOWORD(wp));
+        return 0;
+    case WM_ERASEBKGND:return TRUE;
+    case WM_PAINT:{
+        PAINTSTRUCT ps;auto dc=BeginPaint(h,&ps);RECT r;GetClientRect(h,&r);
+        fill(dc,r,panel);SetDCBrushColor(dc,line);FrameRect(dc,&r,(HBRUSH)GetStockObject(DC_BRUSH));
+        EndPaint(h,&ps);return 0;
+    }
+    case WM_CTLCOLORBTN:case WM_CTLCOLORSTATIC:{
+        auto dc=HDC(wp);SetBkColor(dc,panel);SetTextColor(dc,GetDlgCtrlID(HWND(lp))==606?jade:ink);
+        return LRESULT(u->bg);
+    }
+    case WM_DRAWITEM:{
+        auto& d=*reinterpret_cast<DRAWITEMSTRUCT*>(lp);
+        fill(d.hDC,d.rcItem,d.itemState&ODS_SELECTED?selected:d.CtlID==CardStop?panel:line);
+        SelectObject(d.hDC,u->font);
+        label(d.hDC,d.rcItem,text(d.hwndItem),d.itemState&ODS_DISABLED?muted:d.CtlID==CardAct?jade:ink,DT_CENTER);
+        if(d.itemState&ODS_FOCUS)DrawFocusRect(d.hDC,&d.rcItem);
+        return TRUE;
+    }}
+    return DefWindowProc(h,m,wp,lp);
+}
 PanelPtr lookup(HWND w){
     if(w)for(auto& u:panels)if(u->h==w)return u;
     return {};
@@ -587,7 +778,14 @@ void dragMove(UI& u,POINT pt,bool drop){
                 dst=std::make_shared<Session>(t);CloseHandle(t.guard);
                 if(dst->live())u.servers.push_back(dst);else dst.reset();
             }}
-            if(dst)dest=files_directory(dst->target.guard);
+            if(dst){
+                FilesTarget now;
+                if(files_resolve(tab,now)){
+                    if(GetProcessId(now.guard)==GetProcessId(dst->target.guard))dest=files_directory(now.guard,now.hint);
+                    CloseHandle(now.guard);
+                }
+                if(dest.empty())dest=files_directory(dst->target.guard);
+            }
         }
     }
     if(!tab)u.hovered=nullptr;
@@ -644,26 +842,11 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     case WM_ERASEBKGND:return TRUE;
     case WM_PAINT:{
         PAINTSTRUCT ps;HDC dc=BeginPaint(h,&ps);RECT r;GetClientRect(h,&r);fill(dc,r,panel);
-        int x=r.right/2,y=r.bottom-u->px(u->twin?83:r.bottom<u->px(175)?33:61);
+        int x=r.right/2,y=r.bottom-u->px(u->twin || u->picker?35:r.bottom<u->px(175)?33:61);
         fill(dc,{0,y,r.right,y+1},line);if(u->twin) fill(dc,{x,1,x+1,y},line);
         SetDCBrushColor(dc,line);FrameRect(dc,&r,(HBRUSH)GetStockObject(DC_BRUSH));EndPaint(h,&ps);return 0;
     }
-    case WM_GETMINMAXINFO:
-        if(u->twin) ((MINMAXINFO*)lp)->ptMinTrackSize={u->px(640),u->px(300)};
-        return 0;
-    case WM_NCCALCSIZE:return 0; // client-drawn frame; keep native sizing loop
-    case WM_NCHITTEST:
-        if(u->twin){
-            POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};ScreenToClient(h,&p);RECT r;GetClientRect(h,&r);
-            int m=u->px(6);bool l=p.x<m,right=p.x>=r.right-m;
-            if(p.y<m) return l?HTTOPLEFT:right?HTTOPRIGHT:HTTOP;
-            if(p.y>=r.bottom-m) return l?HTBOTTOMLEFT:right?HTBOTTOMRIGHT:HTBOTTOM;
-            if(l || right) return l?HTLEFT:HTRIGHT;
-            if(p.y<u->px(42)){
-                HWND child=ChildWindowFromPointEx(h,p,CWP_SKIPINVISIBLE);
-                if(child==h || child==u->c(Title)) return HTCAPTION;
-            }
-        }break;
+    case WM_NCCALCSIZE:return 0;
     case WM_MOUSEMOVE:
         if(u->drag){u->mouse={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};ClientToScreen(h,&u->mouse);dragMove(*u,u->mouse,false);}break;
     case WM_LBUTTONUP:
@@ -671,19 +854,47 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     case WM_CAPTURECHANGED:
         if(u->drag)finishDrag(*u);break;
     case WM_CLOSE:
-        if(!u->modal){if(u->job){u->closing=true;u->stop();}else DestroyWindow(h);}return 0;
+        if(!u->modal){if(u->job){u->closing=true;u->stop();}else {
+            bool restore=GetActiveWindow()==h;DestroyWindow(h);
+            if(restore){SetActiveWindow(u->owner);SetFocus(u->owner);}
+        }}return 0;
     case WM_NCDESTROY:
-        KillTimer(h,1);if(u->drag)finishDrag(*u);u->h=nullptr;
+        u->dismiss();KillTimer(h,1);if(u->drag)finishDrag(*u);u->h=nullptr;
         panels.erase(std::remove(panels.begin(),panels.end(),u),panels.end());PostMessage(u->owner,WM_APP+79,0,0);break;
     }
     return DefWindowProc(h,msg,wp,lp);
 }
 } // namespace
 
-void files_show(HWND owner,const std::vector<FilesTarget>& targets){
+void files_show(HWND owner,const std::vector<FilesTarget>& targets,FileMode mode,const Str& literal){
     if(targets.empty()) return;
     auto first=std::make_shared<Session>(targets[0]);
-    for(auto u:panels)if(same(first,u->panes[0].server)){
+    if(!first->live())return;
+    bool paste=mode==FileMode::Paste;
+    Str hint=first->target.hint;
+    if(paste){
+        if(!copied.src || !copied.src->live() || copied.paths.empty()){
+            MessageBoxW(owner,L"Сначала выберите файлы в действующем SSH-сеансе.",L"Копирование SFTP",MB_ICONINFORMATION);return;
+        }
+        hint=files_directory(first->target.guard,hint);
+        if(hint.empty()){
+            MessageBoxW(owner,L"Не удалось точно определить папку. Откройте её в списке SFTP и нажмите Ctrl+V.",L"Копирование SFTP",MB_ICONINFORMATION);
+            paste=false;mode=FileMode::Browse;
+        }
+    }
+    for(auto u:panels)if(!u->background && same(first,u->panes[0].server)){
+        if(paste){
+            if(u->job || u->modal || u->drag)MessageBoxW(owner,L"Дождитесь окончания операции в панели назначения.",L"Копирование",MB_ICONINFORMATION);
+            else u->sendTo(copied,first,hint);
+            return;
+        }
+        if(!u->job && !u->modal && !u->drag){
+            if(mode==FileMode::Dual && !u->twin && !u->picker)u->command(Expand,0);
+            if(mode==FileMode::Pick && !u->picker){
+                // Do not close an existing browser to turn it into a picker.
+                u->status(L"Отметьте файлы и нажмите Ctrl+C");
+            }
+        }
         SetForegroundWindow(u->h);SetFocus(u->list(0));return;
     }
     INITCOMMONCONTROLSEX init{sizeof(init),ICC_LISTVIEW_CLASSES};InitCommonControlsEx(&init);
@@ -691,17 +902,35 @@ void files_show(HWND owner,const std::vector<FilesTarget>& targets){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);RegisterClass(&wc);
     auto u=std::make_shared<UI>();u->owner=owner;u->dpi=GetDpiForWindow(owner);if(!u->dpi) u->dpi=96;
     for(auto& t:targets) u->servers.push_back(std::make_shared<Session>(t));
+    u->servers.push_back(u->servers.front()); // same connection, independent destination
+    u->twin=mode==FileMode::Dual;u->picker=mode==FileMode::Pick;
+    u->literal=literal;u->background=paste;
     u->panes[0].server=u->servers.front();panels.push_back(u);
     HWND h=CreateWindowEx(WS_EX_TOOLWINDOW|WS_EX_CONTROLPARENT,cls,L"Файлы на сервере",WS_POPUP|WS_CLIPCHILDREN,
         0,0,1,1,owner,nullptr,wc.hInstance,nullptr);
     if(!h){panels.erase(std::remove(panels.begin(),panels.end(),u),panels.end());return;}
     u->build();if(!SetTimer(h,1,80,nullptr)){DestroyWindow(h);return;}
-    ShowWindow(h,SW_SHOW);SetForegroundWindow(h);u->open(0,remembered(first));PostMessage(owner,WM_APP+79,0,0);
+    if(paste){
+        u->sendTo(copied,first,hint);
+        if(!u->job && u->h)DestroyWindow(h);
+        return;
+    }
+    if(u->twin)SetWindowText(u->c(Expand),L"Одна панель");
+    if(u->picker)SetWindowText(u->c(Title),(L"Быстрый выбор · "+first->target.label).c_str());
+    ShowWindow(h,SW_SHOW);SetForegroundWindow(h);
+    u->open(0,hint.empty()?remembered(first):hint);PostMessage(owner,WM_APP+79,0,0);
 }
 
 bool files_filter(MSG* m){
     if(!m || m->message!=WM_KEYDOWN)return false;
-    auto u=lookup(GetAncestor(m->hwnd,GA_ROOT));
+    auto root=GetAncestor(m->hwnd,GA_ROOT);
+    if(auto card=byCard(root)){
+        if(m->wParam==VK_ESCAPE){card->stop();return true;}
+        if(m->wParam==VK_TAB){SetFocus(GetNextDlgTabItem(root,m->hwnd,GetKeyState(VK_SHIFT)<0));return true;}
+        if(m->wParam==VK_RETURN){if(!(m->lParam&(1L<<30)))SendMessage(m->hwnd,BM_CLICK,0,0);return true;}
+        return false;
+    }
+    auto u=lookup(root);
     if(!u || u->modal || (m->hwnd!=u->h && !IsChild(u->h,m->hwnd)) || m->message!=WM_KEYDOWN) return false;
     int id=GetDlgCtrlID(m->hwnd),side=id>=PathR;
     if(id==Combo && SendMessage(m->hwnd,CB_GETDROPPEDSTATE,0,0)) return false;
@@ -715,6 +944,7 @@ bool files_filter(MSG* m){
     if(m->wParam==VK_RETURN){
         if(m->lParam&(1L<<30)) return true;
         if(id==Path || id==PathR) u->open(side,text(m->hwnd));
+        else if(id==List && u->picker)u->acceptPick();
         else if(id==List || id==ListR) u->enter(side,ListView_GetNextItem(m->hwnd,-1,LVNI_FOCUSED));
         else if(id==Local) u->command(Download,0);
         else if(id==Combo) SendMessage(m->hwnd,CB_SHOWDROPDOWN,TRUE,0);
@@ -724,7 +954,7 @@ bool files_filter(MSG* m){
     if(m->wParam==VK_F5){u->command(side?RefreshR:Refresh,0);return true;}
     if(m->wParam==VK_BACK && (id==List || id==ListR)){u->command(side?UpR:Up,0);return true;}
     if(m->wParam=='A' && GetKeyState(VK_CONTROL)<0){
-        if(id==List || id==ListR){ListView_SetItemState(m->hwnd,-1,LVIS_SELECTED,LVIS_SELECTED);}
+        if(id==List || id==ListR){ListView_SetItemState(m->hwnd,-1,GetKeyState(VK_SHIFT)<0?0:LVIS_SELECTED,LVIS_SELECTED);}
         else if(id==Path || id==PathR || id==Local) SendMessage(m->hwnd,EM_SETSEL,0,-1);
         else return false;
         return true;
@@ -732,29 +962,81 @@ bool files_filter(MSG* m){
     return false;
 }
 
+namespace {
+std::filesystem::path comparePath(){
+    wchar_t buf[32768];auto n=GetEnvironmentVariableW(L"VULPORYN_TEST_DIR",buf,32768);
+    bool test=n!=0;
+    if(!test)n=GetEnvironmentVariableW(L"LOCALAPPDATA",buf,32768);
+    if(!n || n>=32768 || !std::filesystem::path(buf).is_absolute())return {};
+    auto root=std::filesystem::path(buf);if(!test)root/=L"Vulporyn";
+    return root/L"compare-center";
+}
+}
+bool files_compare(){
+    auto file=comparePath();if(file.empty())return false;
+    HANDLE f=CreateFileW(file.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,
+        OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    if(f==INVALID_HANDLE_VALUE)return false;
+    char v[2]{};DWORD n=0;bool result=ReadFile(f,v,2,&n,nullptr) && n==1 && v[0]=='1';
+    CloseHandle(f);return result;
+}
+void files_toggle_compare(HWND owner){
+    auto file=comparePath();bool ok=false;
+    if(!file.empty()){
+        CreateDirectoryW(file.parent_path().c_str(),nullptr);
+        auto tmp=file.wstring()+L"."+to_wstring(GetCurrentProcessId())+L".tmp";
+        char value=files_compare()?'0':'1';
+        HANDLE f=CreateFileW(tmp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(f!=INVALID_HANDLE_VALUE){
+            DWORD n=0;ok=WriteFile(f,&value,1,&n,nullptr) && n==1;CloseHandle(f);
+            ok=ok && MoveFileExW(tmp.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+            if(!ok)DeleteFileW(tmp.c_str());
+        }
+    }
+    if(!ok)MessageBoxW(owner,L"Не удалось сохранить вид сравнения файлов.",L"Передачи",MB_ICONWARNING);
+}
+bool files_in_use(const Tab* tab){
+    if(!tab)return false;
+    for(auto& u:panels){
+        auto j=u->job;
+        if(j && j->ticket && (j->src->target.tab==tab || (j->dst && j->dst->target.tab==tab))){
+            if(u->card)SetForegroundWindow(u->card);else transfers::history();
+            return true;
+        }
+    }
+    return false;
+}
 bool files_can_close(HWND owner){
     auto all=panels;
-    for(auto& u:all)if(u->owner==owner && (u->modal || u->job)){ShowWindow(u->h,SW_SHOW);SetForegroundWindow(u->h);return false;}
+    for(auto& u:all)if(u->owner==owner && (u->modal || u->job)){
+        if(u->card)SetForegroundWindow(u->card);
+        else if(!u->background && IsWindowVisible(u->h))SetForegroundWindow(u->h);
+        else if(u->job && u->job->ticket && (transfers::folded || !IsWindowVisible(transfers::hub)))
+            transfers::history();
+        return false;
+    }
     for(auto& u:all)if(u->owner==owner && u->h)DestroyWindow(u->h);
     copied={};folders.clear();return true;
 }
-std::wstring files_directory(HANDLE guard){
+std::wstring files_directory(HANDLE guard,const Str& hint){
     if(!guard || WaitForSingleObject(guard,0)!=WAIT_TIMEOUT)return {};
     auto pid=GetProcessId(guard);
-    for(auto& u:panels)for(int i=0;pid && i<=(u->twin?1:0);++i){auto& p=u->panes[i];
-        if(p.live() && GetProcessId(p.server->target.guard)==pid)return p.cwd;}
-    for(auto& f:folders)if(pid && f.server->live() && GetProcessId(f.server->target.guard)==pid)return f.path;
+    for(auto& u:panels)if(!u->background && !u->picker && IsWindowVisible(u->h)){
+        for(int i=0;pid && i<=(u->twin?1:0);++i){auto& p=u->panes[i];
+            if(p.live() && GetProcessId(p.server->target.guard)==pid && text(u->path(i))==p.cwd)return p.cwd;}
+    }
+    if(!hint.empty() && (hint.front()==L'/' || hint==L"~" || hint.rfind(L"~/",0)==0))return hint;
     return {};
 }
 void files_sync(HWND owner){
     auto all=panels;
-    for(auto& u:all)if(u->owner==owner && u->h && !u->twin){
+    for(auto& u:all)if(u->owner==owner && u->h && !u->background){
         RECT r{};bool visible=files_area(owner,u->tab(),&r) && u->panes[0].live();
         if(visible)u->position();else if(u->drag){SetWindowPos(u->h,nullptr,-32000,-32000,0,0,SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOSIZE);continue;}
         if(visible!=bool(IsWindowVisible(u->h)))ShowWindow(u->h,visible?SW_SHOWNA:SW_HIDE);
     }
 }
 int files_height(const Tab* tab){
-    for(auto& u:panels)if(u->tab()==tab && !u->twin && u->panes[0].live() && IsWindowVisible(u->h))return u->reserved;
+    for(auto& u:panels)if(u->tab()==tab && !u->background && u->panes[0].live() && IsWindowVisible(u->h))return u->reserved;
     return 0;
 }

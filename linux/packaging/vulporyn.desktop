@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Vulporyn
+GenericName=Terminal Emulator
+GenericName[ru]=Эмулятор терминала
+Comment=Local terminal, SSH sessions and SFTP transfers
+Comment[ru]=Локальный терминал, сеансы SSH и передача файлов по SFTP
+Exec=vulporyn
+Icon=vulporyn
+Terminal=false
+StartupNotify=true
+StartupWMClass=Vulporyn
+Categories=System;TerminalEmulator;
+Keywords=SSH;SFTP;Shell;Console;
+Keywords[ru]=SSH;SFTP;Оболочка;Консоль;Терминал;

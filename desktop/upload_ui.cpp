@@ -137,13 +137,13 @@ struct Panel {
         return s;
     }
     static bool valid(const Str& s){
-        return !s.empty() && s.front()==L'/' && s.find(L'\\')==Str::npos &&
+        return !s.empty() && (s.front()==L'/' || s==L"~" || s.rfind(L"~/",0)==0) && s.find(L'\\')==Str::npos &&
             std::none_of(s.begin(),s.end(),[](wchar_t c){return c<32 || c==127;});
     }
     void validate(){
         const bool ok=valid(path());
         EnableWindow(ctl(Send),ok);
-        text(Status,ok?L"Проверьте папку назначения":L"Укажите абсолютный путь на сервере, начиная с /.");
+        text(Status,ok?L"Проверьте папку назначения":L"Начните путь с / или с ~/ для домашней папки SFTP.");
     }
     bool build(const wchar_t* endpoint){
         normal=CreateFont(-px(13),0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
@@ -281,6 +281,11 @@ struct Panel {
             else if(asking && id==ApplyLabel) SendMessage(ctl(Apply),BM_CLICK,0,0);
             else if(asking && id>=Skip && id<=Both){
                 bool all=SendMessage(ctl(Apply),BM_GETCHECK,0,0)==BST_CHECKED;
+                if(id==Replace){
+                    Str message=all?L"Заменить этот и другие совпавшие файлы в этой передаче?":L"Заменить существующий файл?";
+                    message+=L"\n\n"+job->remote;
+                    if(MessageBoxW(h,message.c_str(),L"Подтвердите замену",MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES || cancelling)return;
+                }
                 job->ticket->asking=false;conflict(false);text(Status,L"Отправка файлов");text(Detail,L"");
                 job->answer(id-Skip+1,all);
             }
@@ -335,7 +340,7 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
 }
 } // namespace
 
-extern "C" void upload_show(HWND owner,const wchar_t* endpoint,Args argv,int argc,Args env,int envc,Args paths,int count,HANDLE guard){
+extern "C" void upload_show(HWND owner,const wchar_t* endpoint,Args argv,int argc,Args env,int envc,Args paths,int count,HANDLE guard,const wchar_t* prompt){
     for(auto p:reviews)if(!p->busy && !p->complete){SetForegroundWindow(p->h);MessageBeep(MB_ICONINFORMATION);return;}
     for(auto p:reviews)if(p->busy && !p->asking)ShowWindow(p->h,SW_HIDE);
     if(!endpoint || !argv || argc<1 || envc<0 || (envc && !env) || !paths || count<1) return;
@@ -362,9 +367,9 @@ extern "C" void upload_show(HWND owner,const wchar_t* endpoint,Args argv,int arg
     DwmSetWindowAttribute(h,35,&panel,sizeof(panel));
     if(!ui->build(endpoint)){DestroyWindow(h);return;}
     if(guard){
-        const auto hint=files_directory(guard);
+        const auto hint=files_directory(guard,prompt?prompt:L"");
         if(!hint.empty() && hint.size()<32768 && Panel::valid(hint)){
-            SetDlgItemTextW(h,Folder,L"Папка из SFTP · проверьте путь перед отправкой");
+            SetDlgItemTextW(h,Folder,hint.front()==L'~'?L"~ — домашняя папка SFTP · проверьте путь":L"Папка назначения · проверьте путь перед отправкой");
             SetDlgItemTextW(h,Dest,hint.c_str());
         }
     }

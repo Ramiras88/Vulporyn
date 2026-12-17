@@ -1,0 +1,96 @@
+window.vulp, .vulp stack, .vulp paned, vte-terminal {background:#101421;color:#dce3f2;}
+.vulp decoration {border:1px solid #293549;border-radius:6px;box-shadow:0 6px 22px alpha(black,0.42);}
+.vulp .titlebar, #tabbar {background:#171d2c; background-image:none; border:none; border-radius:0;box-shadow:none;padding:0;margin:0;min-height:30px;color:#98abc0;font:13px Sans;}
+#tabbar button, .files button, button.tiny {background:none;border:none;box-shadow:none;text-shadow:none;color:#98abc0;min-width:0;min-height:0;padding:0 4px;margin:0;border-radius:0;}
+#tabbar button {font:17px Sans;padding:0;}
+#tabbar button:hover,.files button:hover,button.tiny:hover {background:#29364b;color:#e9f1fb;}
+#tabbar .close:hover {background:#b53f57;color:white;}
+#tabbar .tab {background:#171d2c;box-shadow:inset 0 -2px transparent;}
+#tabbar .tab:hover {background:#1c2535;}
+#tabbar .tab.tabtarget {background:#2b404a;box-shadow:inset 0 -2px #5cdeb2;}
+#tabbar .tab.current {color:#e9f1fb;background:#202a3b; box-shadow:inset 0 -2px #5cdeb2;}
+#tabbar .tab.remote.current {box-shadow:inset 0 -2px #be9cf0;}
+#tabbar .tab.hoverfiles {background:#233b3d;box-shadow:inset 0 -2px #5cdeb2;}
+#tabbar .tab .symbol {color:#98abc0;font:13px Monospace;}
+#tabbar .tab.current .symbol, .jade {color:#5cdeb2;}
+#tabbar .tab.remote .symbol {color:#be9cf0;}
+#tabbar .tab button {font:12px Sans;}
+vte-terminal {padding:6px 10px 5px;}
+.split .edge {background:#283346;min-height:2px;}
+.split .edge.on {background:#5cdeb2;}
+.vulp paned > separator {background:#42546a;min-width:3px;min-height:3px;}
+.vulp paned > separator:hover {background:#5cdeb2;}
+.files {background:#1a2030;border-bottom:1px solid #303b50;color:#dce3f2;padding:4px 7px;font:13px Sans;}
+.files treeview {background:#1a2030;color:#dce3f2; -GtkTreeView-vertical-separator:5;}
+.files treeview:selected {background:#253d41;color:#f1fff9;}
+.files entry {background:#101421;min-height:23px;border:0;border-radius:2px;padding:0 5px;color:#e5efef;}
+.files .small, .muted {color:#98abc0;font:12px Sans;}
+.files button {min-height:24px;padding:0 5px;}
+.files button.primary {background:#5cdeb2;color:#111927;}
+button.indicator {font:12px Sans;background:#202f3e;color:#79e7c2;border:0;padding:0;min-height:0;border-radius:3px;box-shadow:none;text-shadow:none;}
+button.indicator label {padding:2px 8px;}
+button.indicator progressbar,button.indicator trough,button.indicator progress {min-height:2px;min-width:0;margin:0;padding:0;border:none;box-shadow:none;border-radius:0;}
+button.indicator trough {background:#35485d;}
+button.indicator progress {background:#5cdeb2;}
+dialog,.popup,menu {background:#1a2030;color:#dce3f2;}
+menuitem {padding:5px 13px;} menuitem:hover {background:#2b384b;}
+dialog entry, dialog list {color:#e9f1fb;background:#101421;} dialog row:selected {background:#253d41;}
+.conflict {background:#1a2233;border:1px solid #39475e;border-radius:6px;color:#dce3f2;}
+.conflict label {font:11px Sans;}
+.conflict button {min-height:21px;min-width:0;padding:0 4px;background:#253047;color:#dce3f2;border:1px solid #354258;border-radius:4px;box-shadow:none;text-shadow:none;}
+.conflict button.primary {background:#5cdeb2;color:#101421;}
+.conflict button:hover {border-color:#5cdeb2;}
+.conflict button.replace {color:#ffb5a6;}
+.conflict checkbutton,.conflict check {padding:0;margin:0;min-height:14px;min-width:14px;}
+.ssh-shade {background:alpha(#080d18,0.44);}
+.ssh-manager {background:#1a2030;color:#e5edf8;border:1px solid #354258;border-radius:7px;padding:12px;font:13px Sans;}
+.ssh-manager.drawer {border-radius:0;border-width:0 1px 0 0;}
+.ssh-manager .heading {font-weight:600;font-size:15px;}
+.vulp .ssh-manager stack,.ssh-manager viewport,.ssh-manager list,.ssh-manager scrolledwindow {background:#1a2030;border:none;}
+.ssh-manager scrolledwindow {box-shadow:none;}
+.ssh-manager .muted {color:#afbed1;font:12px Sans;}
+.ssh-manager button,.ssh-manager entry {background:#222d40;color:#dce3f2;box-shadow:none;text-shadow:none;border:1px solid transparent;min-width:0;min-height:26px;padding:0 6px;border-radius:4px;}
+.ssh-manager entry {background:#101421;min-height:30px;border-color:#354258;caret-color:#5cdeb2;}
+.ssh-manager button {font:12px Sans;}
+.ssh-manager button:hover,.ssh-manager row:hover {background:#2b384b;color:#f5fbff;}
+.ssh-manager button:checked,.ssh-manager button.chosen {color:#79e7c2;background:#203d40;}
+.ssh-manager button.primary {padding:0 11px;background:#5cdeb2;color:#101421;font-weight:600;}
+.ssh-manager button.primary:hover {background:#83ebc7;}
+.ssh-manager button:disabled {background:transparent;color:#8296ac;}
+.ssh-manager entry:focus,.ssh-manager button:focus,.ssh-manager row:focus {border-color:#5cdeb2;outline:none;}
+.ssh-manager row {padding:4px 7px;min-height:25px;border:1px solid transparent;border-radius:4px;color:#dce3f2;}
+.ssh-manager row:selected {background:#263e4d;color:#f1fff9;}
+.ssh-manager .ssh-details {padding:10px 8px 0 14px;border-left:1px solid #354258;}
+.ssh-manager .profile-actions button {min-height:30px;font-weight:600;}
+.ssh-manager .inline-actions {border-top:1px solid #354258;padding-top:10px;}
+.ssh-manager .inline-actions button:not(.primary) {font-weight:normal;}
+.ssh-manager .warning,.ssh-manager button.danger {color:#ffb5a6;}
+.ssh-manager.key-editor.drawer {border-width:0 0 0 1px;}
+.key-editor .chord {font:12px Monospace;color:#c0cfe4;}
+.key-editor .chord.modified,.key-editor row:selected .chord {color:#79e7c2;}
+.key-editor button {padding:0 5px;}
+.key-editor row {min-height:23px;}
+.files button.server {color:#c4a4fc;}
+.files button.local, .files button.jade {color:#5cdeb2;}
+/* SSH profile accents share the existing tab glyph and underline. */
+.ssh-manager button.swatch {min-width:20px;min-height:20px;padding:0;border:2px solid #1a2030;border-radius:20px;color:#101421;}
+.ssh-manager button.swatch:checked {color:#101421;}
+.ssh-manager button.swatch:hover,.ssh-manager button.swatch:focus {border-color:#eff6ff;}
+#tabbar .tab.profile-jade .symbol,.ssh-manager image.profile-jade {color:#5cdeb2;}
+#tabbar .tab.current.profile-jade {box-shadow:inset 0 -2px #5cdeb2;}
+.ssh-manager button.swatch.profile-jade {background:#5cdeb2;}
+#tabbar .tab.profile-blue .symbol,.ssh-manager image.profile-blue {color:#85bffa;}
+#tabbar .tab.current.profile-blue {box-shadow:inset 0 -2px #85bffa;}
+.ssh-manager button.swatch.profile-blue {background:#85bffa;}
+#tabbar .tab.profile-iris .symbol,.ssh-manager image.profile-iris {color:#c5a1ff;}
+#tabbar .tab.current.profile-iris {box-shadow:inset 0 -2px #c5a1ff;}
+.ssh-manager button.swatch.profile-iris {background:#c5a1ff;}
+#tabbar .tab.profile-amber .symbol,.ssh-manager image.profile-amber {color:#ffbf69;}
+#tabbar .tab.current.profile-amber {box-shadow:inset 0 -2px #ffbf69;}
+.ssh-manager button.swatch.profile-amber {background:#ffbf69;}
+#tabbar .tab.profile-rose .symbol,.ssh-manager image.profile-rose {color:#ff879c;}
+#tabbar .tab.current.profile-rose {box-shadow:inset 0 -2px #ff879c;}
+.ssh-manager button.swatch.profile-rose {background:#ff879c;}
+#tabbar .tab.profile-ice .symbol,.ssh-manager image.profile-ice {color:#76dce8;}
+#tabbar .tab.current.profile-ice {box-shadow:inset 0 -2px #76dce8;}
+.ssh-manager button.swatch.profile-ice {background:#76dce8;}

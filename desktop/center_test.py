@@ -39,4 +39,5 @@ with fixture() as f:
     finally:
         for h in dialogs:
             if g.IsWindow(h):g.PostMessage(h,16,0,0)
-        time.sleep(.5);app.close();wait(lambda:not f.ready.is_set(),'SSH release')
+        app.close()
+        wait(lambda:not f.ready.is_set(),'SSH release')
