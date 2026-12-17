@@ -4,3 +4,25 @@ linux/desktop/* text eol=lf
 linux/desktop/jade.png binary
 linux/packaging/* text eol=lf
 shared/*.cmd text eol=crlf
+
+# Count shipped code, not prototypes, tests, benchmarks or build tooling.
+sketches/** -linguist-detectable
+spikes/** -linguist-detectable
+*_test.cpp -linguist-detectable
+*_tests.rs -linguist-detectable
+*_test.py -linguist-detectable
+test_*.py -linguist-detectable
+test-*.py -linguist-detectable
+test-*.sh -linguist-detectable
+desktop/*_bench.py -linguist-detectable
+desktop/*_fixture.py -linguist-detectable
+desktop/ssh_flow.py -linguist-detectable
+desktop/memory.py -linguist-detectable
+desktop/check.py -linguist-detectable
+desktop/build.cmd -linguist-detectable
+desktop/build.rs -linguist-detectable
+shared/check.cmd -linguist-detectable
+linux/check-shared.sh -linguist-detectable
+linux/mint-check.sh -linguist-detectable
+linux/desktop/*smoke.py -linguist-detectable
+linux/packaging/build.py -linguist-detectable
