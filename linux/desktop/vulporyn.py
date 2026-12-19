@@ -68,7 +68,9 @@ from vp_files import (  # noqa: E402
     Transfers,
     attach_drop,
     attach_tab_hover,
+    blocked,
     choose_upload,
+    notice,
     paste_files,
     quick_files,
 )
@@ -138,6 +140,8 @@ class Pane:
         self.cancellable = None
         self.term.connect("child-exited", self.exited)
         self.term.connect("focus-in-event", self.focused)
+        self.term.connect("key-press-event", self.terminal_key)
+        self.term.connect("scroll-event", self.scroll)
         self.term.connect("button-press-event", self.clicked)
         self.term.connect("button-release-event", self.pointer_navigation)
         attach_drop(self.term, self)
@@ -289,6 +293,10 @@ class Pane:
         bar.show_all()
 
     def rejoin(self, target):
+        epoch = self.app.ws.lock_epoch
+        if blocked(self.app, self):
+            return
+
         def permitted():
             return (
                 self.live
@@ -313,7 +321,7 @@ class Pane:
             True,
         ):
             return
-        valid = permitted() and self.app.ws.focus is self
+        valid = permitted() and self.app.ws.focus is self and not blocked(self.app, self, epoch=epoch)
         self.dismiss_retry()
         if valid:
             self.app.new(target, self.cwd(), self.program)
@@ -372,6 +380,25 @@ class Pane:
         self.app.select(self)
         return False
 
+    def terminal_key(self, term, event):
+        # Window shortcuts (including selection copy and search) ran first.
+        if term.get_input_enabled() or self.ended:
+            return False
+        if not event.is_modifier:
+            notice(self.app, "Только просмотр")
+        return True
+
+    def scroll(self, term, event):
+        if term.get_input_enabled():
+            return False
+        # Scroll locally even when the foreground program requests mouse reports.
+        delta = event.delta_y if event.direction == Gdk.ScrollDirection.SMOOTH else (
+            -1 if event.direction == Gdk.ScrollDirection.UP else 1
+        )
+        adj = term.get_vadjustment()
+        adj.set_value(adj.get_value() + delta * 3)
+        return True
+
     def pointer_navigation(self, term, event):
         if self.panel and event.button == 1 and not term.get_has_selection():
             self.panel.navigation()
@@ -379,6 +406,12 @@ class Pane:
 
     def clicked(self, term, event):
         self.app.select(self)
+        if event.button == 1 and not term.get_input_enabled():
+            # VTE otherwise suppresses local selection in mouse-tracking mode.
+            event.state |= SHIFT
+        if event.button == 2 and not term.get_input_enabled():
+            notice(self.app, "Только просмотр")
+            return True
         if event.button != 3 or event.state & (CTRL | ALT):
             return False
         if event.type != Gdk.EventType.BUTTON_PRESS or self.app.ws.focus is not self:
@@ -419,6 +452,8 @@ class Pane:
             return None
         if self.app.ws.focus is not self:
             return None
+        if not self.term.get_input_enabled():
+            return None
         get_group = getattr(os, "tcgetpgrp", None)
         pty = self.term.get_pty()
         if not pty or not get_group:
@@ -431,12 +466,15 @@ class Pane:
             group = get_group(fd)
             key, endpoint = self.foreground()
             if group > 0 and get_group(fd) == group:
-                return (self.pid, fd, group, key), endpoint
+                return (self.pid, fd, group, key, self.app.ws.lock_epoch), endpoint
         except (OSError, ValueError):
             pass
         return None
 
     def paste(self, expected=None):
+        if not self.term.get_input_enabled():
+            notice(self.app, "Только просмотр")
+            return
         target = self.paste_target()
         if target is None or (expected is not None and target != expected):
             return
@@ -519,11 +557,16 @@ class Pane:
             return False
         if self.mux and status and not ssh_interrupted(status):
             alert(self.app.window, "Канал SSH закрыт. Проверьте сессию в списке.")
-        if not (self.endpoint and ssh_interrupted(status) and self.app.reconnect_policy.enabled()):
+        if not (self.endpoint and ssh_interrupted(status)):
+            return self.app.drop(self)
+        retry = self.app.reconnect_policy.enabled()
+        if not retry and not self.app.ws.owner(self).locked:
             return self.app.drop(self)
         self.app.detach_files(self)
         self.release_transport()
         self.term.set_input_enabled(False)
+        if not retry:
+            return False
         bar = self.retry_bar = pack(self.box, style(Gtk.Box(spacing=4), "files"))
         message = pack(bar, label("SSH завершён · " + self.endpoint.label), True)
         message.set_tooltip_text(self.endpoint.label)
@@ -536,7 +579,7 @@ class Pane:
                 "primary",
             ),
         )
-        pack(bar, button("×", lambda: self.app.drop(self), "Закрыть завершённый сеанс", 22))
+        pack(bar, button("×", lambda: self.app.close_panes([self]), "Закрыть завершённый сеанс", 22))
         bar.show_all()
         self.app.restyle()
         return False
@@ -581,6 +624,8 @@ def load_icon():
 
 
 class Desktop:
+    session_workers = 0
+
     def __init__(self):
         init_style()
         self.log_mode = log_mode(profile_file())
@@ -673,6 +718,47 @@ class Desktop:
             self.capacity = capacity
             GLib.idle_add(self.draw_tabs)
 
+    def set_locked(self, page, locked):
+        if self.closed or page not in self.ws.pages or page.locked == locked:
+            return
+        # A local job may have no pane; never arm the lock while a worker
+        # can still write. Pending includes queued and cancelling transfers.
+        if locked and (self.jobs or self.file_editor):
+            notice(self, "Дождитесь передач и закройте редактор SFTP")
+            return
+        if locked and (self.sessions or self.session_workers):
+            notice(self, "Дождитесь ответа и закройте список сессий")
+            return
+        if locked and any(not p.pid and not p.ended for p in page.panes):
+            notice(self, "Дождитесь открытия сеанса")
+            return
+        page.locked = locked
+        self.ws.lock_epoch += 1
+        for pane in page.panes:
+            pane.term.set_input_enabled(not locked and not pane.ended)
+        if self.note:
+            self.note.destroy()
+            self.note = None
+        self.restyle()
+
+    @staticmethod
+    def draw_lock(symbol, cr, page):
+        if not page.locked:
+            return False
+        cr.translate((symbol.get_allocated_width() - 18) / 2,
+                     (symbol.get_allocated_height() - 18) / 2)
+        cr.set_source_rgb(245 / 255, 199 / 255, 126 / 255)
+        cr.set_line_width(1.6)
+        cr.move_to(5.5, 7.5)
+        cr.line_to(5.5, 5)
+        cr.curve_to(5.5, .4, 12.5, .4, 12.5, 5)
+        cr.line_to(12.5, 7.5)
+        cr.rectangle(3.5, 7.5, 11, 8)
+        cr.move_to(9, 10.5)
+        cr.line_to(9, 12.5)
+        cr.stroke()
+        return True
+
     def draw_tabs(self):
         if self.closed or not self.ws.pages:
             return False
@@ -701,6 +787,7 @@ class Desktop:
             tab.add(line)
             symbol = pack(line, style(label(""), "symbol"), False, 6)
             symbol.set_size_request(19, -1)
+            symbol.connect("draw", self.draw_lock, page)
             title = pack(line, label(""), True)
             pack(line, button("×", lambda p=page: self.close_page(p), "Закрыть вкладку", 24))
             self.buttons[page] = (tab, symbol, title)
@@ -721,7 +808,9 @@ class Desktop:
             symbol.set_text("×" if p.retry_bar else "▣" if p.endpoint or p.manual else ">_")
             display = p.manual.label if p.manual else p.title
             title.set_text(self.tab_title(page))
-            tab.set_tooltip_text(p.endpoint.label if p.endpoint else display)
+            symbol.queue_draw()
+            tip = p.endpoint.label if p.endpoint else display
+            tab.set_tooltip_text(tip + (" · Только просмотр" if page.locked else ""))
         if self.ws.page:
             page = self.ws.page
             for pane in page.panes:
@@ -890,7 +979,7 @@ class Desktop:
 
     def split(self, axis, other=None):
         p = self.ws.focus
-        if not p or not self.ws.page:
+        if not p or not self.ws.page or blocked(self, p):
             return
         page = self.ws.page
         if p.ended and not other and len(page.panes) == 1:
@@ -963,6 +1052,9 @@ class Desktop:
     def close_panes(self, panes):
         if self.closed or not panes or self.close_blocked(panes):
             return
+        if blocked(self, *panes, active=False):
+            return
+        epoch = self.ws.lock_epoch
         page = self.ws.owner(panes[0])
         if not page:
             return
@@ -977,7 +1069,8 @@ class Desktop:
         ):
             return
         # A confirmation runs a nested main loop: the split or queue may have changed.
-        if self.closed or tuple(page.panes) != original or self.close_blocked(panes):
+        if (self.closed or tuple(page.panes) != original or self.close_blocked(panes)
+                or blocked(self, *panes, epoch=epoch, active=False)):
             return
         for p in panes:
             self.drop(p)
@@ -1122,7 +1215,11 @@ class Desktop:
                     pane.dismiss_retry()
             offline = [p for page in self.ws.pages for p in page.panes if p.retry_bar]
             for p in offline:
-                self.drop(p)
+                self.close_panes([p])
+                if p.live:  # Keep protected scrollback, not a stale reconnect action.
+                    p.retry_bar.destroy()
+                    p.retry_bar = p.retry_button = None
+                    self.restyle()
 
     def show_ssh_details(self, pane):
         if (
@@ -1150,6 +1247,7 @@ class Desktop:
             or not old.live
             or not old.endpoint
             or not self.ws.owner(old)
+            or blocked(self, old)
         ):
             return False
         if active:
@@ -1168,6 +1266,7 @@ class Desktop:
         if not self.can_retry(old, active):
             return
         page = self.ws.owner(old)
+        epoch = self.ws.lock_epoch
         self.ws.page, page.current = page, old
         self.activate()
         title = (
@@ -1182,7 +1281,7 @@ class Desktop:
         ):
             return
         # A modal dialog runs a nested GTK loop. Recheck both the owner and the policy.
-        if not self.can_retry(old, active) or self.ws.focus is not old:
+        if self.ws.lock_epoch != epoch or not self.can_retry(old, active) or self.ws.focus is not old:
             return
         if not os.access("/usr/bin/ssh", os.X_OK) or not os.access(old.start, os.X_OK):
             alert(self.window, "Проверьте доступ к OpenSSH и локальной рабочей папке.")
@@ -1274,6 +1373,15 @@ class Desktop:
     def menu(self, event=None):
         pane = self.ws.focus
         page = self.ws.page
+        epoch = self.ws.lock_epoch
+
+        def guarded(action):
+            def invoke(*_):
+                if (not self.closed and epoch == self.ws.lock_epoch and self.ws.page is page
+                        and self.ws.focus is pane):
+                    action()
+            return invoke
+
         hint = self.keys.hint
         allowed = self.reconnect_policy.enabled()
         switch = Gtk.CheckMenuItem.new_with_label("Ручное переподключение SSH")
@@ -1318,7 +1426,7 @@ class Desktop:
             active = not pane.ended
             if allowed and (pane.retry_bar or (active and pane.ready())):
                 retry = Gtk.MenuItem.new_with_label("Переподключить SSH…")
-                retry.connect("activate", lambda _: self.retry_ssh(pane, active=active))
+                retry.connect("activate", guarded(lambda: self.retry_ssh(pane, active=active)))
                 if active and self.transferring(pane):
                     retry.set_sensitive(False)
                     retry.set_tooltip_text("Дождитесь завершения передач этого сеанса.")
@@ -1331,9 +1439,16 @@ class Desktop:
                              ("Фоновая сессия…", lambda: self.open_sessions(pane, key, True)), ("", None)]
                 if pane.tmux:
                     items.insert(2, ("Отсоединиться…", lambda: self.close_panes([pane])))
+        if page:
+            lock = not page.locked
+            items.insert(0, ("Только просмотр" if lock else "Снять блокировку",
+                             lambda: self.set_locked(page, lock)))
+        items = [(title, guarded(fn) if fn else None) for title, fn in items]
         self.popup = menu_for(items, None if event else self.chevron, event)
 
     def open_sessions(self, pane, key, create=False):
+        if blocked(self, pane):
+            return
         if (self.closed or self.manager or self.editor or self.spaces or self.sessions
                 or self.ws.focus is not pane or not pane.live or not pane.pid or pane.ended):
             return
@@ -1393,6 +1508,8 @@ class Desktop:
         dlg.destroy()
 
     def ssh(self, beside=False, view=None):
+        if beside and blocked(self, self.ws.focus):
+            return
         if self.manager:
             if view:
                 self.manager.switch(view)
@@ -1514,6 +1631,8 @@ class Desktop:
         elif cmd == "sh":
             return self.new(start=p.cwd(), program="/bin/sh")
         elif cmd == "clone":
+            if self.ws.page.locked:
+                return notice(self, "Только просмотр")
             return self.new(p.endpoint, p.cwd(), p.program, adjacent=True)
         elif cmd in ("vertical", "horizontal"):
             return self.split(cmd)

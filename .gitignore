@@ -39,6 +39,8 @@
 !/linux/desktop/vp_edit_ui.py
 !/linux/desktop/test_edit.py
 !/linux/desktop/edit_smoke.py
+!/linux/desktop/lock_smoke.py
+!/linux/desktop/test_lock.py
 !/linux/desktop/resume_smoke.py
 !/linux/desktop/vp_manual.py
 !/linux/desktop/vp_paths.py
@@ -91,6 +93,9 @@
 !/desktop/edit_text_test.cpp
 !/desktop/edit_abi_test.py
 !/desktop/edit_test.py
+!/desktop/lock_test.py
+!/desktop/lock_copy_test.py
+!/desktop/files_lock_test.cpp
 !/desktop/search_test.py
 !/desktop/logs_test.py
 !/desktop/src/ssh.rs

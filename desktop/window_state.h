@@ -51,6 +51,8 @@ struct Page {
   float fraction = .5f;
   std::wstring name;
   Remote host[2];
+  bool viewOnly = false;
+  ULONGLONG lockNoticeUntil = 0;
   const Remote &remote() const { return host[second ? 1 : 0]; }
   const wchar_t *label() const {
     if (!name.empty())

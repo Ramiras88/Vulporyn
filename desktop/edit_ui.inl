@@ -78,7 +78,7 @@ struct Editor {
         ShowWindow(c(Legend),compare?SW_SHOW:SW_HIDE);
         SetWindowText(c(Back),compare?L"К правкам":L"Закрыть");
         SetWindowText(c(Save),compare?L"Сохранить копию":L"Сохранить");
-        EnableWindow(c(Save),loaded && !busy && live() && (!compare || !allowCopy));
+        EnableWindow(c(Save),loaded && !busy && live() && !server->locked() && (!compare || !allowCopy));
         if(loaded && GetActiveWindow()==h)SetFocus(c(compare?Delta:Body));
     }
     void changes(){
@@ -124,6 +124,7 @@ struct Editor {
     }
     void begin(int op){
         if(busy || question || (op && !loaded) || (op==2 && allowCopy))return;
+        if(server->locked()){note(files::readOnly);return;}
         if(!live()){note(L"Сеанс SSH закрыт. Подключение не заменено.");return;}
         if(op){
             if(!edittext::encode(text(c(Body)),format,draft)){
@@ -141,7 +142,7 @@ struct Editor {
         if(!busy){
             if(allowCopy && GetTickCount64()>=allowCopy){
                 allowCopy=0;
-                if(conflict && live())EnableWindow(c(Save),TRUE);
+                if(conflict && live() && !server->locked())EnableWindow(c(Save),TRUE);
             }
             if(loaded && !live() && IsWindowEnabled(c(Save))){
                 EnableWindow(c(Save),FALSE);note(L"Сеанс SSH закрыт. Текст остался в редакторе. Скопируйте его перед закрытием.");
@@ -225,6 +226,8 @@ bool focus(){
 void open(UI& u,int side,int index){
     if(u.job || u.modal || u.drag || u.picker || (side && !u.twin) || focus())return;
     auto& pane=u.panes[side];
+    if(u.blocked(pane.server))return;
+    files::Pending pending(u.tab(),pane.server->target.tab);
     if(!pane.live() || !pane.server->target.guard || pane.cwd.empty() || text(u.path(side))!=pane.cwd ||
        index<0 || size_t(index)>=pane.rows.size() || pane.rows[index].kind){u.status(L"Выберите обычный файл в открытой папке SSH");return;}
     auto& row=pane.rows[index];if(row.size>edittext::limit){u.status(L"Редактор: до 1 МиБ");return;}

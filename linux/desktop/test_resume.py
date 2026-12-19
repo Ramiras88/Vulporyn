@@ -46,8 +46,9 @@ class QueueTests(unittest.TestCase):
 
     def pause_upload(self, pane):
         queue = self.ui.Transfers.__new__(self.ui.Transfers)
-        self.page = SimpleNamespace(panes=[])
-        queue.app = SimpleNamespace(closed=False, window=None, ws=SimpleNamespace(pages=[self.page]))
+        from vp_core import Workspace
+        queue.app = SimpleNamespace(closed=False, window=None, ws=Workspace())
+        self.page = queue.app.ws.add(pane)
         queue.pending, queue.paused, queue.dispatch = [], [], lambda: None
         self.enterContext(patch.object(self.ui, 'alert'))
         self.identity = self.enterContext(patch('vp_sessions.identity', return_value=(1, 2, 3)))

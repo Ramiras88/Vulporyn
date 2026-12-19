@@ -114,6 +114,9 @@ void fill(HDC dc,RECT r,COLORREF color){
     FillRect(dc,&r,(HBRUSH)GetStockObject(DC_BRUSH));
 }
 struct Panel {
+    files::Pending pending;
+    explicit Panel(const Tab* tab):pending(tab){}
+    bool locked()const{return !pending.from || tabInputLocked(pending.from);}
     HWND h{},owner{};
     int dpi=96,bar=0;
     HFONT normal{},heading{};
@@ -203,6 +206,7 @@ struct Panel {
     }
     void start(){
         if(busy || complete) return;
+        if(locked()){text(Status,files::readOnly);EnableWindow(ctl(Send),FALSE);return;}
         if(job->guard.h && WaitForSingleObject(job->guard.h,0)!=WAIT_TIMEOUT){
             text(Status,L"SSH-сеанс закрыт. Подключитесь и повторите перенос.");
             EnableWindow(ctl(Send),FALSE);return;
@@ -212,6 +216,7 @@ struct Panel {
         if(!SetTimer(h,1,100,nullptr)){text(Status,L"Не удалось запустить таймер передачи.");return;}
         job->ticket=transfers::add(owner,h,true,job->paths.store.front(),L"ПК → "+endpointLabel);
         if(!job->ticket){KillTimer(h,1);text(Status,L"Очередь недоступна или заполнена");return;}
+        if(locked()){transfers::finish(job->ticket,1);KillTimer(h,1);text(Status,files::readOnly);return;}
         try {worker=std::thread([j=job]{j->run();});}
         catch(...){transfers::finish(job->ticket,2);KillTimer(h,1);text(Status,L"Не удалось запустить передачу.");return;}
         started=GetTickCount64();busy=true;
@@ -248,6 +253,7 @@ struct Panel {
         }
         if(done){
             worker.join();transfers::finish(job->ticket,job->result);KillTimer(h,1);busy=false;complete=true;
+            pending.from=nullptr;
             int r=job->result;failed=r==2;
             if(pastePid && (r==0 || r==3) && WaitForSingleObject(job->guard.h,0)==WAIT_TIMEOUT)
                 files_refresh_upload(pastePid,job->dest);
@@ -291,6 +297,7 @@ struct Panel {
                     message+=L"\n\n"+job->remote;
                     if(MessageBoxW(h,message.c_str(),L"Подтвердите замену",MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES || cancelling)return;
                 }
+                if(locked()){cancel();text(Status,files::readOnly);return;}
                 job->ticket->asking=false;conflict(false);text(Status,L"Отправка файлов");text(Detail,L"");
                 job->answer(id-Skip+1,all);
             }
@@ -338,12 +345,15 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     }
     case WM_TIMER:if(wp==1) u.tick();return 0;
     case continuation::Rebind:{
-        if(!u.busy || u.cancelling || !u.job->ticket)return FALSE;
+        if(!u.busy || u.cancelling || !u.job->ticket || u.job->ticket->stop || u.locked())return FALSE;
         auto& control=u.job->ticket->resume;
+        if(wp)return control.valid(); // restart must not reconnect
         if(control.phase!=continuation::Interrupted)return FALSE;
         if(control.valid())return TRUE;
-        HANDLE live=files_reconnect(u.job->args.store,u.job->env.store);
+        const auto previous=u.pending.from;
+        HANDLE live=files_reconnect(u.job->args.store,u.job->env.store,u.pending.from);
         if(!live)return FALSE;
+        if(u.locked()){u.pending.from=previous;CloseHandle(live);return FALSE;}
         if(u.job->guard.h)CloseHandle(u.job->guard.h);
         u.job->guard.h=live;control.source=live;
         if(u.pastePid)u.pastePid=GetProcessId(live);
@@ -357,14 +367,16 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
 }
 } // namespace
 
-static void reviewUpload(HWND owner,const wchar_t* endpoint,Args argv,int argc,Args env,int envc,Args paths,int count,HANDLE guard,const Str& hint,DWORD pastePid=0){
+static void reviewUpload(const Tab* tab,HWND owner,const wchar_t* endpoint,Args argv,int argc,Args env,int envc,Args paths,int count,HANDLE guard,const Str& hint,DWORD pastePid=0){
+    if(!tab || tabInputLocked(tab) || !guard)return;
+    files::Pending opening(tab);
     for(auto p:reviews)if(!p->busy && !p->complete){SetForegroundWindow(p->h);MessageBeep(MB_ICONINFORMATION);return;}
     for(auto p:reviews)if(p->busy && !p->asking)ShowWindow(p->h,SW_HIDE);
     if(!endpoint || !argv || argc<1 || envc<0 || (envc && !env) || !paths || count<1) return;
     WNDCLASS wc{};wc.hInstance=GetModuleHandle(nullptr);wc.lpfnWndProc=proc;
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);wc.lpszClassName=cls;
     if(!RegisterClass(&wc) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS) return;
-    auto p=std::make_unique<Panel>();p->owner=owner;
+    auto p=std::make_unique<Panel>(tab);p->owner=owner;
     p->pastePid=pastePid;
     if(guard && !DuplicateHandle(GetCurrentProcess(),guard,GetCurrentProcess(),&p->job->guard.h,SYNCHRONIZE,FALSE,0))return;
     p->job->args.copy(argv,argc);p->job->env.copy(env,envc);p->job->paths.copy(paths,count);
@@ -392,8 +404,8 @@ static void reviewUpload(HWND owner,const wchar_t* endpoint,Args argv,int argc,A
     }
     ShowWindow(h,SW_SHOW);SetActiveWindow(h);SetFocus(GetDlgItem(h,Dest));
 }
-extern "C" void upload_show(HWND owner,const wchar_t* endpoint,Args argv,int argc,Args env,int envc,Args paths,int count,HANDLE guard,const wchar_t* prompt){
-    reviewUpload(owner,endpoint,argv,argc,env,envc,paths,count,guard,files_directory(guard,prompt?prompt:L""));
+extern "C" void upload_show(const Tab* tab,HWND owner,const wchar_t* endpoint,Args argv,int argc,Args env,int envc,Args paths,int count,HANDLE guard,const wchar_t* prompt){
+    reviewUpload(tab,owner,endpoint,argv,argc,env,envc,paths,count,guard,files_directory(guard,prompt?prompt:L""));
 }
 void files_upload(HWND owner,const FilesTarget& target,const std::vector<Str>& paths,const Str& folder){
     // Use this pane's exact folder, even if both panes share the same SSH PID.
@@ -403,7 +415,7 @@ void files_upload(HWND owner,const FilesTarget& target,const std::vector<Str>& p
         return result;
     };
     auto a=pointers(target.args),e=pointers(target.env),p=pointers(paths);
-    reviewUpload(owner,target.label.c_str(),a.data(),int(a.size()),e.data(),int(e.size()),
+    reviewUpload(target.tab,owner,target.label.c_str(),a.data(),int(a.size()),e.data(),int(e.size()),
                  p.data(),int(p.size()),target.guard,folder,GetProcessId(target.guard));
 }
 extern "C" bool upload_filter(MSG* m){

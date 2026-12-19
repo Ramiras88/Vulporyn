@@ -8,6 +8,56 @@ extern "C" const wchar_t* ssh_program(bool force) noexcept {
 #include "workspaces.h"
 #include "files_ui.h"
 #include "transfers.h"
+// All input and lock transitions are serialized on the UI thread. A Tab*
+// identifies a pane; its enclosing Page owns the lock, even after reordering.
+static constexpr UINT ToggleLock = 50024;
+static constexpr UINT_PTR LockTimer = 24;
+static constexpr unsigned amber = 0xf5c77e;
+static wchar_t highSurrogate = 0;
+bool tabInputLocked(const Tab *tab) {
+  if (tab)
+    for (const auto &page : tabs)
+      if (page.p == tab || page.other == tab)
+        return page.viewOnly;
+  return true; // stale pane or retired transfer target
+}
+static bool rejectInput(HWND h) {
+  if (tabs.empty()) return true;
+  auto &page = tabs[active];
+  if (!page.viewOnly) return false;
+  page.lockNoticeUntil = GetTickCount64() + 1500;
+  SetTimer(h, LockTimer, 1500, nullptr);
+  InvalidateRect(h, nullptr, FALSE);
+  return true;
+}
+extern "C" void vp_write_input(Tab *, const wchar_t *, size_t, bool);
+extern "C" void send_text(Tab *tab, const wchar_t *s, size_t n, bool paste) {
+  // Shift-drop can intentionally target the unfocused half of this page.
+  if (tab && !tabs.empty() && (tabs[active].p == tab || tabs[active].other == tab) &&
+      !rejectInput(wnd.load()))
+    vp_write_input(tab, s, n, paste);
+}
+static void toggleLock(HWND h) {
+  if (tabs.empty() || !IsWindowEnabled(h) || editor) return;
+  auto &page = tabs[active];
+  if (!page.viewOnly && (tabLockBusy(page.p) || (page.other && tabLockBusy(page.other)))) {
+    MessageBoxW(h, L"Завершите передачу или закройте редактор файлов и повторите попытку.",
+                L"Блокировка не включена", MB_OK | MB_ICONINFORMATION);
+    return;
+  }
+  highSurrogate = 0;
+  page.lockNoticeUntil = 0;
+  page.viewOnly = !page.viewOnly;
+  files::hover = nullptr;
+  if (GetCapture() == h) ReleaseCapture();
+  files_sync(h);
+  InvalidateRect(h, nullptr, FALSE);
+}
+static void lockItem(HMENU menu) {
+  if (!tabs.empty())
+    AppendMenuW(menu, MF_STRING, ToggleLock,
+                tabs[active].viewOnly ? L"Снять блокировку" : L"Только просмотр");
+}
 extern "C" const wchar_t* directory_hint(Tab*,bool);
 bool ssh_wide_editor();
 void ssh_set_wide_editor(HWND,bool);
@@ -16,8 +66,8 @@ extern "C" bool files_target(const Tab*,void*);
 // these temporary handles again when it takes ownership of the session list.
 struct CapturedFiles {
   std::vector<FilesTarget> list;
-  bool capture(Tab *tab) {
-    if (!tab || stopped(tab) || !files_target(tab, this))
+  bool capture(Tab *tab, bool listing = false) {
+    if (!tab || (!listing && tabInputLocked(tab)) || stopped(tab) || !files_target(tab, this))
       return false;
     list.back().tab = tab;
     list.back().hint = directory_hint(tab, true);
@@ -40,7 +90,7 @@ extern "C" bool files_collect(void* out,const wchar_t* label,const wchar_t* cons
     return true;
   }catch(...){return false;}
 }
-bool files_resolve(const Tab *tab, FilesTarget &target) {
+bool files_resolve(const Tab *tab, FilesTarget &target, bool listing) {
   if (!tab)
     return false;
   for (const auto &page : tabs) {
@@ -48,7 +98,7 @@ bool files_resolve(const Tab *tab, FilesTarget &target) {
       if (live != tab)
         continue;
       CapturedFiles c;
-      if (!c.capture(live))
+      if (!c.capture(live, listing))
         return false;
       // Transfer the callback's duplicated handle to the caller.
       target = std::move(c.list.back());
@@ -60,13 +110,15 @@ bool files_resolve(const Tab *tab, FilesTarget &target) {
 }
 // Rebinding is requested by an explicit resume click, never by tab selection.
 // Compare the entire frozen argument vector and environment, not a title or PID.
-HANDLE files_reconnect(const std::vector<std::wstring>& args, std::vector<std::wstring> env) {
+HANDLE files_reconnect(const std::vector<std::wstring>& args, std::vector<std::wstring> env,
+                       const Tab*& bound) {
   CapturedFiles live;
   if(tabs.empty() || !live.capture(cur()))return nullptr;
   auto& now=live.list.back();
   std::sort(env.begin(),env.end());
   std::sort(now.env.begin(),now.env.end());
   if(args!=now.args || env!=now.env)return nullptr;
+  bound=now.tab;
   auto h=now.guard;now.guard=nullptr;return h;
 }
 static bool filesPanel(HWND owner, HWND panel) {
@@ -76,12 +128,15 @@ static bool filesPanel(HWND owner, HWND panel) {
 }
 static constexpr auto panelTab = L"Vulporyn.FilesTab";
 static void browseFiles(HWND h, FileMode mode=FileMode::Browse){
+  const bool listing = mode == FileMode::Browse || mode == FileMode::Dual;
+  if (tabs.empty() || (!listing && rejectInput(h))) return;
   CapturedFiles c;
-  if(tabs.empty() || !c.capture(cur())){
+  if(!c.capture(cur(), listing)){
     fail(L"Откройте SSH через Ctrl+K или выполните ssh в локальной вкладке.");return;
   }
-  for(auto& page:tabs)for(Tab* tab:{page.p,page.other})
-    if(tab != cur()) c.capture(tab);
+  if (!tabs[active].viewOnly)
+    for(auto& page:tabs)for(Tab* tab:{page.p,page.other})
+      if(tab != cur()) c.capture(tab);
   files_show(h,c.list,mode,mode==FileMode::Pick ? selection(cur()) : L"");
   // Expanded panels float independently of the split. Remember their origin
   // as an identity only; never dereference the property as a Tab pointer.
@@ -187,8 +242,15 @@ static void draw(HWND h) {
       box(x, 0, 149, barHeight, 0x202a3b);
       box(x + 14, barHeight - 2, 120, 2, accent);
     }
-    text(x + 10, 7, remote ? L"\uE839" : L"\uE756",
-         remote || i == active ? accent : muted, symbol.Get());
+    if (tabs[i].viewOnly) {
+      box(x + 14, 8, 9, 10, amber, 4);
+      box(x + 16, 10, 5, 7, i == active ? 0x202a3b : bar, 2);
+      box(x + 12, 14, 13, 9, amber, 2);
+      box(x + 18, 17, 1, 3, bar);
+    } else {
+      text(x + 10, 7, remote ? L"\uE839" : L"\uE756",
+           remote || i == active ? accent : muted, symbol.Get());
+    }
     text(x + 34, 6, tabs[i].label(), i == active ? 0xe9f1fb : muted, ui.Get(),
          83);
     text(x + 126, 5, L"×", muted, ui.Get());
@@ -233,7 +295,7 @@ static void draw(HWND h) {
           }
           if (c.flags & 8)
             box(x, y + ch - 2, cw, 1, c.fg);
-          if (focused && (c.flags & 1))
+          if (focused && !page.viewOnly && (c.flags & 1))
             box(x, y + ch - 3, cw, 2, jade);
         }
       if (stopped(session)) {
@@ -254,6 +316,7 @@ static void draw(HWND h) {
                        L"права на ключ"
              : !page.host[idx].muxName.empty()
                  ? L"Связь с tmux закрыта · статус задачи неизвестен"
+             : page.viewOnly && page.host[idx] ? L"SSH завершён · Только просмотр"
              : page.host[idx]
                  ? L"SSH завершён · ПКМ по вкладке → Переподключить"
                  : L"Сеанс завершён",
@@ -287,6 +350,11 @@ static void draw(HWND h) {
         box(0, k - 1, W, 2, color);
       else
         box(k - 1, barHeight, 2, H - barHeight, color);
+    }
+    if (page.viewOnly && page.lockNoticeUntil > GetTickCount64()) {
+      const float width = std::min(W - 16, 308.f);
+      box(W - width - 8, H - 39, width, 31, 0x302a22, 6);
+      text(W - width + 3, H - 34, L"Только просмотр · ПКМ по вкладке", amber, ui.Get(), width - 16);
     }
   }
   auto hr = rt->EndDraw();
@@ -347,7 +415,7 @@ const Tab *files_hit(HWND owner, POINT screen, bool activate) {
     return nullptr;
   if (y < barHeight) {
     int i = tabAt(x, y);
-    if (i < 0 || i >= int(tabs.size()))
+    if (i < 0 || i >= int(tabs.size()) || tabs[i].viewOnly)
       return nullptr;
     if (activate && i != active) {
       active = i;
@@ -356,7 +424,7 @@ const Tab *files_hit(HWND owner, POINT screen, bool activate) {
     return tabs[i].focused();
   }
   const auto &page = tabs[active];
-  if (onDivider(page, x, y))
+  if (page.viewOnly || onDivider(page, x, y))
     return nullptr;
   return paneAt(page, x, y) ? page.other : page.p;
 }
@@ -386,6 +454,13 @@ static bool allowClose(HWND h, const Page &t) {
                     MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
 }
 static void removeTab(HWND h, int i) {
+  if (i < 0 || i >= int(tabs.size())) return;
+  if (tabs[i].viewOnly) {
+    active = i;
+    layout(h);
+    rejectInput(h);
+    return;
+  }
   if (tabs.size() == 1 && (!upload_can_close(h) || !files_can_close(h)))
     return;
   if (files_in_use(tabs[i].p) || files_in_use(tabs[i].other) || !allowClose(h, tabs[i]))
@@ -415,7 +490,7 @@ extern "C" bool ssh_open(HWND h, const wchar_t *name, const wchar_t *address,
                          int auth, const wchar_t *key, unsigned color) {
   if (!h || h != wnd.load() || tabs.empty() || !address || !*address)
     return false;
-  if (splitTarget && (splitTarget != cur() || tabs[active].other)) {
+  if (splitTarget && (splitTarget != cur() || tabs[active].other || tabs[active].viewOnly)) {
     splitTarget = nullptr;
     fail(L"Исходная вкладка изменилась. Выберите область заново.");
     return false;
@@ -454,7 +529,7 @@ extern "C" bool ssh_open(HWND h, const wchar_t *name, const wchar_t *address,
 #include "sessions_ui.inl"
 #include "search_ui.inl"
 static bool muxAddTab(HWND owner, Tab* source, void* context, int index) {
-  if (owner != wnd.load() || tabs.empty() || cur() != source || stopped(source))
+  if (owner != wnd.load() || tabs.empty() || cur() != source || tabInputLocked(source) || stopped(source))
     return false;
   Remote remote = tabs[active].remote();
   if (!remote) {
@@ -488,6 +563,7 @@ static void menu(HWND h) {
   keys::menuItem(m, 2, L"CMD", keys::Cmd);
   AppendMenu(m, MF_SEPARATOR, 0, nullptr);
   AppendMenu(m, MF_STRING, 50015, L"Рабочие пространства…");
+  lockItem(m);
   keys::menuItem(m, 50023, L"Поиск по выводу…", keys::OutputSearch);
   AppendMenu(m, MF_STRING, 3, L"SSH-подключение");
   keys::menuItem(m, 4, L"Быстрый поиск", keys::Palette);
@@ -511,16 +587,18 @@ static void menu(HWND h) {
   AppendMenu(m, MF_POPUP, UINT_PTR(transfersMenu), L"Передачи");
   if (!transfers::rows.empty()) AppendMenu(m, MF_STRING, 50002, L"История передач…");
   if (!tabs.empty() && (tabs[active].remote() || manual_available(cur()))) {
-    if (!stopped(cur())) {
+    if (!tabs[active].viewOnly && !stopped(cur())) {
       AppendMenu(m, MF_STRING, 50016, L"Сессии tmux…");
       AppendMenu(m, MF_STRING, 50017, L"Фоновая сессия…");
     }
     keys::menuItem(m, 50001, L"Файлы сервера…", keys::Browser);
     keys::menuItem(m, 50003, L"Две панели", keys::Dual);
-    keys::menuItem(m, 50004, L"Скопировать с сервера…", keys::QuickCopy);
-    keys::menuItem(m, 50005, L"Вставить на сервер…", keys::QuickPaste);
-    keys::menuItem(m, 8, L"Загрузить файлы…", keys::Upload);
-    keys::menuItem(m, 9, L"Файлы из буфера…", keys::FilePaste);
+    if (!tabs[active].viewOnly) {
+      keys::menuItem(m, 50004, L"Скопировать с сервера…", keys::QuickCopy);
+      keys::menuItem(m, 50005, L"Вставить на сервер…", keys::QuickPaste);
+      keys::menuItem(m, 8, L"Загрузить файлы…", keys::Upload);
+      keys::menuItem(m, 9, L"Файлы из буфера…", keys::FilePaste);
+    }
   }
   AppendMenu(m, MF_SEPARATOR, 0, nullptr);
   for (size_t i = 0; i < tabs.size(); i++)
@@ -530,9 +608,12 @@ static void menu(HWND h) {
                    .c_str());
   POINT pt;
   GetCursorPos(&pt);
+  Tab *origin = tabs.empty() ? nullptr : cur();
   int n = TrackPopupMenu(m, TPM_RETURNCMD, pt.x, pt.y, 0, h, nullptr);
   DestroyMenu(m);
-  if (n == 1 || n == 2)
+  if (tabs.empty() || cur() != origin) return;
+  if (n == ToggleLock) toggleLock(h);
+  else if (n == 1 || n == 2)
     add(h, n == 2);
   else if (n >= 3 && n <= 6)
     openManager(h, n - 4);
@@ -601,6 +682,9 @@ static void action(HWND h, int n) {
     ReleaseCapture();
   finishName(h, true);
   auto &t = tabs[active];
+  if (n == ToggleLock) { toggleLock(h); return; }
+  if (n != NextPane && n != Rename && n != Details && n != TransferHistory &&
+      n != BrowseFiles && n != DualFiles && rejectInput(h)) return;
   switch (n) {
   case 50016: case 50017: showSessions(h,n==50017);return;
   case BrowseFiles: browseFiles(h);return;
@@ -730,6 +814,8 @@ static void tabMenu(HWND h, int i) {
   active = i;
   layout(h);
   auto m = CreatePopupMenu();
+  lockItem(m);
+  Tab *origin = cur();
   bool split = tabs[i].other != nullptr;
   if (!transfers::rows.empty()) AppendMenu(m, MF_STRING, TransferHistory, L"История передач…");
   if (tabs[i].remote() || manual_available(tabs[i].focused())) {
@@ -765,12 +851,20 @@ static void tabMenu(HWND h, int i) {
   }
   AppendMenu(m, MF_SEPARATOR, 0, nullptr);
   keys::menuItem(m, ClosePage, L"Закрыть вкладку", keys::Close);
+  if (tabs[i].viewOnly) {
+    const int disabled[] = {Duplicate, SideBySide, Stacked, Reconnect, Beside, SendFiles,
+                            SendFolders, SendClipboard, ClosePage, ClosePane, QuickCopyFiles,
+                            QuickPasteFiles, 50016, 50017};
+    for (int pos = 0; pos < GetMenuItemCount(m); ++pos)
+      for (int id : disabled)
+        if (GetMenuItemID(m, pos) == UINT(id)) EnableMenuItem(m, pos, MF_BYPOSITION | MF_GRAYED);
+  }
   POINT pt;
   GetCursorPos(&pt);
   int n = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h,
                          nullptr);
   DestroyMenu(m);
-  if (n)
+  if (n && !tabs.empty() && cur() == origin)
     action(h, n);
 }
 // True consumes the gesture, not necessarily a successful clipboard write.
@@ -803,6 +897,8 @@ static bool copyText(HWND h, bool clearOnSuccess = false) {
   return true;
 }
 static void paste(HWND h) {
+  if (rejectInput(h)) return;
+  Tab *target = cur();
   if (!OpenClipboard(h))
     return;
   auto handle = GetClipboardData(CF_UNICODETEXT);
@@ -824,7 +920,7 @@ static void paste(HWND h) {
                  L"Вставка",
                  MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) != IDYES)
     return;
-  send_text(cur(), s.data(), s.size(), true);
+  if (!tabs.empty() && target == cur()) send_text(target, s.data(), s.size(), true);
 }
 extern "C" bool app_cursor(const Tab*);
 static void key(const wchar_t *s) { send_text(cur(), s, wcslen(s), false); }
@@ -974,7 +1070,7 @@ static bool shortcut(HWND h, const MSG &msg) {
       break;
     case keys::CopySel:
       if (!copyText(h, true))
-        return code != keys::C + 'C';
+        return code != keys::C + 'C' || rejectInput(h); // до TranslateMessage: не ставить ETX в очередь
       break;
     case keys::Paste:
     case keys::Paste2:
@@ -996,7 +1092,7 @@ static bool shortcut(HWND h, const MSG &msg) {
     case keys::QuickPaste: browseFiles(h,FileMode::Paste);return true;
     case keys::Upload:
     case keys::FilePaste:
-      files::choose(h, false, id == keys::FilePaste);
+      if (!rejectInput(h)) files::choose(h, false, id == keys::FilePaste);
       break;
     }
     return true;
@@ -1005,6 +1101,14 @@ static bool shortcut(HWND h, const MSG &msg) {
   if (down(VK_MENU) || (msg.message == WM_SYSKEYDOWN &&
                         (k != VK_F10 || (msg.lParam & (1L << 29)))))
     return false;
+  if (k == VK_APPS || (k == VK_F10 && down(VK_SHIFT) && !ctrl)) {
+    if (!(msg.lParam & (1L << 30))) tabMenu(h, active);
+    return true;
+  }
+  if (tabs[active].viewOnly) {
+    if (k != VK_SHIFT && k != VK_CONTROL) rejectInput(h);
+    return true; // before TranslateMessage: no queued characters on unlock
+  }
   if (k >= VK_F1 && k <= VK_F12 && !ctrl && !down(VK_SHIFT)) {
     static const wchar_t* const f[] = {L"\033OP",L"\033OQ",L"\033OR",L"\033OS",
       L"\033[15~",L"\033[17~",L"\033[18~",L"\033[19~",L"\033[20~",L"\033[21~",L"\033[23~",L"\033[24~"};
@@ -1123,6 +1227,11 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       dirty = true;
     return 0;
   case WM_TIMER:
+    if (w == LockTimer) {
+      KillTimer(h, LockTimer);
+      InvalidateRect(h, nullptr, FALSE);
+      return 0;
+    }
     if (w == 1) {
       if (dirty) {
         dirty = false;
@@ -1139,6 +1248,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   case WM_COMMAND:
     if (!l && w==50023) { output_search::open(h);return 0; }
     if (!l && output_search::current) return 0;
+    if (!l && w == ToggleLock) { toggleLock(h); return 0; }
     if (!l && w>=50020 && w<=50022) {
       setLogMode(h,int(w));return 0;
     }
@@ -1326,12 +1436,15 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       HMENU popup=CreatePopupMenu();
       AppendMenuW(popup,MF_STRING|(*selection(target)?0:MF_GRAYED),1,L"Копировать");
       keys::menuItem(popup,2,L"Вставить",keys::Paste);
+      if (t.viewOnly) EnableMenuItem(popup, 2, MF_BYCOMMAND | MF_GRAYED);
       if(t.remote() || manual_available(target)){
         AppendMenuW(popup,MF_SEPARATOR,0,nullptr);
         keys::menuItem(popup,3,L"Файлы сервера…",keys::Browser);
         keys::menuItem(popup,4,L"Две панели",keys::Dual);
-        keys::menuItem(popup,5,L"Скопировать с сервера…",keys::QuickCopy);
-        keys::menuItem(popup,6,L"Вставить на сервер…",keys::QuickPaste);
+        if (!t.viewOnly) {
+          keys::menuItem(popup,5,L"Скопировать с сервера…",keys::QuickCopy);
+          keys::menuItem(popup,6,L"Вставить на сервер…",keys::QuickPaste);
+        }
       }
       POINT pt{GET_X_LPARAM(l),GET_Y_LPARAM(l)};ClientToScreen(h,&pt);
       int n=TrackPopupMenu(popup,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,h,nullptr);
@@ -1348,7 +1461,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   }
   case WM_CHAR:
     if (!tabs.empty() && w) {
-      static wchar_t high = 0;
+      if (rejectInput(h)) return 0;
+      auto &high = highSurrogate;
       wchar_t c = wchar_t(w);
       if (IS_HIGH_SURROGATE(c)) {
         high = c;
@@ -1364,7 +1478,9 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (!upload_can_close(h) || !files_can_close(h))
       return 0;
     if (tabs.size() == 1) {
-      if (allowClose(h, tabs.front()))
+      if (tabs.front().viewOnly ?
+          MessageBoxW(h, L"Закрыть Vulporyn и завершить защищённый сеанс?", L"Vulporyn",
+                      MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES : allowClose(h, tabs.front()))
         DestroyWindow(h);
       return 0;
     }

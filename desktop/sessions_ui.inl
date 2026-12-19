@@ -78,7 +78,7 @@ struct Panel {
   bool visible(int id) const { return (GetWindowLongW(ctl(id),GWL_STYLE)&WS_VISIBLE)!=0; }
   bool live() const {
     return ctx && IsWindow(owner) && active>=0 && active<int(tabs.size()) &&
-           cur()==source && !stopped(cur());
+           cur()==source && !tabInputLocked(source) && !stopped(cur());
   }
   wstring get(int row,int column) const {
     auto s=vp_mux_field(ctx,row,column);
@@ -533,7 +533,7 @@ static void showSessions(HWND owner,bool create=false) {
     if(existing->h) SetActiveWindow(existing->h);
     return;
   }
-  if(!IsWindowEnabled(owner) || tabs.empty()) return;
+  if(!IsWindowEnabled(owner) || tabs.empty() || rejectInput(owner)) return;
   auto p=std::make_shared<su::Panel>();
   p->owner=owner; p->source=cur(); p->direct=create;
   p->ctx=vp_mux_open(p->source);

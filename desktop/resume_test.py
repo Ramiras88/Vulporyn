@@ -50,7 +50,7 @@ def run(exe, case):
             assert 0 < n < paths[1].stat().st_size and part.read_bytes() == paths[1].read_bytes()[:n]
             first = (f.target / paths[0].name).stat().st_mtime_ns
             offsets.clear()
-            if case == 'rebind':
+            if case in ('rebind', 'rebind_lock'):
                 loop, process = streams[0]
                 loop.call_soon_threadsafe(process.exit, 1)
                 wait(lambda: not f.ready.is_set(), 'PTY lost')
@@ -65,6 +65,13 @@ def run(exe, case):
                 wait(lambda:g.SendMessage(g.GetDlgItem(manager,104),395,0,0)==1, 'profile')
                 g.PostMessage(field,256,13,1)
                 wait(lambda:f.ready.is_set() and not windows(app.p.pid,'VulporynSSH'),'new session', 10)
+                if case == 'rebind_lock':
+                    g.SendMessage(app.h, 273, 50024, 0)
+                    g.SendMessage(center, 514, 0, (118 << 16) | 290)
+                    time.sleep(.5)
+                    assert not offsets and 'Продолжить' in title() and part.stat().st_size == n
+                    g.SendMessage(app.h, 273, 50024, 0)
+                    print('PASS locked matching SSH refused resume; unlock alone must not restart it')
             if case == 'resume':
                 capture(center, 'resume-card')
                 g.SendMessage(center, 514, 0, (118 << 16) | 39)
@@ -186,7 +193,7 @@ def remote(exe, relay):
 
 
 if __name__ == '__main__':
-    for case in sys.argv[2:] or ['resume','part','source','target','download','relay','rebind','restart','badrestart','twice']:
+    for case in sys.argv[2:] or ['resume','part','source','target','download','relay','rebind','rebind_lock','restart','badrestart','twice']:
         exe = Path(sys.argv[1]).resolve(strict=True)
         if case in ('download','relay'): remote(exe,case=='relay')
         else: run(exe,case)

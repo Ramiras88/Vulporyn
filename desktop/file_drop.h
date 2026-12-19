@@ -3,6 +3,7 @@
 // Explorer.
 #include <ole2.h>
 #include "file_paths.h"
+#include "files_ui.h"
 #include <shobjidl.h>
 extern "C" bool prepare_upload(const Tab *, HWND, const wchar_t *const *, int);
 extern "C" bool upload_filter(MSG *);
@@ -25,14 +26,15 @@ static Tab *target(POINT pt, bool path) {
     return nullptr;
   bool second = paneAt(p, x, y);
   auto tab = second ? p.other : p.p;
-  return tab && (path || p.host[second] || detected(tab)) && !stopped(tab) ? tab : nullptr;
+  return tab && !tabInputLocked(tab) && (path || p.host[second] || detected(tab)) && !stopped(tab) ? tab : nullptr;
 }
 static bool start(HWND h, Tab *t, const Paths &paths, bool path = false) {
   if (paths.empty() || tabs.empty() || !t)
     return false;
   auto &p = tabs[active];
-  if ((p.p != t && p.other != t) || stopped(t))
+  if ((p.p != t && p.other != t) || tabInputLocked(t) || stopped(t))
     return false;
+  Pending pending(t);
   if (path) {
     std::wstring s;
     for (const auto &item : paths) {
@@ -49,7 +51,7 @@ static bool start(HWND h, Tab *t, const Paths &paths, bool path = false) {
                     L"Vulporyn · Путь", MB_YESNO | MB_DEFBUTTON2) != IDYES)
       return false;
     if (tabs.empty() || (tabs[active].p != t && tabs[active].other != t) ||
-        stopped(t))
+        tabInputLocked(t) || stopped(t))
       return false;
     send_text(t, s.data(), s.size(), true);
     return true;
@@ -74,11 +76,13 @@ static void legacy(HWND h, HDROP drop) {
     start(h, target(pt, path), paths, path);
 }
 static void choose(HWND h, bool folder, bool clipboard) {
+  if (!tabs.empty() && tabInputLocked(cur())) { fail(readOnly); return; }
   if (tabs.empty() || (!tabs[active].remote() && !manual_available(cur())) || stopped(cur())) {
     fail(L"Сначала откройте нужное SSH-подключение.");
     return;
   }
   Tab *tab = cur();
+  Pending pending(tab);
   Paths paths;
   if (clipboard) {
     if (!OpenClipboard(h)) {
@@ -200,6 +204,7 @@ public:
     *effect = DROPEFFECT_NONE;
     if (!ok || !src)
       return S_OK;
+    Pending pending(t);
     STGMEDIUM data{};
     if (FAILED(src->GetData(&fmt, &data)))
       return S_OK;

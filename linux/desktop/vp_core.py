@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.0.47"
+VERSION = "0.0.48"
 AUTH = {"auto": "Автоматически", "password": "Пароль", "key": "SSH-ключ", "agent": "SSH-агент"}
 
 
@@ -44,9 +44,13 @@ class Page:
     current: Any
     axis: str = "horizontal"
     title: str = ""
+    locked: bool = False
 
 
 class Workspace:
+    # Invalidate outstanding confirmations, even across a lock/unlock cycle.
+    lock_epoch = 0
+
     def __init__(self):
         self.pages = []
         self.page = None

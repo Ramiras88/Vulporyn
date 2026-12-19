@@ -99,10 +99,13 @@ class SessionPanel:
         if not self.valid():
             return self.render('error')
         self.busy = True
+        # Closing the panel cancels work but does not join the SSH worker.
+        self.app.session_workers += 1
         self.draft = None
         self.render('busy')
 
         def complete(ok, result):
+            self.app.session_workers -= 1
             if self.cancel.is_set():
                 return False
             self.busy = False

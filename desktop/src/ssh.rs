@@ -326,6 +326,7 @@ extern "C" {
         guard: RawHandle,
     ) -> bool;
     fn upload_show(
+        tab: *const std::ffi::c_void, // opaque UI identity, never dereferenced by the dialog
         owner: isize,
         endpoint: *const u16,
         argv: *const *const u16,
@@ -449,6 +450,7 @@ unsafe fn prepare_transfer(
     }
     let hint = wide((*tab).pty.directory_hint(true).unwrap_or_default());
     upload_show(
+        tab.cast(),
         owner,
         endpoint.as_ptr(),
         av.as_ptr(),

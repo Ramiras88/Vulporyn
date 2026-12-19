@@ -194,12 +194,13 @@ inline LRESULT CALLBACK proc(HWND h,UINT m,WPARAM wp,LPARAM lp){
                 if(x<px(98))detail=!detail;
                 else if(retry && x>=r.right-px(128) && x<r.right-px(12)){
                     if(phase==Interrupted){
-                        if(!t->upload || SendMessageW(t->panel,Rebind,0,0))
+                        if(!t->stop && t->result<0 && SendMessageW(t->panel,Rebind,0,0))
                             t->resume.phase.compare_exchange_strong(phase,Checking);
                         else detail=true;
                     }
                     else if(MessageBoxW(owner,L"Передать весь файл в новый временный файл? Готовые файлы не изменятся.",
-                                        L"Начать заново",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)==IDYES && !t->stop && t->result<0)
+                                        L"Начать заново",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)==IDYES && !t->stop && t->result<0 &&
+                            SendMessageW(t->panel,Rebind,1,0))
                         t->resume.phase.compare_exchange_strong(phase,Restart);
                 }else if(x>=r.right-px(retry?211:96) && x<r.right-px(retry?130:6)){
                     if(!t->stop.exchange(true) && IsWindow(t->panel))SendMessageW(t->panel,WM_COMMAND,t->upload?303:409,0);

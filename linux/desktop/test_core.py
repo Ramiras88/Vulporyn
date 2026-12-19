@@ -154,7 +154,8 @@ class DesktopLogic(unittest.TestCase):
     def pane(self):
         p = self.ui.Pane.__new__(self.ui.Pane)
         p.pid, p.live, p.ended = 11, True, False
-        p.app = SimpleNamespace(closed=False, window=None, ws=SimpleNamespace(focus=p))
+        p.app = SimpleNamespace(closed=False, window=None, ws=self.ui.Workspace())
+        p.app.ws.add(p)
         p.title, p.socket, p.endpoint, p.control_dir = "bash", None, None, None
         p.term = Mock()
         p.term.get_pty.return_value.get_fd.return_value = 7

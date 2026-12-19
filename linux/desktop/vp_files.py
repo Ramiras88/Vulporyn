@@ -25,6 +25,27 @@ from vp_core import (
 from vp_gtk import Gdk, GLib, Gtk, Pango, alert, button, label, pack, style
 
 
+def blocked(app, *panes, epoch=None, active=True):
+    """Check both route owners, including tabs borrowing a locked SSH master."""
+    ws = app.ws
+    if app.closed or (epoch is not None and epoch != ws.lock_epoch):
+        return True
+    if any(p is not None and not ws.owner(p) for p in panes):
+        return True
+    locked = [page for page in ws.pages if page.locked]
+    if not locked:
+        return False
+    # A Bash master can lend a channel before SFTP is ever opened. Inspect
+    # the current socket on both sides without rebinding a stale file panel.
+    sockets = {key for p in panes if p and (key := p.foreground()[0])}
+    for page in locked:
+        if (active and ws.page is page) or any(
+                p in panes or p.foreground()[0] in sockets for p in page.panes):
+            notice(app, "Только просмотр")
+            return True
+    return False
+
+
 def location(pane):
     endpoint = (pane.endpoint or pane.manual) if pane else None
     return endpoint.label if endpoint else "Этот ПК"
@@ -373,8 +394,9 @@ class Transfers:
         self.prompt()
 
     def submit(self, source, start, names, target, dest, edit_path=False, *, source_dirs=None):
-        if self.app.closed or not names:
+        if not names or blocked(self.app, source, target):
             return
+        epoch = self.app.ws.lock_epoch
         # Preserve the type snapshot for internal selections, including queued jobs.
         if not isinstance(names, tuple):
             names = tuple(names)
@@ -451,7 +473,9 @@ class Transfers:
             dest = posixpath.normpath(dest)
         elif not alert(self.app.window, f"Копировать: {len(names)}?", detail, True):
             return
-        if self.app.closed or any(p and not p.ready() for p in (source, target)):
+        if blocked(self.app, source, target, epoch=epoch):
+            return
+        if any(p and not p.ready() for p in (source, target)):
             return
         if binding != [p.socket if p else None for p in (source, target)]:
             return
@@ -489,8 +513,12 @@ class Transfers:
                   "Нужен один подходящий сеанс для каждого адреса. Для ручного SSH — "
                   "исходный сеанс.\n" + "\n→ ".join(job.route))
             return
-        job.pins = tuple(next(iter(live[k])) if k else None for k in job.keys)
-        job.source, job.target = (live[k][pin] if k else None for k, pin in zip(job.keys, job.pins))
+        pins = tuple(next(iter(live[k])) if k else None for k in job.keys)
+        sides = tuple(live[k][pin] if k else None for k, pin in zip(job.keys, pins))
+        if blocked(self.app, *sides):
+            return
+        job.pins = pins
+        job.source, job.target = sides
         job.src_argv = job.source.remote if job.source else None
         job.dst_argv = job.target.remote if job.target else None
         job.cancel = TransferStop()
@@ -583,7 +611,7 @@ class Transfers:
                     stale |= tuple(map(_binding, sides)) != tuple(zip(job.keys, job.pins))
                 except (ValueError, OSError):
                     stale = True
-            if stale:
+            if stale or blocked(self.app, *sides, active=False):
                 if job.resuming:
                     self.pending.remove(job)
                     self.pause(job)
@@ -1074,6 +1102,8 @@ class FilePanel(FileRows):
         return None
 
     def edit_file(self, i, expected=None):
+        if blocked(self.app, self.pane):
+            return
         target = self.edit_target(i)
         if not target or (expected and target != expected):
             notice(self.app, "Выберите обычный файл в действующем сеансе SFTP")
@@ -1100,7 +1130,13 @@ class FilePanel(FileRows):
         menu = self.edit_menu = Gtk.Menu()
         item = Gtk.MenuItem(label="Редактировать")
         item.set_tooltip_text("F4")
-        item.connect("activate", lambda _: self.edit_file(i, target))
+        epoch = self.app.ws.lock_epoch
+
+        def edit(_):
+            if self.app.ws.lock_epoch == epoch:
+                self.edit_file(i, target)
+
+        item.connect("activate", edit)
         menu.append(item)
         menu.show_all()
         menu.popup_at_pointer(event)
@@ -1373,17 +1409,24 @@ class FilePanel(FileRows):
             self.info.set_text("Сначала Ctrl+C в списке файлов")
 
     def download(self):
+        if blocked(self.app, self.pane):
+            return
+        epoch = self.app.ws.lock_epoch
         names = self.selection()
         if not names:
             return
         start = self.path
         token = self.pane.socket
         paths = chooser(self.app.window, True)
+        if blocked(self.app, self.pane, epoch=epoch):
+            return
         if paths and self.pane.panel is self and self.pane.socket == token and self.pane.ready():
             self.app.transfers.submit(self.pane, start, names, None, paths[0])
 
     def drag_begin(self, widget, context):
         self.app.drag = None
+        if blocked(self.app, self.pane):
+            return
         names = self.selection()
         if names and self.usable():
             self.app.drag = (
@@ -1735,6 +1778,9 @@ def chooser(window, folder=False, *, upload=False, count=0):
 
 
 def paste_files(pane):
+    if blocked(pane.app, pane):
+        return
+    epoch = pane.app.ws.lock_epoch
     if not pane.sync_files():
         alert(pane.app.window, "Сеанс файлов недоступен. Дождитесь входа по SSH.")
         return
@@ -1752,6 +1798,8 @@ def paste_files(pane):
             paths = local_uris(clipboard.wait_for_uris() or [])
     except ValueError:
         paths = []
+    if blocked(pane.app, pane, epoch=epoch):
+        return
     if not paths:
         alert(pane.app.window, "Скопируйте локальные файлы или папки в файловом менеджере.")
     elif pane.ready() and pane.socket == token and pane.app.ws.focus is pane:
@@ -1759,6 +1807,9 @@ def paste_files(pane):
 
 
 def choose_upload(pane, folder=False):
+    if blocked(pane.app, pane):
+        return
+    epoch = pane.app.ws.lock_epoch
     if not pane.sync_files():
         alert(pane.app.window, "Дождитесь подключения SSH или откройте сервер через меню SSH.")
         return
@@ -1768,6 +1819,7 @@ def choose_upload(pane, folder=False):
         chosen, more = chooser(pane.app.window, folder, upload=True, count=len(files))
         if (
             not chosen
+            or blocked(pane.app, pane, epoch=epoch)
             or pane.socket != binding
             or not pane.ready()
             or pane.app.ws.focus is not pane
@@ -1801,8 +1853,9 @@ def send_paths(pane, paths, dest=None):
 
 
 def transfer_here(pane, source, dest, *, terminal_only=False, source_dirs=None):
-    if not pane.live:
+    if not pane.live or blocked(pane.app, pane, source[0]):
         return
+    epoch = pane.app.ws.lock_epoch
     if not pane.sync_files():
         alert(
             pane.app.window, "Не удалось определить сеанс. Дождитесь входа или откройте меню SSH."
@@ -1827,6 +1880,8 @@ def transfer_here(pane, source, dest, *, terminal_only=False, source_dirs=None):
     source_key = origin.socket if origin else None
 
     def review(path, error):
+        if blocked(pane.app, pane, origin, epoch=epoch):
+            return False
         if not pane.ready() or pane.remote is not argv:
             return False
         if origin and (origin.socket != source_key or not origin.ready()):
@@ -1901,6 +1956,9 @@ def attach_tab_hover(tab, app, page):
 
 
 def insert_paths(pane, paths):
+    if blocked(pane.app, pane):
+        return
+    epoch = pane.app.ws.lock_epoch
     try:
         text = drop_path_text(paths)
     except ValueError as exc:
@@ -1924,7 +1982,7 @@ def insert_paths(pane, paths):
         and pane.socket == token
         and pane.app.ws.focus is pane
         and pane.app.ws.page is page
-        and not pane.app.closed
+        and not blocked(pane.app, pane, epoch=epoch)
     ):
         if hasattr(pane.term, "paste_text"):
             pane.term.paste_text(text)
@@ -1970,11 +2028,11 @@ def attach_drop(widget, pane, *, side=None):
             if not target and context == last_text:
                 target = w.drag_dest_find_target(context, None)
                 text = True
-            if not target or not pane.sync_files():
+            if not target or blocked(app, pane) or not pane.sync_files():
                 Gtk.drag_finish(context, False, False, ts)
                 return True
             pending.clear()
-            pending[context] = (text, pane.socket)
+            pending[context] = (text, pane.socket, app.ws.lock_epoch)
             w.drag_get_data(context, target, ts)
         return True
 
@@ -1985,16 +2043,20 @@ def attach_drop(widget, pane, *, side=None):
     def receive(w, context, x, y, data, kind, ts):
         # Never let VTE paste a URI by default. Never request source deletion.
         w.stop_emission_by_name("drag-data-received")
+        epoch = app.ws.lock_epoch
         text = False
         if terminal:
             saved = pending.pop(context, None)
             if not saved:
                 return
-            text, binding = saved
+            text, binding, epoch = saved
+            if epoch != app.ws.lock_epoch:
+                Gtk.drag_finish(context, False, False, ts)
+                return
             Gtk.drag_finish(context, not text and data.get_length() > 0, False, ts)
             if not pane.ready() or pane.socket != binding:
                 return
-        if side and not side.usable():
+        if blocked(app, pane, epoch=epoch) or (side and not side.usable()):
             return
         if pane and not pane.sync_files():
             GLib.idle_add(
@@ -2005,6 +2067,8 @@ def attach_drop(widget, pane, *, side=None):
         listing = side.cancel if side else None
 
         def deliver(fn, *args):
+            if blocked(app, pane, epoch=epoch):
+                return False
             if side and (not side.usable() or side.cancel is not listing):
                 return False
             if not pane or (pane.socket == token and pane.ready()):

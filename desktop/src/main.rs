@@ -174,7 +174,7 @@ unsafe extern "C" fn app_cursor(p: &Tab) -> bool {
     p.pty.app_cursor()
 }
 #[no_mangle]
-unsafe extern "C" fn send_text(p: &mut Tab, s: *const u16, n: usize, paste: bool) {
+unsafe extern "C" fn vp_write_input(p: &mut Tab, s: *const u16, n: usize, paste: bool) {
     let text = String::from_utf16_lossy(slice::from_raw_parts(s, n));
     p.pty.clear_selection();
     if paste {

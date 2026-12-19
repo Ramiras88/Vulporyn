@@ -54,6 +54,7 @@ struct Session {
     Session(const Session&)=delete;
     ~Session(){if(target.guard) CloseHandle(target.guard);}
     Str endpoint() const {return target.label.substr(0,target.label.find(L"  ·  ssh "));}
+    bool locked() const {return !target.tab || tabInputLocked(target.tab);} // UI thread only
     bool live() const {return valid && (!target.guard || WaitForSingleObject(target.guard,0)==WAIT_TIMEOUT);}
 };
 using Server=std::shared_ptr<Session>;
@@ -120,6 +121,7 @@ struct Job {
         answer=decision;waiting=false;answered.notify_one();
     }
     bool live() const {return src->live() && (!dst || dst->live());}
+    bool locked() const {return src->locked() || (dst && dst->locked());}
     // A nested replacement dialog can prevent WM_COMMAND from reaching stop().
     // The hub sets its atomic flag before dispatching that message.
     bool running() const {return !stop && (!ticket || !ticket->stop) && live();}
@@ -203,6 +205,8 @@ void rememberCopy(Selection s){
 }
 // Returns false only when the caller should use the internal SFTP selection.
 bool pasteLocal(HWND owner,Server dst,Str folder){
+    if(!dst || dst->locked())return true; // do not fall back to a previous SFTP selection
+    files::Pending pending(dst->target.tab);
     const bool internal=copied.src && !copied.paths.empty();
     if(internal && copiedAt==GetClipboardSequenceNumber())return false;
     if(!IsClipboardFormatAvailable(CF_HDROP))return false;
@@ -214,7 +218,7 @@ bool pasteLocal(HWND owner,Server dst,Str folder){
         struct CloseOnExit { ~CloseOnExit(){CloseClipboard();} } close;
         return files::read(static_cast<HDROP>(GetClipboardData(CF_HDROP)));
     }();
-    if(!IsWindow(owner) || !dst || !dst->live())return true;
+    if(!IsWindow(owner) || !dst->live() || dst->locked())return true;
     if(paths.empty()){
         MessageBoxW(owner,L"Не удалось прочитать список файлов. Скопируйте их в Проводнике ещё раз.",L"Отправка по SSH",MB_ICONINFORMATION);
         return true;
@@ -283,6 +287,10 @@ struct UI {
     HWND list(int side) const {return c(side?ListR:List);}
     HWND path(int side) const {return c(side?PathR:Path);}
     void status(const Str& s){SetWindowText(c(Status),s.c_str());}
+    bool blocked(const Server& endpoint){
+        if(endpoint && !endpoint->locked() && !servers.front()->locked())return false;
+        status(files::readOnly);return true;
+    }
     void enable(int id,bool on){if(bool(IsWindowEnabled(c(id)))!=on) EnableWindow(c(id),on);}
     void update(){
         bool free=!job && !modal && !drag;
@@ -290,17 +298,22 @@ struct UI {
         bool picked=left && ListView_GetSelectedCount(list(0))!=0;
         for(int id:{Path,Up,Home,Refresh,List}) enable(id,left);
         for(int id:{PathR,UpR,HomeR,RefreshR,ListR}) enable(id,right);
-        for(int id:{Local,Browse}) enable(id,left);
+        const bool writable=left && !panes[0].server->locked();
+        for(int id:{Local,Browse}) enable(id,writable);
         enable(Combo,free && servers.size()>1);enable(Expand,free);
-        enable(Download,picked);enable(Copy,picked && right && !panes[1].cwd.empty());
+        enable(Download,picked && writable);
+        enable(Copy,picked && writable && right && !panes[1].server->locked() && !panes[1].cwd.empty());
         enable(Cancel,job && !job->stop);
     }
     void start(std::shared_ptr<Job> j){
         if(job || modal || !h) return;
         if(!j->live()){status(L"Сеанс SSH завершён");update();return;}
         if(!j->paths.empty()){
+            if(j->locked()){status(files::readOnly);return;}
+            files::Pending pending(j->src->target.tab,j->dst?j->dst->target.tab:nullptr);
             j->ticket=transfers::add(owner,h,false,j->paths.front(),j->src->target.label+L" → "+(j->dst?j->dst->target.label:Str(L"ПК")));
             if(!j->ticket){status(L"Очередь недоступна или заполнена");return;}
+            if(j->locked() || !h){transfers::finish(j->ticket,1);return;}
         }
         job=j;status(j->paths.empty()?L"Чтение папки…":L"Подготовка передачи…");
         SetFocus(c(Close));update();layout();
@@ -383,6 +396,8 @@ struct UI {
         if(GetActiveWindow()==h) SetFocus(list(j->side));
     }
     bool pick(){
+        if(!panes[0].live() || panes[0].server->locked()){status(files::readOnly);return false;}
+        files::Pending pending(tab());
         IFileOpenDialog* dialog=nullptr;
         if(FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog)))){
             status(L"Укажите папку вручную");return false;
@@ -436,6 +451,7 @@ struct UI {
     }
     void acceptPick(){
         if(job || drag || modal || !panes[0].live())return;
+        if(blocked(panes[0].server)){copied={};return;}
         auto s=selection(0);
         if(!s.src)return;
         if(s.paths.empty() && !ListView_GetSelectedCount(list(0))){
@@ -447,6 +463,7 @@ struct UI {
         rememberCopy(std::move(s));DestroyWindow(h);SetActiveWindow(owner);SetFocus(owner);
     }
     void stash(int side){
+        if(blocked(panes[side].server)){copied={};return;}
         rememberCopy(selection(side));
         status(copied.paths.empty()?L"Выделите файлы или папки":L"В буфере SFTP: "+to_wstring(copied.paths.size())+L" · Ctrl+V в списке назначения");
     }
@@ -454,6 +471,8 @@ struct UI {
         if(job || modal || drag || !h)return;
         if(!sel.src || sel.paths.empty()){status(L"Скопируйте файлы в Проводнике или в списке SFTP");return;}
         if(!dst || !dst->live() || !sel.src->live()){status(L"Сеанс SSH завершён");return;}
+        if(blocked(sel.src) || blocked(dst))return;
+        files::Pending pending(sel.src->target.tab,dst->target.tab);
         if(dest.empty() || (dest.front()!=L'/' && dest!=L"~" && dest.rfind(L"~/",0)!=0)){status(L"Сначала откройте папку назначения");return;}
         if(same(sel.src,dst)){
             for(auto& path:sel.paths)if(dest==path || dest.find(path+L"/")==0){
@@ -471,6 +490,8 @@ struct UI {
     void paste(int side){
         auto& p=panes[side];
         if(job || modal || drag || !h || (side && !twin) || !p.live())return;
+        if(blocked(p.server))return;
+        files::Pending pending(tab(),p.server->target.tab);
         if(p.cwd.empty() || p.cwd!=text(path(side))){status(L"Откройте папку через Enter");return;}
         if(!picker && pasteLocal(owner,p.server,p.cwd))return;
         sendTo(copied,p.server,p.cwd);
@@ -478,6 +499,8 @@ struct UI {
     void transfer(bool remote){
         auto& a=panes[0];auto& b=panes[1];
         if(!a.live() || (remote && (!twin || !b.live() || b.cwd.empty()))) return;
+        if(a.server->locked() || (remote && b.server->locked())){status(files::readOnly);return;}
+        files::Pending pending(a.server->target.tab,remote?b.server->target.tab:nullptr);
         if(text(path(0))!=a.cwd || (remote && text(path(1))!=b.cwd)){
             status(L"Нажмите Enter в строке пути, чтобы открыть папку");return;
         }
@@ -628,7 +651,8 @@ struct UI {
                 auto server=servers[k];
                 panes[1]=Pane{};ListView_DeleteAllItems(list(1));SetWindowText(path(1),L"");
                 FilesTarget now;
-                if(!server->live() || !files_resolve(server->target.tab,now)){
+                // Только просмотр папки того же сеанса в правой панели.
+                if(!server->live() || !files_resolve(server->target.tab,now,server==servers.front())){
                     status(L"Сеанс назначения завершён");update();break;
                 }
                 const DWORD pid=GetProcessId(now.guard);
@@ -665,6 +689,7 @@ struct UI {
                 else status(L"Объектов: "+to_wstring(panes[0].rows.size()));
             }
             if(n->code==LVN_BEGINDRAG){
+                if(blocked(panes[side].server))return;
                 held=selection(side);if(held.paths.empty())return;
                 fromSide=side;drag=true;hovered=nullptr;GetCursorPos(&mouse);SetCapture(h);status(L"Перетащите на сервер · Esc для отмены");
             }
@@ -743,6 +768,7 @@ void UI::answerQuestion(int id){
         if(reply!=IDYES || !card || !job || !job->running())return;
         action=4;
     }else return;
+    if(job->locked()){stop();status(files::readOnly);return;}
     dismiss();job->decide(action,all);
 }
 LRESULT CALLBACK cardProc(HWND h,UINT m,WPARAM wp,LPARAM lp){
@@ -811,6 +837,7 @@ void dragMove(UI& u,POINT pt,bool drop){
     }else if(root==u.owner){
         tab=files_hit(u.owner,pt,false);
         if(tab && tab!=u.hovered){u.hovered=tab;u.since=GetTickCount64();}
+        if(tab && tabInputLocked(tab))tab=nullptr;
         if(tab && !drop && GetTickCount64()-u.since>=500){
             u.since=GetTickCount64();files_hit(u.owner,pt,true);
         }
@@ -830,7 +857,9 @@ void dragMove(UI& u,POINT pt,bool drop){
             }
         }
     }
-    if(!tab)u.hovered=nullptr;
+    if(!tab)u.hovered=dst?dst->target.tab:nullptr;
+    if(dst && (dst->locked() || !u.held.src || u.held.src->locked() ||
+               (receiver && receiver->servers.front()->locked())))dst.reset();
     if(dst && same(dst,u.held.src) && dest==u.held.cwd)dst.reset();
     if(drop){
         auto selection=u.held;ReleaseCapture();if(u.drag)finishDrag(u);
@@ -870,6 +899,9 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     if(h!=u->h) return DefWindowProc(h,msg,wp,lp);
     switch(msg){
     case WM_TIMER:u->tick();return 0;
+    case continuation::Rebind:
+        // Downloads and relays must keep BOTH original sessions, even on restart.
+        return u->job && u->job->ticket && u->job->running() && !u->job->locked();
     case WM_CONTEXTMENU:{
         auto view=HWND(wp);int side=view==u->list(1);
         if(!view || view!=u->list(side) || u->picker || u->modal || u->job || u->drag)break;
@@ -883,6 +915,8 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
             LVHITTESTINFO hit{};hit.pt=pt;ScreenToClient(view,&hit.pt);i=ListView_SubItemHitTest(view,&hit);
         }
         auto& pane=u->panes[side];if(i<0 || size_t(i)>=pane.rows.size() || pane.rows[i].kind)return 0;
+        if(u->blocked(pane.server))return 0;
+        files::Pending pending(u->tab(),pane.server->target.tab);
         auto menu=CreatePopupMenu();if(!menu)return 0;
         AppendMenu(menu,MF_STRING,1,L"Редактировать…\tF4");
         u->modal=true;int choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,h,nullptr);
@@ -947,6 +981,7 @@ void files_show(HWND owner,const std::vector<FilesTarget>& targets,FileMode mode
     bool paste=mode==FileMode::Paste;
     Str hint=first->target.hint;
     if(paste){
+        if(first->locked()){MessageBoxW(owner,files::readOnly,L"Копирование SFTP",MB_ICONINFORMATION);return;}
         for(auto u:panels)if(!u->background && !u->picker && same(first,u->panes[0].server) && IsWindowVisible(u->h)){
             if(u->job || u->modal || u->drag)MessageBoxW(owner,L"Дождитесь окончания операции в панели назначения.",L"Копирование",MB_ICONINFORMATION);
             else if(u->panes[0].cwd!=text(u->path(0)) || u->panes[0].cwd.empty())
@@ -959,6 +994,7 @@ void files_show(HWND owner,const std::vector<FilesTarget>& targets,FileMode mode
         if(!copied.src || !copied.src->live() || copied.paths.empty()){
             MessageBoxW(owner,L"Скопируйте файлы или папки в Проводнике либо в списке SFTP.",L"Копирование SFTP",MB_ICONINFORMATION);return;
         }
+        if(copied.src->locked()){MessageBoxW(owner,files::readOnly,L"Копирование SFTP",MB_ICONINFORMATION);return;}
         if(hint.empty()){
             MessageBoxW(owner,L"Не удалось точно определить папку. Откройте её в списке SFTP и нажмите Ctrl+V.",L"Копирование SFTP",MB_ICONINFORMATION);
             paste=false;mode=FileMode::Browse;
@@ -1082,18 +1118,23 @@ void files_toggle_compare(HWND owner){
     }
     if(!ok)MessageBoxW(owner,L"Не удалось сохранить вид сравнения файлов.",L"Передачи",MB_ICONWARNING);
 }
-bool files_in_use(const Tab* tab){
+static bool filesBusy(const Tab* tab,bool notify){
     if(!tab)return false;
-    if(fileedit::active && fileedit::active->server->target.tab==tab)return fileedit::focus();
+    if(files::Pending::uses(tab))return true;
+    if(fileedit::active && fileedit::active->server->target.tab==tab)return !notify || fileedit::focus();
     for(auto& u:panels){
+        if(u->drag && (u->tab()==tab || u->hovered==tab || (u->held.src && u->held.src->target.tab==tab)))return true;
+        if(u->modal && u->tab()==tab)return true;
         auto j=u->job;
         if(j && j->ticket && (j->src->target.tab==tab || (j->dst && j->dst->target.tab==tab))){
-            if(u->card)SetForegroundWindow(u->card);else transfers::history();
+            if(notify){if(u->card)SetForegroundWindow(u->card);else transfers::history();}
             return true;
         }
     }
     return false;
 }
+bool tabLockBusy(const Tab* tab){return filesBusy(tab,false);}
+bool files_in_use(const Tab* tab){return filesBusy(tab,true);}
 bool files_can_close(HWND owner){
     if(fileedit::active && fileedit::active->owner==owner){fileedit::focus();return false;}
     auto all=panels;
@@ -1123,6 +1164,7 @@ void files_sync(HWND owner){
         RECT r{};bool visible=files_area(owner,u->tab(),&r) && u->panes[0].live();
         if(visible)u->position();else if(u->drag){SetWindowPos(u->h,nullptr,-32000,-32000,0,0,SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOSIZE);continue;}
         if(visible!=bool(IsWindowVisible(u->h)))ShowWindow(u->h,visible?SW_SHOWNA:SW_HIDE);
+        if(visible && !u->modal && !u->drag)u->update();
     }
 }
 bool files_workspace_panel(const Tab* tab){

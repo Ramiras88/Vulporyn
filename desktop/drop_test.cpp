@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <fstream>
 struct Tab { bool done=false; } localTab, remoteA, remoteB;
+static const Tab* locked=nullptr;
+bool tabInputLocked(const Tab* t){return !t || t==locked;}
 static const Tab* called=nullptr;
 static std::wstring source;
 extern "C" bool stopped(Tab *t){return t->done;}
@@ -45,6 +47,7 @@ int wmain(int argc,wchar_t**argv){
  };
  tabs.push_back({&localTab,true});auto& p=tabs[0];drag(150,150,nullptr);p.other=&remoteB;p.host[1].address=L"test@loopback";p.second=false;
  drag(120,150,nullptr);drag(600,150,&remoteB);drag(450,150,nullptr);drag(680,16,nullptr);
+ locked=&remoteB;drag(600,150,nullptr);locked=nullptr;
  remoteB.done=true;drag(600,150,nullptr);remoteB.done=false;p.host[0]=p.host[1];p.p=&remoteA;p.second=true;
  drag(55,150,&remoteA);p.bottom=true;drag(800,120,&remoteA);drag(170,420,&remoteB);drag(160,420,&remoteB,true);
  DWORD effect=DROPEFFECT_MOVE;assert(d->DragEnter(data.Get(),0,point(22,99),&effect)==S_OK&&effect==DROPEFFECT_NONE);d->DragLeave();

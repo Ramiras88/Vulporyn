@@ -4,6 +4,35 @@
 #include <vector>
 
 struct Tab;
+// Window thread only. The lock owner must check both terminals of a split.
+bool tabInputLocked(const Tab* terminal);
+bool tabLockBusy(const Tab* terminal);
+
+namespace files {
+inline constexpr auto readOnly=L"Только просмотр: вкладка заблокирована или закрыта.";
+
+// UI-thread reservations span nested message loops and modeless upload reviews.
+// Reviews can close out of order. Neither workers nor their callbacks read tabs.
+struct Pending {
+    const Tab *from, *to;
+    explicit Pending(const Tab* a,const Tab* b=nullptr):from(a),to(b),next(first){first=this;}
+    Pending(const Pending&)=delete;
+    Pending& operator=(const Pending&)=delete;
+    ~Pending(){
+        auto link=&first;
+        while(*link!=this)link=&(*link)->next;
+        *link=next;
+    }
+    static bool uses(const Tab* tab){
+        for(auto p=first;p;p=p->next)if(p->from==tab || p->to==tab)return true;
+        return false;
+    }
+private:
+    inline static Pending* first=nullptr;
+    Pending* next;
+};
+}
+
 struct FilesTarget {
     std::wstring label;
     std::vector<std::wstring> args, env;
@@ -33,5 +62,5 @@ int files_height(const Tab* tab);
 bool files_workspace_panel(const Tab* tab);
 bool files_area(HWND owner,const Tab* tab,RECT* screen);
 const Tab* files_hit(HWND owner,POINT screen,bool activate);
-bool files_resolve(const Tab* tab,FilesTarget& target);
-HANDLE files_reconnect(const std::vector<std::wstring>& args, std::vector<std::wstring> env);
+bool files_resolve(const Tab* tab,FilesTarget& target,bool listing=false);
+HANDLE files_reconnect(const std::vector<std::wstring>& args, std::vector<std::wstring> env, const Tab*& bound);
