@@ -8,6 +8,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <wincrypt.h>
+#include "resume.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -41,7 +42,8 @@ struct Handle {
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
     explicit operator bool() const { return h && h != INVALID_HANDLE_VALUE; }
-    ~Handle() { if (*this) CloseHandle(h); }
+    void reset(){if(*this)CloseHandle(h);h=nullptr;}
+    ~Handle() {reset();}
 };
 S utf(const W& w) {
     check(!w.empty() && w.size() <= 65535, bad);
@@ -155,6 +157,25 @@ W environment(Args env,int count,bool async) {
     return result; // c_str adds the second NUL
 }
 struct State {
+    continuation::Control* resume=continuation::current;
+    void pause(continuation::Phase why,const W& src,const W& dst,U offset,U size) {
+        using namespace continuation;
+        if(!resume)throw connection;
+        {
+            std::lock_guard<std::mutex> guard(resume->mutex);
+            resume->detail={src,dst,name,offset,size,done,files,previous,next};
+        }
+        resume->phase=why;
+        while(resume->phase==why){
+            poll();
+            if(!resume->localSource && !resume->valid())throw Cancel{};
+            Sleep(50);
+        }
+        poll();
+        if(!resume->valid())throw Cancel{};
+    }
+    void progress(U n){std::lock_guard<std::mutex> guard(mu);bytes=n;}
+
     Handle job{CreateJobObjectW(nullptr,nullptr)};
     Handle source; // optional duplicate: interrupt a stalled READ without losing relay cleanup
     std::mutex callbacks;
@@ -162,7 +183,7 @@ struct State {
     std::atomic<U> activity{GetTickCount64()};
     std::mutex mu;
     std::condition_variable cv;
-    W name, question;
+    W name, question, previous,next;
     U bytes=0,total=0;
     int done=0,files=0,answer=0,result=2;
     bool finished=false,checkpoint=false;
@@ -188,7 +209,10 @@ struct Pipes {
     State& st;
     Handle input,output,process;
     explicit Pipes(State& state):st(state) {}
+    Args args=nullptr,environmentArgs=nullptr;
+    int count=0,environmentCount=0;
     void start(Args a,int n,Args env,int ec) {
+        args=a;count=n;environmentArgs=env;environmentCount=ec;
         W line=command(a,n);
         bool async=asyncStdio(a[0]);
         W block=environment(env,ec,async);
@@ -254,6 +278,8 @@ struct Metadata {
     bool sized=false,timed=false;
     U fileId=0;
     unsigned volume=0;
+    unsigned access=0,uid=0,gid=0;
+    bool owner=false;
     int kind() const { return mode==FILEMODE?0:mode==DIR?1:2; }
     bool regular() const { return mode==FILEMODE && sized && timed; }
     void verifySource(const Metadata& expected) const {
@@ -271,8 +297,8 @@ Metadata attributes(Packet& p) {
     Metadata a;
     auto flags=p.number(); check(!(flags&~0x8000000fu));
     if(flags&1) { a.sized=true; a.size=U(p.number())<<32; a.size|=p.number(); }
-    if(flags&2) { p.number(); p.number(); }
-    if(flags&4) a.mode=p.number()&0170000;
+    if(flags&2) { a.owner=true; a.uid=p.number(); a.gid=p.number(); }
+    if(flags&4) { auto bits=p.number(); a.mode=bits&0170000; a.access=bits&07777; }
     if(flags&8) { p.number(); a.mtime=p.number(); a.timed=true; }
     if(flags&0x80000000u) for(auto n=p.number();n;--n) { p.text(); p.text(); }
     return a;
@@ -281,6 +307,19 @@ struct Sftp : Pipes {
     using Pipes::Pipes;
     unsigned seq=0;
     bool replace=false;
+    void reconnect(bool source=false){
+        st.poll();
+        if(!st.resume || !st.resume->valid())throw Cancel{};
+        if(process){TerminateProcess(process.h,1);WaitForSingleObject(process.h,1500);}
+        process.reset();input.reset();output.reset();seq=0;replace=false;
+        start(args,count,environmentArgs,environmentCount);
+        if(source){
+            std::lock_guard<std::mutex> guard(st.mu);st.source.reset();
+            check(DuplicateHandle(GetCurrentProcess(),process.h,GetCurrentProcess(),&st.source.h,
+                                  PROCESS_TERMINATE,FALSE,0)!=FALSE,startup);
+        }
+        init();
+    }
     void send(Packet& p) {
         check(p.s.size()<=262144);
         Packet hdr; hdr.num(unsigned(p.s.size())); hdr.s+=p.s;
@@ -371,9 +410,14 @@ struct Sftp : Pipes {
         check(r.s[0]==102,L"Не удалось создать временный файл SFTP.");
         S h=r.text(); check(h.size()<=256); return h;
     }
-    void upload(HANDLE file,U size,const W& parent,const W& target,const Metadata* original);
+    void upload(Handle& file,const fs::path& path,BY_HANDLE_FILE_INFORMATION info,U size,
+                const W& parent,const W& target,const Metadata* original);
+    template<class Read,class Reset,class Release,class Publish>
+    void resumable(const W& source,const W& parent,const W& target,U size,bool overwrite,
+                   Read readSource,Reset reset,Release release,Publish publish);
     template<class Produce,class Validate>
-    void uploadStream(const W& parent,const W& target,bool overwrite,Produce produce,Validate beforePublish);
+    void uploadStream(const W& parent,const W& target,bool overwrite,Produce produce,Validate beforePublish,
+                      W& stage,S h,bool& publishing);
 };
 Metadata inspect(Sftp& ftp,const W& path,bool missingOk=false) {
     ftp.st.poll(); auto q=ftp.request(7,utf(path)); auto r=ftp.reply(q);
@@ -388,16 +432,123 @@ W tempName() {
     return name+L".part";
 }
 W join(const W& parent,const W& name) { return parent==L"/" ? parent+name : parent+L"/"+name; }
-void Sftp::upload(HANDLE file,U size,const W& parent,const W& target,const Metadata* original) {
-    uploadStream(parent,target,original!=nullptr,[&](auto emit){
-        S data(32768,0);
-        for(U offset=0;offset<size;) {
-            st.poll();
-            DWORD want=DWORD(std::min<U>(data.size(),size-offset)),got=0;
-            check(ReadFile(file,data.data(),want,&got,nullptr) && got==want,local);
-            emit(offset,data.data(),got); offset+=got;
+void validateLocal(const fs::path&);
+// Reuse only the random stage created by this worker. Never search for partials
+// by basename. An uncertain rename is not retryable, even on a fresh connection.
+template<class Read,class Reset,class Release,class Publish>
+void Sftp::resumable(const W& source,const W& parent,const W& target,U size,bool overwrite,
+                     Read readSource,Reset reset,Release release,Publish publish){
+    using namespace continuation;
+    W stage;
+    U baseline=st.bytes, offset=0;
+    bool retry=false;
+    for(;;){
+        bool publishing=false;
+        try {
+            S h;
+            if(retry){
+                reconnect();
+                bool fresh=false;
+                if(!reset(false,size)){
+                    st.pause(Changed,source,target,offset,size);
+                    if(!st.resume->localSource || st.resume->phase!=Restart || overwrite)throw Cancel{};
+                    U updated=0;
+                    check(reset(true,updated),local);
+                    {std::lock_guard<std::mutex> l(st.mu);
+                     check(updated<=ULLONG_MAX-(st.total-size),local);st.total=st.total-size+updated;}
+                    size=updated;offset=0;stage.clear();fresh=true;
+                }
+                // Never reuse an earlier overwrite consent across a disconnect.
+                if(verify(parent,false,&target).mode || overwrite){
+                    st.pause(Destination,source,target,offset,size);throw Cancel{};
+                }
+                if(!fresh){
+                    auto meta=inspect(*this,stage,true);
+                    check(meta.regular() && meta.size<=size,unsafePath);
+                    auto open=request(3,utf(stage));auto r=reply(open.num(1|2).num(0)); // no create, no truncate
+                    check(r.s[0]==102,remote);h=r.text();check(!h.empty() && h.size()<=256);
+                    auto pin=[&]{
+                        auto q=request(8,h);auto a=reply(q);statOf(a,false).require(&meta);
+                        verify(parent);inspect(*this,stage).require(&meta);
+                    };
+                    pin();
+                    offset=meta.size;
+                    bool match=true;
+                    // Compare every byte, including any unacknowledged writes, on
+                    // the same SFTP handle used to continue. Bound memory per block.
+                    struct Chunk {U pos;S data;};
+                    std::map<unsigned,Chunk> reads;
+                    auto requestChunk=[&](U pos,S data){
+                        st.poll();auto q=request(5,h);
+                        send(q.num(unsigned(pos>>32)).num(unsigned(pos)).num(unsigned(data.size())));
+                        reads.emplace(seq,Chunk{pos,std::move(data)});
+                    };
+                    auto compare=[&]{
+                        st.poll();auto a=read();check(a.get()==103,remote);
+                        auto it=reads.find(a.number());check(it!=reads.end());
+                        auto chunk=std::move(it->second);reads.erase(it);
+                        auto block=a.text();check(!block.empty() && block.size()<=chunk.data.size() && a.pos==a.s.size());
+                        if(memcmp(block.data(),chunk.data.data(),block.size()))match=false;
+                        if(match && block.size()<chunk.data.size())
+                            requestChunk(chunk.pos+block.size(),chunk.data.substr(block.size()));
+                    };
+                    readSource(0,offset,[&](U pos,const char* data,DWORD n){
+                        if(!match)return;
+                        requestChunk(pos,S(data,n));
+                        if(reads.size()>=16)compare();
+                    });
+                    while(!reads.empty())compare();
+                    pin();
+                    if(!match){
+                        auto q=request(4,h);ok(q);
+                        st.pause(Damaged,source,target,offset,size);
+                        if(st.resume->phase!=Restart)throw Cancel{};
+                        // A substituted stage must not be deleted or truncated.
+                        stage.clear();h.clear();offset=0;
+                    }
+                }
+                if(verify(parent,false,&target).mode){st.pause(Destination,source,target,offset,size);throw Cancel{};}
+                st.progress(baseline+offset);
+                st.resume->phase=Idle;
+            }
+            uploadStream(parent,target,overwrite,[&](auto emit){readSource(offset,size,emit);},publish,stage,h,publishing);
+            return;
+        }catch(const wchar_t* error){
+            if(error!=connection || publishing || !st.resume || stage.empty() || !size || st.stop)throw;
+            release();
+            offset=st.bytes-baseline;
+            st.pause(Interrupted,source,target,offset,size);
+            retry=true;
         }
-    },[&](const W& stage){
+    }
+}
+void Sftp::upload(Handle& file,const fs::path& path,BY_HANDLE_FILE_INFORMATION info,U size,
+                  const W& parent,const W& target,const Metadata* original) {
+    resumable(path.native(),parent,target,size,original!=nullptr,[&](U offset,U end,auto emit){
+        LARGE_INTEGER pos{};pos.QuadPart=LONGLONG(offset);
+        check(SetFilePointerEx(file.h,pos,nullptr,FILE_BEGIN)!=0,local);
+        S data(32768,0);
+        while(offset<end){
+            st.poll();DWORD want=DWORD(std::min<U>(data.size(),end-offset)),got=0;
+            check(ReadFile(file.h,data.data(),want,&got,nullptr) && got==want,local);
+            emit(offset,data.data(),got);offset+=got;
+        }
+    },[&](bool restart,U& updated){
+        validateLocal(path);
+        file.h=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+        BY_HANDLE_FILE_INFORMATION now{};
+        bool regular=file && GetFileType(file.h)==FILE_TYPE_DISK && GetFileInformationByHandle(file.h,&now) &&
+            !(now.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT));
+        if(restart && regular){
+            info=now;size=updated=(U(now.nFileSizeHigh)<<32)|now.nFileSizeLow;return true;
+        }
+        bool unchanged=regular && now.dwVolumeSerialNumber==info.dwVolumeSerialNumber && now.nFileIndexHigh==info.nFileIndexHigh &&
+            now.nFileIndexLow==info.nFileIndexLow && now.nFileSizeHigh==info.nFileSizeHigh &&
+            now.nFileSizeLow==info.nFileSizeLow && !CompareFileTime(&now.ftLastWriteTime,&info.ftLastWriteTime);
+        if(!unchanged)file.reset();
+        return unchanged;
+    },[&]{file.reset();},[&](const W& stage){
         if(original) {
             st.beforeReplace();
             verify(parent,false,nullptr,&stage,size);
@@ -408,10 +559,13 @@ void Sftp::upload(HANDLE file,U size,const W& parent,const W& target,const Metad
     });
 }
 template<class Produce,class Validate>
-void Sftp::uploadStream(const W& parent,const W& target,bool overwrite,Produce produce,Validate beforePublish) {
+void Sftp::uploadStream(const W& parent,const W& target,bool overwrite,Produce produce,Validate beforePublish,
+                        W& stage,S h,bool& publishing) {
     check(!overwrite || replace,unsafePath);
-    W stage=join(parent,tempName()); S tmp=utf(stage);
-    S h=openStage(tmp);
+    if(stage.empty()){
+        auto fresh=join(parent,tempName());h=openStage(utf(fresh));stage=std::move(fresh);
+    }
+    S tmp=utf(stage);
     std::map<unsigned,DWORD> inflight;
     bool closed=false, aligned=true;
     auto ack=[&] {
@@ -431,9 +585,11 @@ void Sftp::uploadStream(const W& parent,const W& target,bool overwrite,Produce p
         auto close=request(4,h); closed=true; ok(close);
         beforePublish(stage);
         st.poll();
+        publishing=true;
         if(overwrite) { auto p=request(200,posixRename); ok(p.str(tmp).str(utf(target))); }
         else { auto p=request(18,tmp); ok(p.str(utf(target))); }
     } catch(...) {
+        try {throw;}catch(const wchar_t* e){if(e==connection && st.resume && !st.stop)throw;}catch(...){}
         // Drain outstanding statuses before CLOSE/REMOVE. Never unlink the destination.
         try {
             if(aligned) {
@@ -602,7 +758,13 @@ int run(State& st,Args argv,int argc,Args env,int envc,Args paths,int count,cons
         check(f && GetFileType(f.h)==FILE_TYPE_DISK && GetFileInformationByHandle(f.h,&info) &&
               !(info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) &&
               ((U(info.nFileSizeHigh)<<32)|info.nFileSizeLow)==e.size,local);
-        ftp.upload(f.h,e.size,parent,target,original);
+        if(st.resume){
+            auto after=std::find_if(entries.begin()+(&e-entries.data())+1,entries.end(),
+                                    [](const Entry& x){return !x.dir;});
+            st.next=after==entries.end()?W{}:after->path.filename().native();
+        }
+        ftp.upload(f,e.path,info,e.size,parent,target,original);
+        if(st.resume)st.previous=name;
         std::lock_guard<std::mutex> l(st.mu); ++st.done;
     }
     return partial?3:0;
@@ -682,3 +844,4 @@ extern "C" int upload_run(Args argv,int argc,Args env,int envc,Args paths,int co
 }
 
 #include "remote_engine.inl"
+#include "edit_engine.inl"

@@ -19,6 +19,9 @@ struct FilesTarget {
 enum class FileMode { Browse, Dual, Pick, Paste };
 void files_show(HWND owner, const std::vector<FilesTarget>& targets,
                 FileMode mode=FileMode::Browse, const std::wstring& literal={});
+void files_refresh_upload(DWORD pid, const std::wstring& folder);
+void files_upload(HWND owner, const FilesTarget& target,
+                  const std::vector<std::wstring>& paths, const std::wstring& folder);
 bool files_in_use(const Tab* tab);
 bool files_compare();
 void files_toggle_compare(HWND owner);
@@ -27,6 +30,8 @@ bool files_can_close(HWND owner);
 std::wstring files_directory(HANDLE guard, const std::wstring& hint={});
 void files_sync(HWND owner);
 int files_height(const Tab* tab);
+bool files_workspace_panel(const Tab* tab);
 bool files_area(HWND owner,const Tab* tab,RECT* screen);
 const Tab* files_hit(HWND owner,POINT screen,bool activate);
 bool files_resolve(const Tab* tab,FilesTarget& target);
+HANDLE files_reconnect(const std::vector<std::wstring>& args, std::vector<std::wstring> env);

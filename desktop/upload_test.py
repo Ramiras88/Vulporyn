@@ -55,12 +55,16 @@ def drop(hwnd, paths):
 
 
 class UploadApp(App):
-    def __init__(self, exe, f):
+    def __init__(self, exe, f, *, bundled=False):
         env = os.environ.copy()
         for name in ('VULPORYN_TEST_DIR', 'USERPROFILE', 'HOME', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP'):
             env[name] = str(f.app)
         env.pop('SSH_AUTH_SOCK', None)
-        self.p = subprocess.Popen([str(exe), '--cmd'], env=env, cwd=f.app)
+        args = [str(exe), '--cmd']
+        if bundled:
+            args.append('--bundled-ssh')
+            env['PATH'] = str(Path(os.environ['SystemRoot']) / 'System32')
+        self.p = subprocess.Popen(args, env=env, cwd=f.app)
         try:
             self.h = wait(lambda: windows(self.p.pid, 'VulporynWindow'), 'terminal')[0]
         except BaseException:

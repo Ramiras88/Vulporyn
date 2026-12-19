@@ -2,7 +2,8 @@
 #include <tlhelp32.h>
 #include <shellapi.h>
 #include <winternl.h>
-// Only the one direct system OpenSSH child of this pane's shell is eligible.
+#include "ssh_client.h"
+// Only the selected OpenSSH client or the native system client is eligible.
 // A process handle, not a PID, pins its lifetime through the Send click.
 struct ManualGuard {
     HANDLE h=nullptr;
@@ -18,10 +19,10 @@ extern "C" HANDLE find_interactive_ssh(DWORD parent,wchar_t* out,int capacity) n
         }}while(Process32NextW(snapshot.h,&e));
         if(!pid||GetLastError()!=ERROR_NO_MORE_FILES)return nullptr;
         ManualGuard child{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid)};
-        wchar_t exe[1024],dir[1024];DWORD n=1024;
-        auto len=GetSystemDirectoryW(dir,1024);
-        if(!len||len>=1024||!QueryFullProcessImageNameW(child.h,0,exe,&n)||
-           _wcsicmp(exe,(std::wstring(dir)+L"\\OpenSSH\\ssh.exe").c_str()))return nullptr;
+        wchar_t exe[32768];DWORD n=32768;
+        const auto& client=vpclient::client();
+        if(!QueryFullProcessImageNameW(child.h,0,exe,&n) || !n ||
+           (_wcsicmp(exe,client.selected.c_str()) && _wcsicmp(exe,client.system.c_str())))return nullptr;
         if(out){
             // ProcessCommandLineInformation returns a counted local UNICODE_STRING.
             using Query=LONG(NTAPI*)(HANDLE,ULONG,PVOID,ULONG,PULONG);

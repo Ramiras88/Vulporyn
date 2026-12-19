@@ -85,6 +85,9 @@ async def _serve(f, host, public, started):
             return username == f.user and key == public
 
     async def terminal(process):
+        if process.command is not None and hasattr(f, 'mux_request'):
+            await f.mux_request(process)
+            return
         if process.command is not None or not process.get_terminal_type():
             process.exit(126)
             return
@@ -135,9 +138,16 @@ async def _serve(f, host, public, started):
                 return f.root.lstat()
             return super().lstat(path)
 
+        def read(self, file_obj, offset, size):
+            if getattr(f, 'interrupt_read', None) and f.interrupt_read(self.channel, offset, size):
+                raise asyncssh.SFTPFailure('fixture disconnect')
+            return super().read(file_obj, offset, size)
+
         async def write(self, file_obj, offset, data):
             if f.slow:
                 await asyncio.sleep(.035)
+            if getattr(f, 'interrupt', None) and f.interrupt(self.channel, offset, data):
+                raise asyncssh.SFTPFailure('fixture disconnect')
             count = super().write(file_obj, offset, data)
             f.written += count
             return count

@@ -53,21 +53,47 @@ fn notify() {
 }
 #[no_mangle]
 extern "C" fn create_tab(cmd: bool, x: i32, y: i32) -> *mut Tab {
+    local_tab(cmd, x, y, None)
+}
+// Only a validated local working directory crosses this boundary. Never
+// interpret a stored value as a program name, command or shell argument.
+#[no_mangle]
+unsafe extern "C" fn workspace_local(
+    cmd: bool,
+    x: i32,
+    y: i32,
+    path: *const u16,
+    length: usize,
+) -> *mut Tab {
+    if path.is_null() || !(3..260).contains(&length) {
+        return ptr::null_mut();
+    }
+    let Ok(value) = String::from_utf16(slice::from_raw_parts(path, length)) else {
+        return ptr::null_mut();
+    };
+    match session::local_dir(&value) {
+        Some(dir) => local_tab(cmd, x, y, Some(dir)),
+        None => ptr::null_mut(),
+    }
+}
+fn local_tab(cmd: bool, x: i32, y: i32, cwd: Option<PathBuf>) -> *mut Tab {
     let sys = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
     let pw =
         PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join(r"PowerShell\7\pwsh.exe");
     let path = if cmd {
         sys.join("cmd.exe")
-    } else if pw.is_file() {
+    } else if pw.is_file() && !std::env::args_os().any(|a| a == "--windows-powershell") {
         pw
     } else {
         sys.join(r"WindowsPowerShell\v1.0\powershell.exe")
     };
-    make_tab(Session::new(
+    make_tab(Session::start(
         &path.to_string_lossy(),
         x as usize,
         y as usize,
         notify,
+        cwd,
+        None,
     ))
 }
 #[no_mangle]
@@ -159,6 +185,7 @@ unsafe extern "C" fn send_text(p: &mut Tab, s: *const u16, n: usize, paste: bool
 }
 fn main() {
     ssh::askpass();
+    let _ = ssh::client();
     let cmd = std::env::args_os().any(|a| a == "--cmd");
     if let Some(home) = std::env::var_os("USERPROFILE") {
         let _ = std::env::set_current_dir(home);

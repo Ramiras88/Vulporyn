@@ -5,6 +5,10 @@
 #define NOMINMAX
 #endif
 #include "files_ui.h"
+#include "edit_text.h"
+#include <richedit.h>
+#include <dwmapi.h>
+#include "file_paths.h"
 #include "transfers.h"
 #include <commctrl.h>
 #include <shobjidl.h>
@@ -19,6 +23,8 @@
 #include <mutex>
 #include <thread>
 
+extern "C" int edit_run(const wchar_t* const*,int,const wchar_t* const*,int,HANDLE,const wchar_t*,int,
+    const char*,int,const char*,int,void*,bool(*)(void*),void(*)(void*,const char*,int),wchar_t*,int);
 using Resolver=int(*)(void*,const wchar_t*,int,int,unsigned long long,unsigned long long,bool);
 extern "C" int remote_checked(const wchar_t* const*,int,const wchar_t* const*,int,
     const wchar_t* const*,int,const wchar_t* const*,int,const wchar_t* const*,int,
@@ -147,6 +153,11 @@ struct Job {
                 while(!ticket->ready && running())Sleep(30);
                 if(!running()){result=1;done=true;return;}
             }
+            if(ticket){
+                ticket->resume.source=src->target.guard;
+                ticket->resume.destination=dst?dst->target.guard:nullptr;
+            }
+            continuation::Scope binding(ticket?&ticket->resume:nullptr);
             auto a=argvOf(src->target.args),e=argvOf(src->target.env),p=argvOf(paths);
             std::vector<const wchar_t*> b,f;
             if(dst){b=argvOf(dst->target.args);f=argvOf(dst->target.env);}
@@ -183,6 +194,34 @@ struct Selection {
     void add(Str path,int kind){paths.push_back(std::move(path));kinds.push_back(kind);}
     void moveTo(Job& j){j.src=src;j.paths=std::move(paths);j.kinds=std::move(kinds);}
 } copied;
+// Copying on a server never replaces the Windows clipboard. Track which
+// selection is newer without opening the clipboard on copy or during idle.
+DWORD copiedAt=0;
+void rememberCopy(Selection s){
+    copied=std::move(s);
+    copiedAt=GetClipboardSequenceNumber();
+}
+// Returns false only when the caller should use the internal SFTP selection.
+bool pasteLocal(HWND owner,Server dst,Str folder){
+    const bool internal=copied.src && !copied.paths.empty();
+    if(internal && copiedAt==GetClipboardSequenceNumber())return false;
+    if(!IsClipboardFormatAvailable(CF_HDROP))return false;
+    if(!OpenClipboard(owner)){
+        MessageBoxW(owner,L"Буфер Windows занят. Повторите вставку.",L"Отправка по SSH",MB_ICONINFORMATION);
+        return true;
+    }
+    auto paths=[](){
+        struct CloseOnExit { ~CloseOnExit(){CloseClipboard();} } close;
+        return files::read(static_cast<HDROP>(GetClipboardData(CF_HDROP)));
+    }();
+    if(!IsWindow(owner) || !dst || !dst->live())return true;
+    if(paths.empty()){
+        MessageBoxW(owner,L"Не удалось прочитать список файлов. Скопируйте их в Проводнике ещё раз.",L"Отправка по SSH",MB_ICONINFORMATION);
+        return true;
+    }
+    files_upload(owner,dst->target,paths,folder);
+    return true;
+}
 struct Folder {Server server; Str path;};
 std::vector<Folder> folders;
 bool same(const Server& a,const Server& b){
@@ -405,15 +444,15 @@ struct UI {
                 s.add(join(s.cwd,panes[0].rows[i].name),panes[0].rows[i].kind);
         }
         if(s.paths.empty()){status(L"Выберите обычные файлы или папки");return;}
-        copied=std::move(s);DestroyWindow(h);SetActiveWindow(owner);SetFocus(owner);
+        rememberCopy(std::move(s));DestroyWindow(h);SetActiveWindow(owner);SetFocus(owner);
     }
     void stash(int side){
-        copied=selection(side);
+        rememberCopy(selection(side));
         status(copied.paths.empty()?L"Выделите файлы или папки":L"В буфере SFTP: "+to_wstring(copied.paths.size())+L" · Ctrl+V в списке назначения");
     }
     void sendTo(Selection sel,Server dst,Str dest){
         if(job || modal || drag || !h)return;
-        if(!sel.src || sel.paths.empty()){status(L"Сначала скопируйте файлы в списке SFTP");return;}
+        if(!sel.src || sel.paths.empty()){status(L"Скопируйте файлы в Проводнике или в списке SFTP");return;}
         if(!dst || !dst->live() || !sel.src->live()){status(L"Сеанс SSH завершён");return;}
         if(dest.empty() || (dest.front()!=L'/' && dest!=L"~" && dest.rfind(L"~/",0)!=0)){status(L"Сначала откройте папку назначения");return;}
         if(same(sel.src,dst)){
@@ -431,7 +470,9 @@ struct UI {
     }
     void paste(int side){
         auto& p=panes[side];
-        if((side && !twin)||p.cwd!=text(path(side))){status(L"Откройте папку через Enter");return;}
+        if(job || modal || drag || !h || (side && !twin) || !p.live())return;
+        if(p.cwd.empty() || p.cwd!=text(path(side))){status(L"Откройте папку через Enter");return;}
+        if(!picker && pasteLocal(owner,p.server,p.cwd))return;
         sendTo(copied,p.server,p.cwd);
     }
     void transfer(bool remote){
@@ -620,7 +661,7 @@ struct UI {
             if(n->code==NM_DBLCLK) enter(side,((NMITEMACTIVATE*)n)->iItem);
             if(n->code==LVN_ITEMCHANGED && !side && c(Status)){
                 update();int count=int(ListView_GetSelectedCount(list(0)));
-                if(count) status(L"Выбрано: "+to_wstring(count)+(picker?L" · Enter — скопировать":L" · Insert — отметить"));
+                if(count) status(L"Выбрано: "+to_wstring(count)+(picker?L" · Enter — скопировать":L" · F4 — правки · Insert — отметить"));
                 else status(L"Объектов: "+to_wstring(panes[0].rows.size()));
             }
             if(n->code==LVN_BEGINDRAG){
@@ -630,6 +671,7 @@ struct UI {
         }
     }
 };
+#include "edit_ui.inl"
 PanelPtr byCard(HWND h){
     if(h)for(auto& u:panels)if(u->card==h)return u;
     return {};
@@ -794,7 +836,7 @@ void dragMove(UI& u,POINT pt,bool drop){
         auto selection=u.held;ReleaseCapture();if(u.drag)finishDrag(u);
         if(!dst || !dst->live() || !selection.src || !selection.src->live())return;
         if(dest.empty()){
-            copied=selection;files_hit(u.owner,pt,true);
+            rememberCopy(std::move(selection));files_hit(u.owner,pt,true);
             files_show(u.owner,{dst->target});
             MessageBoxW(u.owner,L"Выберите папку в открывшейся панели и нажмите Ctrl+V в списке файлов. Передача ещё не началась.",L"Куда скопировать?",MB_OK|MB_ICONINFORMATION);return;
         }
@@ -828,6 +870,26 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     if(h!=u->h) return DefWindowProc(h,msg,wp,lp);
     switch(msg){
     case WM_TIMER:u->tick();return 0;
+    case WM_CONTEXTMENU:{
+        auto view=HWND(wp);int side=view==u->list(1);
+        if(!view || view!=u->list(side) || u->picker || u->modal || u->job || u->drag)break;
+        POINT pt{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+        int i=-1;
+        if(lp==-1){
+            i=ListView_GetNextItem(view,-1,LVNI_FOCUSED);RECT r{};
+            if(i<0 || !ListView_GetItemRect(view,i,&r,LVIR_BOUNDS))return 0;
+            pt={r.left+10,r.bottom};ClientToScreen(view,&pt);
+        }else{
+            LVHITTESTINFO hit{};hit.pt=pt;ScreenToClient(view,&hit.pt);i=ListView_SubItemHitTest(view,&hit);
+        }
+        auto& pane=u->panes[side];if(i<0 || size_t(i)>=pane.rows.size() || pane.rows[i].kind)return 0;
+        auto menu=CreatePopupMenu();if(!menu)return 0;
+        AppendMenu(menu,MF_STRING,1,L"Редактировать…\tF4");
+        u->modal=true;int choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,h,nullptr);
+        DestroyMenu(menu);u->modal=false;
+        if(choice==1 && u->h)fileedit::open(*u,side,i);
+        return 0;
+    }
     case WM_SIZE:u->layout();return 0;
     case WM_MEASUREITEM:((MEASUREITEMSTRUCT*)lp)->itemHeight=u->px(wp==Combo?24:34);return TRUE;
     case WM_DRAWITEM:u->draw(*(DRAWITEMSTRUCT*)lp);return TRUE;
@@ -866,6 +928,18 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
 }
 } // namespace
 
+void files_refresh_upload(DWORD pid,const Str& folder){
+    if(!pid || folder.empty())return;
+    for(auto u:panels)if(!u->background && !u->picker && IsWindowVisible(u->h)){
+        for(int i=0;i<=(u->twin?1:0);++i){
+            auto& p=u->panes[i];
+            if(p.live() && GetProcessId(p.server->target.guard)==pid && p.cwd==folder){
+                refreshDestination(p.server,folder);
+                return;
+            }
+        }
+    }
+}
 void files_show(HWND owner,const std::vector<FilesTarget>& targets,FileMode mode,const Str& literal){
     if(targets.empty()) return;
     auto first=std::make_shared<Session>(targets[0]);
@@ -873,10 +947,18 @@ void files_show(HWND owner,const std::vector<FilesTarget>& targets,FileMode mode
     bool paste=mode==FileMode::Paste;
     Str hint=first->target.hint;
     if(paste){
-        if(!copied.src || !copied.src->live() || copied.paths.empty()){
-            MessageBoxW(owner,L"Сначала выберите файлы в действующем SSH-сеансе.",L"Копирование SFTP",MB_ICONINFORMATION);return;
+        for(auto u:panels)if(!u->background && !u->picker && same(first,u->panes[0].server) && IsWindowVisible(u->h)){
+            if(u->job || u->modal || u->drag)MessageBoxW(owner,L"Дождитесь окончания операции в панели назначения.",L"Копирование",MB_ICONINFORMATION);
+            else if(u->panes[0].cwd!=text(u->path(0)) || u->panes[0].cwd.empty())
+                MessageBoxW(owner,L"Сначала откройте папку через Enter.",L"Копирование",MB_ICONINFORMATION);
+            else u->paste(0);
+            return;
         }
         hint=files_directory(first->target.guard,hint);
+        if(pasteLocal(owner,first,hint))return;
+        if(!copied.src || !copied.src->live() || copied.paths.empty()){
+            MessageBoxW(owner,L"Скопируйте файлы или папки в Проводнике либо в списке SFTP.",L"Копирование SFTP",MB_ICONINFORMATION);return;
+        }
         if(hint.empty()){
             MessageBoxW(owner,L"Не удалось точно определить папку. Откройте её в списке SFTP и нажмите Ctrl+V.",L"Копирование SFTP",MB_ICONINFORMATION);
             paste=false;mode=FileMode::Browse;
@@ -923,6 +1005,7 @@ void files_show(HWND owner,const std::vector<FilesTarget>& targets,FileMode mode
 
 bool files_filter(MSG* m){
     if(!m || m->message!=WM_KEYDOWN)return false;
+    if(fileedit::filter(m))return true;
     auto root=GetAncestor(m->hwnd,GA_ROOT);
     if(auto card=byCard(root)){
         if(m->wParam==VK_ESCAPE){card->stop();return true;}
@@ -937,6 +1020,10 @@ bool files_filter(MSG* m){
     if(m->wParam==VK_ESCAPE){if(u->drag) ReleaseCapture();else if(u->job) u->stop();else SendMessage(u->h,WM_CLOSE,0,0);return true;}
     if(m->wParam==VK_TAB){SetFocus(GetNextDlgTabItem(u->h,m->hwnd,GetKeyState(VK_SHIFT)<0));return true;}
     if(u->drag) return true;
+    if((id==List || id==ListR) && m->wParam==VK_F4 && GetKeyState(VK_CONTROL)>=0 && GetKeyState(VK_SHIFT)>=0){
+        if(!(m->lParam&(1L<<30)))fileedit::open(*u,side,ListView_GetNextItem(m->hwnd,-1,LVNI_FOCUSED));
+        return true;
+    }
     if((id==List || id==ListR) && u->markKey(side,m->wParam)) return true;
     if((id==List || id==ListR) && GetKeyState(VK_CONTROL)<0 && GetKeyState(VK_MENU)>=0 && (m->wParam=='C'||m->wParam=='V')){
         if(!(m->lParam&(1L<<30))){if(m->wParam=='C')u->stash(side);else u->paste(side);}return true;
@@ -997,6 +1084,7 @@ void files_toggle_compare(HWND owner){
 }
 bool files_in_use(const Tab* tab){
     if(!tab)return false;
+    if(fileedit::active && fileedit::active->server->target.tab==tab)return fileedit::focus();
     for(auto& u:panels){
         auto j=u->job;
         if(j && j->ticket && (j->src->target.tab==tab || (j->dst && j->dst->target.tab==tab))){
@@ -1007,6 +1095,7 @@ bool files_in_use(const Tab* tab){
     return false;
 }
 bool files_can_close(HWND owner){
+    if(fileedit::active && fileedit::active->owner==owner){fileedit::focus();return false;}
     auto all=panels;
     for(auto& u:all)if(u->owner==owner && (u->modal || u->job)){
         if(u->card)SetForegroundWindow(u->card);
@@ -1035,6 +1124,11 @@ void files_sync(HWND owner){
         if(visible)u->position();else if(u->drag){SetWindowPos(u->h,nullptr,-32000,-32000,0,0,SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOSIZE);continue;}
         if(visible!=bool(IsWindowVisible(u->h)))ShowWindow(u->h,visible?SW_SHOWNA:SW_HIDE);
     }
+}
+bool files_workspace_panel(const Tab* tab){
+    for (auto& u : panels)
+        if (u->tab()==tab && !u->background && !u->picker && !u->closing && u->h) return true;
+    return false;
 }
 int files_height(const Tab* tab){
     for(auto& u:panels)if(u->tab()==tab && !u->background && u->panes[0].live() && IsWindowVisible(u->h))return u->reserved;

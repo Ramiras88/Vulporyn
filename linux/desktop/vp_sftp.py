@@ -1,6 +1,7 @@
 """Synchronous file panels. Use trusted trees: SFTP v3 cannot pin parent dirs."""
 
 import errno
+import hashlib
 import io
 import os
 import posixpath
@@ -10,6 +11,7 @@ import struct
 import subprocess
 import threading
 import time
+from collections import deque
 from contextlib import ExitStack, closing, contextmanager, suppress
 from itertools import islice
 
@@ -36,6 +38,8 @@ class _OpenLimit(OSError):
 def _check(cancel):
     if cancel.is_set():
         raise InterruptedError("Transfer cancelled")
+    if getattr(cancel, "disconnected", False):
+        raise ConnectionError("Связь прервалась")
 
 
 def _safe(name):
@@ -264,13 +268,12 @@ class _Packet(io.BytesIO):
     def string(self):
         return self.take(self.uint())
 
-    def attrs(self, detailed=False):
+    def attrs(self, detailed=False, *, owner=False):
         flags = self.uint()
         if flags & ~0x8000000F:
             raise OSError("Invalid SFTP v3 attributes")
         size = int.from_bytes(self.take(8), "big") if flags & 1 else None
-        if flags & 2:
-            self.take(8)  # uid, gid
+        ownership = (self.uint(), self.uint()) if flags & 2 else None
         mode = self.uint() if flags & 4 else 0
         modified = None
         if flags & 8:
@@ -280,6 +283,10 @@ class _Packet(io.BytesIO):
             for _ in range(self.uint()):
                 self.string()
                 self.string()
+        if owner:
+            if ownership is None or modified is None or size is None or not mode:
+                raise OSError("Missing SFTP file metadata")
+            return mode, size, modified, *ownership
         return (mode, size, modified) if detailed else (mode, size)
 
     def name(self):
@@ -328,13 +335,13 @@ class _Remote:
                 self.process.stdin.flush()
             header = self.process.stdout.read(4)
             if len(header) != 4:
-                raise OSError("SSH disconnected: check host key, login and SFTP subsystem")
+                raise ConnectionError("SSH disconnected: check host key, login and SFTP subsystem")
             length = int.from_bytes(header, "big")
             if not 5 <= length <= _PACKET:
                 raise OSError("Invalid SFTP packet size")
             data = self.process.stdout.read(length)
             if len(data) != length:
-                raise OSError("Incomplete SFTP packet")
+                raise ConnectionError("Incomplete SFTP packet")
             return _Packet(data)
         except OSError as error:
             _check(self.cancel)
@@ -816,6 +823,7 @@ def _plan(
     replacements=None,
     roots=None,
     planned=None,
+    snapshots=None,
 ):
     """Plan before writing. Only explicitly merged directories are reused."""
     plan = []
@@ -858,7 +866,9 @@ def _plan(
                 paths = [src.path.join(roots[n], n) for n in group]
             else:
                 paths = [src.path.join(directory, n) for n in group]
-            for name, path, (mode, size), prior in zip(group, paths, _lstats(src, paths), existing):
+            details = _lstats(src, paths, detailed=snapshots is not None)
+            for name, path, attrs, prior in zip(group, paths, details, existing):
+                mode, size = attrs[:2]
                 _check(cancel)
                 parts = parent + (name,)
                 if not parent and expected is not None:
@@ -930,6 +940,8 @@ def _plan(
                     else:
                         raise InterruptedError("Cancelled")
                 if stat.S_ISREG(mode) and size is not None:
+                    if snapshots is not None:
+                        snapshots[path] = attrs if isinstance(src, _Remote) else _identity(src, path)
                     plan.append((parts, size))
                 elif stat.S_ISDIR(mode):
                     if relay and not parent and (target == path or target.startswith(path + "/")):
@@ -1013,16 +1025,131 @@ def _discard_files(dst, paths):
     return len(regular) == len(paths)
 
 
-def _copy_one(src, path, size, dst, target, cancel, total, progress, original=None):
-    stage = _stage(dst, target)
+class Resume:
+    """Volatile, one job only. No argv, master, file handle or credentials."""
+
+    def __init__(self):
+        self.partial = None
+        self.remaining = deque()
+        self.snapshots = {}
+        self.count = self.total = self.ack = self.limit = 0
+        self.prefix = self.source_hash = self.local_stage = None
+        self.parents = {}
+        self.sides = None
+
+
+def _identity(side, path, handle=None):
+    if isinstance(side, _Remote):
+        if handle is None:
+            return _detail(side, path)
+        return side.call(_FSTAT, handle, _ATTRS).attrs(True)
+    info = os.lstat(path) if handle is None else os.fstat(handle.fileno())
+    # Win32 fixture: path and descriptor disagree about st_ctime on recent Python.
+    changed = info.st_ctime_ns if os.name != "nt" else 0
+    return (*_attrs(info), info.st_mtime_ns, changed, info.st_dev, info.st_ino)
+
+
+def _source_matches(src, path, snapshot, reader=None):
+    if not stat.S_ISREG(snapshot[0]) or _identity(src, path, reader) != snapshot:
+        raise OSError(f"Источник изменился: {path}")
+
+
+@contextmanager
+def _reopen(dst, state, target, cancel):
+    stage = state.partial
+    if dst.path.dirname(stage) != dst.path.dirname(target) or stage == target:
+        raise ValueError("Неверный путь временного файла")
+    _directory(dst, dst.path.dirname(target), cancel)
+    _absent(dst, [target])
+    mode, size = dst.lstat(stage)
+    if not (stat.S_ISREG(mode) and size and state.ack <= size <= state.limit):
+        raise OSError("Временный файл изменился")
+    if isinstance(dst, _Remote):
+        if dst.realpath(stage) != stage:
+            raise OSError("Перенаправление временного файла")
+        # SFTP READ | WRITE. Never CREATE, APPEND or TRUNCATE an old path.
+        opened = dst.handle(_OPEN, _string(stage) + _uint(3) + _uint(0))
+    else:
+        dst.directories.update(state.parents)
+        dst.stages[stage] = state.local_stage
+        dst.recheck()
+        name, fd = dst._owned(stage)
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        opened = os.fdopen(os.open(name, flags, dir_fd=fd), "r+b")
+    with opened as writer:
+        _verify(dst.fstat(writer), size, stage)
+        if isinstance(dst, _LocalDestination):
+            info = os.fstat(writer.fileno())
+            if not os.path.samestat(info, state.local_stage) or info.st_nlink != 1:
+                raise OSError("Подмена временного файла")
+        _verify(dst.lstat(stage), size, stage)
+        yield writer, size
+
+
+def _file_hash(side, path, size, cancel):
+    digest = hashlib.sha256()
+    with side.open(path) as handle:
+        _verify(side.fstat(handle), size, path)
+        offset = 0
+        while offset < size:
+            _check(cancel)
+            data = side.read(handle, offset, min(_CHUNK * _WINDOW, size - offset))
+            if not data:
+                raise OSError(f"Premature EOF: {path}")
+            digest.update(data)
+            offset += len(data)
+        _verify(side.fstat(handle), size, path)
+    return digest.digest()
+
+
+def _prefix(src, reader, dst, writer, size, state, digest, cancel):
+    # A disconnect can leave some (not all) writes of the last window on disk.
+    # Compare every byte, including those whose ACK never reached us.
+    offset = 0
+    for end in (state.ack, size):
+        while offset < end:
+            _check(cancel)
+            n = min(_CHUNK * _WINDOW, end - offset)
+            data = src.read(reader, offset, n)
+            if len(data) != n or data != dst.read(writer, offset, n):
+                raise OSError("Ранее переданные данные изменились")
+            digest.update(data)
+            offset += n
+        if end == state.ack and digest.digest() != state.prefix:
+            raise OSError("Контрольная сумма переданных данных изменилась")
+    return offset
+
+
+def _copy_one(src, path, size, dst, target, cancel, total, progress, original=None, resume=None):
+    prior = resume.partial if resume else None
+    stage = prior or _stage(dst, target)
     owned = False
+    offset = limit = 0
+    digest = hashlib.sha256() if resume else None
+    source_hash = None
     try:
         _verify(src.lstat(path), size, path)
+        # SFTP v3 only exposes second-resolution mtime, not inode/ctime. For a
+        # multi-window remote source, fingerprint even its unsent suffix first.
+        if resume and isinstance(src, _Remote) and (prior or size > _CHUNK * _WINDOW):
+            source_hash = _file_hash(src, path, size, cancel)
+            if prior and source_hash != resume.source_hash:
+                raise OSError(f"Содержимое источника изменилось: {path}")
         with src.open(path) as reader:
             _verify(src.fstat(reader), size, path)
-            with dst.open(stage, write=True) as writer:
+            if resume:
+                _source_matches(src, path, resume.snapshots[path], reader)
+            opened = _reopen(dst, resume, target, cancel) if prior else dst.open(stage, write=True)
+            with opened as output:
+                if prior:
+                    writer, length = output
+                    offset = limit = _prefix(src, reader, dst, writer, length, resume, digest, cancel)
+                    _verify(dst.lstat(stage), offset, stage)
+                    _absent(dst, [target])
+                    progress(total + offset)
+                else:
+                    writer = output
                 owned = True
-                offset = 0
                 network = isinstance(src, _Remote) or isinstance(dst, _Remote)
                 block = _CHUNK * _WINDOW if network else _CHUNK
                 while offset < size:
@@ -1031,11 +1158,28 @@ def _copy_one(src, path, size, dst, target, cancel, total, progress, original=No
                     if not data:
                         raise OSError(f"Premature EOF: {path}")
                     _check(cancel)
+                    limit = offset + len(data)
+                    if resume and isinstance(src, _Remote) and source_hash is None:
+                        source_hash = hashlib.sha256(data).digest()
                     dst.write(writer, offset, data)
-                    offset += len(data)
+                    if digest is not None:
+                        digest.update(data)
+                    offset = limit
                     progress(total + offset)
                 _check(cancel)
                 _verify(src.fstat(reader), size, path)
+                if resume:
+                    _source_matches(src, path, resume.snapshots[path], reader)
+                    _source_matches(src, path, resume.snapshots[path])
+                    if source_hash and digest is not None and digest.digest() != source_hash:
+                        raise OSError(f"Содержимое источника изменилось: {path}")
+        if prior and resume:
+            _directory(dst, dst.path.dirname(target), cancel)
+            _verify(dst.lstat(stage), size, stage)
+            if digest is None or _file_hash(dst, stage, size, cancel) != digest.digest():
+                raise OSError("Содержимое временного файла изменилось")
+            _source_matches(src, path, resume.snapshots[path])
+            _directory(dst, dst.path.dirname(target), cancel)
         _verify(dst.lstat(stage), size, stage)
         if isinstance(dst, _LocalDestination):
             dst.recheck()
@@ -1055,9 +1199,67 @@ def _copy_one(src, path, size, dst, target, cancel, total, progress, original=No
             else:
                 dst.publish(stage, target, replace=True)
         owned = False
+        if resume:
+            resume.partial = None
+    except (ConnectionError, TimeoutError):
+        if owned and resume and digest is not None and limit and not cancel.is_set():
+            resume.partial = stage
+            resume.source_hash = source_hash
+            resume.ack, resume.limit, resume.prefix = offset, limit, digest.digest()
+            if isinstance(dst, _LocalDestination):
+                resume.local_stage = dst.stages[stage]
+                resume.parents = dst.directories.copy()
+            owned = False
+        raise
     finally:
-        if owned:
+        if owned and (not prior or cancel.is_set()):
             _discard_files(dst, [stage])
+            if resume:
+                resume.partial = None
+
+
+def resume_files(state, src_argv, dst_argv, cancel, progress):
+    """Use only the original, uncommitted suffix, never a new directory scan."""
+    if not state.partial or not state.remaining or state.sides != (bool(src_argv), bool(dst_argv)):
+        raise ValueError("Нет подходящей незавершённой передачи")
+    with _side(src_argv, cancel) as src, _destination(dst_argv, cancel) as dst:
+        if isinstance(dst, _LocalDestination):
+            dst.directories.update(state.parents)
+        # A later item may have changed too. Refuse before touching the first one.
+        new_dirs = set()
+        for path, target, size in state.remaining:
+            _check(cancel)
+            _directory(src, src.path.dirname(path), cancel)
+            if size is None:
+                _directory(src, path, cancel)
+                new_dirs.add(target)
+            else:
+                _source_matches(src, path, state.snapshots[path])
+            parent = dst.path.dirname(target)
+            if parent not in new_dirs:
+                _directory(dst, parent, cancel)
+                _absent(dst, [target])
+        if isinstance(dst, _LocalDestination):
+            dst.release_window()
+        while state.remaining:
+            _check(cancel)
+            path, target, size = state.remaining[0]
+            _directory(src, src.path.dirname(path), cancel)
+            _directory(dst, dst.path.dirname(target), cancel)
+            _absent(dst, [target])
+            if size is None:
+                _directory(src, path, cancel)
+                dst.mkdir(target, 0o700)
+            else:
+                _source_matches(src, path, state.snapshots[path])
+                _copy_one(src, path, size, dst, target, cancel, state.total, progress, resume=state)
+                state.total += size
+                state.count += 1
+            state.remaining.popleft()
+            if isinstance(dst, _LocalDestination):
+                dst.recheck()
+                dst.release_window()
+        return state.count
 
 
 @contextmanager
@@ -1190,6 +1392,7 @@ def copy_files(
     skipped=None,
     planned=None,
     source_dirs=None,
+    resume=None,
 ):
     """Copy files/trees, publishing per file. Completed files survive cancellation.
 
@@ -1210,6 +1413,10 @@ def copy_files(
         target = _directory(dst, dst_dir, cancel)
         aliases = {}
         replacements = {}
+        if resume is not None:
+            if resume.sides is not None or not (src_argv or dst_argv):
+                raise ValueError("Expected a fresh SFTP transfer")
+            resume.sides = (bool(src_argv), bool(dst_argv))
         plan = _plan(
             src,
             base,
@@ -1225,7 +1432,11 @@ def copy_files(
             replacements,
             roots,
             planned,
+            resume.snapshots if resume else None,
         )
+        # Never replay a replacement decision after losing the connection.
+        if replacements or (resume and any(None in x for x in resume.snapshots.values())):
+            resume = None
 
         def source(parts):
             return src.path.join(base if roots is None else roots[parts[0]], *parts)
@@ -1286,6 +1497,7 @@ def copy_files(
                             total,
                             progress,
                             replacements.get(parts),
+                            resume,
                         )
                         total += size
                         count += 1
@@ -1296,6 +1508,10 @@ def copy_files(
                 index += len(group)
             return count
         except BaseException:
+            if resume and resume.partial:
+                resume.remaining.extend((source(p), destination(p), n) for p, n in plan[index:])
+                resume.total, resume.count = total, count
+                raise
             for path in reversed(created):
                 with suppress(OSError):
                     dst.rmdir(path)  # Empty directories created by this call only.

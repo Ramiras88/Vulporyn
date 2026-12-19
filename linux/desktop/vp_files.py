@@ -1,5 +1,6 @@
 """Per-pane local/SFTP views. Workers never touch GTK or the system clipboard."""
 
+import hashlib
 import os
 import posixpath
 import threading
@@ -11,7 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from vp_core import (
+    Endpoint,
     MarkSet,
+    SSHProfile,
     conflict_compare,
     drop_path_text,
     local_uris,
@@ -69,6 +72,50 @@ def comparison(pair, kind):
     return "\n".join(lines)
 
 
+class TransferStop(threading.Event):
+    # Loss of the pane is not the user's explicit cancellation.
+    disconnected = False
+
+
+def _binding(pane):
+    """Return a credential-free resume route and the current live socket pin."""
+    if not pane or not pane.remote:
+        return None, None
+    from vp_manual import ManualTarget, inspect_foreground
+    from vp_sessions import identity
+
+    node = pane.endpoint or pane.manual
+    if not pane.ready() or not node or node.commands(pane.socket)[1] != pane.remote:
+        raise ValueError("Сеанс SSH изменился")
+    if pane.manual:
+        # In particular don't treat an arbitrary -F configuration as the same host.
+        pty = pane.term.get_pty()
+        if not pty:
+            raise ValueError("Нет терминала")
+        sock, node = inspect_foreground(pane.pid, pty.get_fd(), pane.control_dir, retry=True)
+        if (not isinstance(node, ManualTarget) or sock != pane.socket
+                or node.identity != pane.manual.identity):
+            raise ValueError("Нельзя проверить адрес сеанса")
+    pin = pane.socket, identity(pane.socket)
+    if getattr(pane, "mux", None) and pane.mux != pin:
+        raise ValueError("Сеанс SSH изменился")
+    if isinstance(node, ManualTarget):
+        # An alias may resolve differently even for identical argv. Keep this
+        # pin across pauses, including tabs attached to a manual master.
+        key = ("manual", node.identity, pin)
+    # Only the built-in profile and bare endpoint start masters with -F none.
+    elif type(node) is SSHProfile:
+        # SSHProfile validates the auth method and absolute identity path. Keep
+        # neither the profile nor the path, and never open the private key.
+        key_id = hashlib.sha256(os.fsencode(node.key)).digest() if node.key else None
+        key = ("profile", node.endpoint.identity, node.auth, key_id)
+    elif type(node) is Endpoint:
+        key = ("endpoint", node.identity)
+    else:
+        raise ValueError("Нельзя проверить адрес сеанса")
+    return key, pin
+
+
 @dataclass(eq=False)
 class Job:
     source: Any
@@ -76,7 +123,7 @@ class Job:
     names: tuple
     target: Any
     dest: str
-    cancel: threading.Event = field(default_factory=threading.Event)
+    cancel: TransferStop = field(default_factory=TransferStop)
     t0: float = 0
     amount: int = 0
     total: Any = None
@@ -86,6 +133,9 @@ class Job:
     compare: bool = False
     ask: Any = None
     source_dirs: Any = None
+    state: Any = None
+    resuming: bool = False
+    baseline: int = 0
 
     def resolve(self, name, kind, pair=None):
         done = threading.Event()
@@ -104,12 +154,24 @@ class Job:
         self.caption = self.names[0] + (f"  +{len(self.names) - 1}" if len(self.names) > 1 else "")
         parents = tuple(dict.fromkeys(self.source_dirs or (self.start,)))
         start = ", ".join(parents[:8]) + (f" … ещё {len(parents) - 8}" if len(parents) > 8 else "")
+        self.labels = location(self.source), location(self.target)
         self.route = (
-            f"{location(self.source)} · {start}",
-            f"{location(self.target)} · {self.dest}",
+            f"{self.labels[0]} · {start}",
+            f"{self.labels[1]} · {self.dest}",
         )
 
+        self.keys = self.pins = ()
+        if self.src_argv or self.dst_argv:
+            try:
+                self.keys, self.pins = zip(_binding(self.source), _binding(self.target))
+            except (ValueError, OSError):
+                pass  # Existing transfer only; no safe way to match a later login.
+
     def progress(self, amount):
+        if self.resuming and self.status == "Проверка…":
+            self.baseline = amount
+            self.started = time.monotonic()
+            self.status = "Копируется"
         self.amount = amount
 
     def planned(self, size):
@@ -117,7 +179,12 @@ class Job:
         self.total = size
 
     def sample(self, now):
-        return self.amount, self.total, max(0, now - self.started)
+        elapsed = max(0, now - self.started)
+        if self.resuming:
+            # Keep cumulative progress but measure rate only since verification.
+            fresh = self.amount - self.baseline
+            elapsed = max(0.1, elapsed) * self.amount / fresh if fresh > 0 else 0
+        return self.amount, self.total, elapsed
 
     def detail(self, now):
         if self.status != "Копируется":
@@ -137,6 +204,16 @@ class Job:
     def run(self):
         import vp_sftp as backend
 
+        if self.resuming:
+            from vp_sessions import identity
+
+            if any(pin and identity(pin[0]) != pin[1] for pin in self.pins):
+                raise ConnectionError("Сеанс SSH изменился")
+            return backend.resume_files(
+                self.state, self.src_argv, self.dst_argv, self.cancel, self.progress
+            )
+        if self.keys:
+            self.state = backend.Resume()
         return backend.copy_files(
             self.src_argv,
             self.start,
@@ -149,6 +226,7 @@ class Job:
             compare=self.compare,
             skipped=self.skipped,
             planned=self.planned,
+            **({"resume": self.state} if self.state else {}),
             **({"source_dirs": self.source_dirs} if self.source_dirs else {}),
         )
 
@@ -157,6 +235,9 @@ class Transfers:
     def __init__(self, app):
         self.app = app
         self.pending = []
+        self.paused = []
+        self.corner = self.corner_job = None
+        self.folded = False
         self.history = deque(maxlen=16)
         self.timer = self.popup = None
         self.compare = compare_enabled()
@@ -378,6 +459,114 @@ class Transfers:
         self.pending.append(job)
         self.dispatch()
 
+    def pause(self, job, reason="Связь прервалась"):
+        # Don't hold dead panes, auth profiles or stale channel arguments in the queue.
+        job.source = job.target = job.src_argv = job.dst_argv = job.ask = None
+        job.pins = ()
+        job.t0 = 0
+        job.status = reason
+        self.paused.insert(0, job)
+        self.folded = False
+
+    def resume(self, job):
+        if self.app.closed or job not in self.paused:
+            return
+        live = {}
+        for page in self.app.ws.pages:
+            for pane in page.panes:
+                if not pane.live or pane.ended:
+                    continue
+                if not pane.endpoint and any(key and key[0] == "manual" for key in job.keys):
+                    pane.sync_files()
+                try:
+                    key, pin = _binding(pane)
+                except (ValueError, OSError):
+                    continue
+                if key and key in job.keys:
+                    live.setdefault(key, {})[pin] = pane
+        if any(key and len(live.get(key, {})) != 1 for key in job.keys):
+            alert(self.app.window, "Проверьте подключения SSH",
+                  "Нужен один подходящий сеанс для каждого адреса. Для ручного SSH — "
+                  "исходный сеанс.\n" + "\n→ ".join(job.route))
+            return
+        job.pins = tuple(next(iter(live[k])) if k else None for k in job.keys)
+        job.source, job.target = (live[k][pin] if k else None for k, pin in zip(job.keys, job.pins))
+        job.src_argv = job.source.remote if job.source else None
+        job.dst_argv = job.target.remote if job.target else None
+        job.cancel = TransferStop()
+        job.resuming = True
+        job.status = "Ожидает"
+        job.baseline = job.amount
+        self.paused.remove(job)
+        self.pending.append(job)
+        self.dispatch()
+
+    def forget_paused(self, job):
+        if job in self.paused and alert(
+            self.app.window, "Убрать из очереди?",
+            "Продолжить будет нельзя. Временный файл останется на месте.\n" + job.state.partial, True
+        ) and job in self.paused:
+            self.paused.remove(job)
+            self.update()
+
+    def fold(self):
+        self.folded = True
+        self.update()
+
+    def show_corner(self):
+        current = self.paused[0] if self.paused and not (self.folded or self.card) else None
+        if self.corner and (not current or self.corner_job != (current, current.status)):
+            self.corner.destroy()
+            self.corner = self.corner_job = None
+        if not current or self.corner:
+            return
+        job = current
+        self.corner_job = (job, job.status)
+        card = self.corner = style(style(Gtk.EventBox(), "conflict"), "resume")
+        card.set_halign(Gtk.Align.END)
+        card.set_valign(Gtk.Align.END)
+        card.set_margin_bottom(38)
+        card.set_margin_end(12)
+        card.set_size_request(350, -1)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin=9)
+        card.add(box)
+        row = pack(box, Gtk.Box(spacing=6))
+        route = " → ".join(job.labels)
+        pack(row, style(label(route), "route"), True).set_tooltip_text(route)
+        pack(row, button("Свернуть", self.fold)).set_can_focus(True)
+        line = pack(box, Gtk.Box(spacing=6))
+        path = job.state.remaining[0][0]
+        name = pack(line, label(posixpath.basename(path)), True)
+        name.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        name.set_tooltip_text(path)
+        pack(line, style(Gtk.Label(label=job.status), "warning"))
+        ratio = min(0.99, job.amount / max(1, job.total))
+        pack(box, Gtk.ProgressBar()).set_fraction(ratio)
+        info = pack(box, Gtk.Box())
+        pack(info, style(label(f"{format_size(job.amount)} из {format_size(job.total)}"), "muted"), True)
+        pack(info, Gtk.Label(label=f"{ratio:.0%}"))
+        buttons = pack(box, Gtk.Box())
+        pack(buttons, button("Подробнее", self.show)).set_can_focus(True)
+        pack(buttons, label(), True)
+        action = pack(buttons, style(button("Продолжить", lambda: self.resume(job)), "primary"))
+        action.set_can_focus(True)
+        self.app.overlay.add_overlay(card)
+        card.show_all()
+
+    def paused_row(self, job):
+        col = pack(self.listbox, Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3))
+        row = pack(col, Gtk.Box(spacing=6))
+        path, target, _ = job.state.remaining[0]
+        pack(row, label(posixpath.basename(path)), True).set_tooltip_text(job.caption)
+        pack(row, button("Продолжить", lambda: self.resume(job))).set_can_focus(True)
+        pack(row, button("×", lambda: self.forget_paused(job), "Убрать из очереди"))
+        pack(col, label(f"{job.status} · {format_size(job.amount)} из {format_size(job.total)}"))
+        for prefix, endpoint, value in zip(("Из", "В"), job.labels, (path, target)):
+            text = f"{prefix}: {endpoint} · {value}"
+            item = pack(col, style(label(text), "muted"))
+            item.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+            item.set_tooltip_text(text)
+
     def dispatch(self):
         active = sum(bool(j.t0) for j in self.pending)
         for job in list(self.pending):
@@ -386,17 +575,26 @@ class Transfers:
             if job.cancel.is_set():
                 self.pending.remove(job)
                 continue
-            if any(
-                p and (p.remote is not argv or not p.ready())
-                for p, argv in ((job.source, job.src_argv), (job.target, job.dst_argv))
-            ):
-                self.stop(job)
+            sides = (job.source, job.target)
+            stale = any(p and (p.remote is not argv or not p.ready())
+                        for p, argv in zip(sides, (job.src_argv, job.dst_argv)))
+            if job.resuming:
+                try:
+                    stale |= tuple(map(_binding, sides)) != tuple(zip(job.keys, job.pins))
+                except (ValueError, OSError):
+                    stale = True
+            if stale:
+                if job.resuming:
+                    self.pending.remove(job)
+                    self.pause(job)
+                else:
+                    self.stop(job)
                 continue
             active += 1
             job.t0 = time.monotonic()
             job.ask = self.ask
             job.compare = self.compare
-            job.status = "Копируется"
+            job.status = "Проверка…" if job.resuming else "Копируется"
             worker(job.run, lambda count, error, j=job: self.finished(j, count, error))
         if self.pending and not self.timer:
             self.timer = GLib.timeout_add(350, self.tick)
@@ -408,6 +606,13 @@ class Transfers:
         self.pending.remove(job)
         self.dismiss(job)
         failed = bool(error) and not job.cancel.is_set()
+        if failed and job.state and job.state.partial:
+            blocked = job.resuming and not job.cancel.disconnected
+            self.pause(job, "Не продолжено" if blocked else "Связь прервалась")
+            self.dispatch()
+            if blocked:
+                alert(self.app.window, "Не удалось продолжить передачу", error[:420])
+            return False
         job.status = "Ошибка" if failed else "Отменено" if error else "Готово"
         if not error and job.skipped:
             job.status += f": {count} · пропусков: {len(job.skipped)}"
@@ -435,9 +640,17 @@ class Transfers:
     def stop_for(self, pane):
         for job in list(self.pending):
             if job.source is pane or job.target is pane:
-                self.stop(job)
+                if job.t0 and job.state and job.total is not None:
+                    job.cancel.disconnected = True
+                elif job.resuming:
+                    self.pending.remove(job)
+                    self.pause(job)
+                    self.update()
+                else:
+                    self.stop(job)
 
     def cancel_all(self):
+        self.paused.clear()
         self.questions.clear()
         if self.card:
             self.card.destroy()
@@ -467,25 +680,35 @@ class Transfers:
         header = f"Активно: {len(active)} · В очереди: {len(self.pending) - len(active)}"
         if speed:
             header += " · " + speed
+        self.show_corner()
+        if self.paused:
+            header += f" · Прервано: {len(self.paused)}"
         if self.pending:
             value = "…" if pct is None else f"{pct}%"
             self.caption.set_text(f"↓  {value}   {speed}".rstrip())
             self.line.set_fraction((pct or 0) / 100)
             self.badge.set_tooltip_text(header)
             self.badge.show()
+        elif self.paused and self.folded:
+            self.caption.set_text(f"Прервано: {len(self.paused)}")
+            self.line.set_fraction(0)
+            self.badge.set_tooltip_text("Показать передачи")
+            self.badge.show()
         else:
             self.badge.hide()
         if not self.popup or self.listbox is None:
             return
         self.summary.set_text(header)
-        layout = (tuple(self.pending), tuple(map(id, self.history)))
+        layout = (tuple(self.pending), tuple(self.paused), tuple(map(id, self.history)))
         if layout != self.layout:
             self.layout = layout
             self.rows = {}
             for w in self.listbox.get_children():
                 w.destroy()
-            if not self.pending and not self.history:
+            if not self.pending and not self.history and not self.paused:
                 pack(self.listbox, label("Передач пока нет"))
+            for j in self.paused:
+                self.paused_row(j)
             for j in self.pending:
                 row = pack(self.listbox, Gtk.Box(spacing=6))
                 col = pack(row, Gtk.Box(orientation=Gtk.Orientation.VERTICAL), True)
@@ -829,6 +1052,60 @@ def quick_files(pane, copy):
 
 
 class FilePanel(FileRows):
+    edit_menu = None
+    listed_pin = None
+
+    def edit_pin(self):
+        if self.pane and self.pane.remote and self.pane.ready():
+            from vp_sessions import identity
+
+            try:
+                return self.pane.socket, identity(self.pane.socket)
+            except (OSError, ValueError):
+                pass
+        return None
+
+    def edit_target(self, i):
+        if (self.path and self.listed_pin and self.usable() and self.listed_pin == self.edit_pin()
+                and self.address.get_text() == self.path and 0 <= i < len(self.rows)):
+            name, folder, _ = self.rows[i]
+            if not folder and safe(name):
+                return self.listed_pin, posixpath.join(self.path, name)
+        return None
+
+    def edit_file(self, i, expected=None):
+        target = self.edit_target(i)
+        if not target or (expected and target != expected):
+            notice(self.app, "Выберите обычный файл в действующем сеансе SFTP")
+            return
+        if self.app.file_editor:
+            self.app.file_editor.window.present()
+            return
+        from vp_edit_ui import Editor
+
+        Editor(self, location(self.pane), *target)
+
+    def edit_popup(self, tree, event):
+        if event.button != 3 or event.type != Gdk.EventType.BUTTON_PRESS:
+            return False
+        found = tree.get_path_at_pos(int(event.x), int(event.y))
+        if not found:
+            return False
+        i = found[0].get_indices()[0]
+        target = self.edit_target(i)
+        if not target:
+            return False
+        tree.grab_focus()
+        self.cursor(i)
+        menu = self.edit_menu = Gtk.Menu()
+        item = Gtk.MenuItem(label="Редактировать")
+        item.set_tooltip_text("F4")
+        item.connect("activate", lambda _: self.edit_file(i, target))
+        menu.append(item)
+        menu.show_all()
+        menu.popup_at_pointer(event)
+        return True
+
     def __init__(self, pane):
         self.pane = pane
         self.app = pane.app
@@ -873,6 +1150,7 @@ class FilePanel(FileRows):
         self.enable_drag()
 
     def enable_drag(self):
+        self.tree.connect("button-press-event", self.edit_popup)
         self.tree.enable_model_drag_source(
             Gdk.ModifierType.BUTTON1_MASK, [internal_target()], Gdk.DragAction.COPY
         )
@@ -958,6 +1236,7 @@ class FilePanel(FileRows):
         if self.cancel:
             self.cancel.set()
         observed = hint or (self.pane.terminal_directory() if self.pane else None)
+        pin = self.edit_pin()
         compact = isinstance(self, CompactSide)
         if compact and self.pair.active is self:
             self.pair.clear()
@@ -995,6 +1274,7 @@ class FilePanel(FileRows):
                 self.address.set_text(self.path or path)
                 return False
             self.path, self.rows = result
+            self.listed_pin = pin
             # A mux can be ready before the login prompt appears. An explicit
             # panel choice then still wins over a late first prompt.
             self.listed_at = observed or ("~" if argv and path == "." else None)
@@ -1023,7 +1303,7 @@ class FilePanel(FileRows):
         note = f" · ✓ {len(self.marks.rows)}" if self.marks.rows else ""
         self.info.set_text(f"{location(self.pane)} · {len(self.rows)}{note}")
         self.info.set_tooltip_text(
-            "Ctrl+A — всё · Ctrl+Shift+A — снять · Shift+щелчок — диапазон · Insert — отметить"
+            "F4 — редактировать по SFTP · Ctrl+A — всё · Ctrl+Shift+A — снять · Shift+щелчок — диапазон · Insert — отметить"
         )
 
     def home(self):
@@ -1070,6 +1350,8 @@ class FilePanel(FileRows):
             self.enter(self.index())
         elif key == "BackSpace":
             self.up()
+        elif key == "F4" and self.pane and self.pane.remote:
+            self.edit_file(self.index())
         elif key == "F5":
             self.refresh()
         elif key == "Tab":
@@ -1130,7 +1412,7 @@ class FilePanel(FileRows):
 class CompactFiles:
     """Window-wide drawer. Neither side owns or starts an SSH master."""
 
-    def __init__(self, app, pane, path):
+    def __init__(self, app, pane, path, restored=None):
         self.app = app
         app.compact = self
         self.sides = [None, None]
@@ -1149,8 +1431,19 @@ class CompactFiles:
         app.workspace.set_position(max(150, min(310, app.overlay.get_allocated_height() // 3)))
         self.box.show_all()
         self.local = pane.cwd() if not pane.remote else str(Path.home())
-        self.bind(0, None, self.local)
-        self.bind(1, pane if pane.remote else None, path or pane.terminal_directory())
+        if restored:
+            for i, (node, folder) in enumerate(restored):
+                self.bind(i, node, folder)
+                if not self.sides[i]:
+                    self.app.compact = None
+                    for side in self.sides:
+                        if side:
+                            side.dispose()
+                    self.box.destroy()
+                    return
+        else:
+            self.bind(0, None, self.local)
+            self.bind(1, pane if pane.remote else None, path or pane.terminal_directory())
         self.sides[1].address.grab_focus()
         self.guard = GLib.timeout_add(450, self.check)
 
@@ -1268,7 +1561,8 @@ class CompactFiles:
             side.dispose()
         self.box.destroy()
         p = self.app.ws.focus
-        if p and p.live and not self.app.closed and not self.app.manager and not self.app.editor:
+        if (p and p.live and not self.app.closed and not self.app.manager
+                and not self.app.editor and not self.app.spaces):
             p.term.grab_focus()
 
 

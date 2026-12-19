@@ -12,10 +12,14 @@ use alacritty_terminal::{
 };
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
 };
 use std::thread::JoinHandle;
+
+// Requires the pinned, project-local ConPTY fix prepared by build.cmd.
+#[cfg(windows)]
+const _: () = tty::VULPORYN_OWNED_HANDLES;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -26,6 +30,10 @@ pub struct Cell {
     pub flags: u32,
 }
 
+#[path = "logs.rs"]
+mod logs;
+#[path = "search.rs"]
+mod search;
 use crate::palette::{dim, palette, terminal_fill};
 fn rgb(color: Color, colors: &Colors) -> u32 {
     let value = match color {
@@ -72,6 +80,7 @@ impl Dimensions for Size {
 // Parser callbacks can run with the terminal locked. Never re-lock it here.
 struct Events {
     wake: fn(),
+    output_revision: AtomicU64,
     done: AtomicBool,
     tx: OnceLock<EventLoopSender>,
     size: Mutex<WindowSize>,
@@ -93,6 +102,7 @@ impl EventListener for Listener {
                 return;
             }
             Event::Wakeup => {
+                self.0.output_revision.fetch_add(1, Ordering::Relaxed);
                 (self.0.wake)();
                 return;
             }
@@ -116,6 +126,7 @@ pub struct Session {
     remote: Option<crate::ssh::Target>,
 }
 impl Session {
+    #[cfg(test)]
     pub fn new(shell: &str, cols: usize, rows: usize, wake: fn()) -> Result<Self, String> {
         Self::start(shell, cols, rows, wake, None, None)
     }
@@ -134,13 +145,13 @@ impl Session {
             Some(t),
         )
     }
-    fn start(
+    pub(crate) fn start(
         shell: &str,
         cols: usize,
         rows: usize,
         wake: fn(),
         cwd: Option<PathBuf>,
-        remote: Option<crate::ssh::Target>,
+        mut remote: Option<crate::ssh::Target>,
     ) -> Result<Self, String> {
         let path = Path::new(shell);
         if !path.is_absolute() || !path.is_file() || shell.contains('\0') {
@@ -163,8 +174,15 @@ impl Session {
         };
         #[cfg(unix)]
         let (program, args) = (shell.to_owned(), Vec::new());
-        let (args, env) = if let Some(t) = &remote {
-            t.config()?
+        let (args, env) = if let Some(t) = &mut remote {
+            let (mut argv, vars) = t.config()?;
+            // Consume before storing the target: duplicate/reconnect/SFTP must
+            // open plain SSH, not re-attach or run a command from a prior tab.
+            if let Some(attach) = t.take_attach() {
+                argv.splice(0..0, ["-o".into(), "StrictHostKeyChecking=yes".into()]);
+                argv.push(attach);
+            }
+            (argv, vars)
         } else {
             (args, Default::default())
         };
@@ -178,6 +196,11 @@ impl Session {
         #[cfg(windows)]
         {
             opts.escape_args = true;
+            if remote.is_none() {
+                if let Some(path) = crate::ssh::shell_path() {
+                    opts.env.insert("PATH".into(), path);
+                }
+            }
         }
         #[cfg(unix)]
         {
@@ -189,6 +212,7 @@ impl Session {
         let pid = pty.child_watcher().pid().map(|id| id.get());
         let events = Arc::new(Events {
             wake,
+            output_revision: AtomicU64::new(0),
             done: AtomicBool::new(false),
             tx: OnceLock::new(),
             size: Mutex::new(size.0),
@@ -286,7 +310,9 @@ impl Session {
         (self.events.wake)();
     }
     pub fn snapshot(&self) -> Vec<Cell> {
-        let t = self.term.lock();
+        Self::render(&*self.term.lock(), logs::MODE.load(Ordering::Relaxed))
+    }
+    fn render<T: EventListener>(t: &Term<T>, mode: u8) -> Vec<Cell> {
         let mut cells = Vec::with_capacity(t.columns() * t.screen_lines());
         let view = t.renderable_content();
         for item in view.display_iter {
@@ -338,6 +364,7 @@ impl Session {
                 flags,
             });
         }
+        logs::paint(t, &mut cells, mode);
         cells
     }
     // Только текущая логическая строка, не история и не заголовок окна.
@@ -682,6 +709,32 @@ extern "system" {
     fn Process32NextW(handle: isize, entry: *mut ProcessEntry) -> i32;
     fn CloseHandle(handle: isize) -> i32;
     fn GetDriveTypeW(root: *const u16) -> u32;
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> std::os::windows::io::RawHandle;
+    fn GetProcessTimes(
+        handle: std::os::windows::io::RawHandle,
+        created: *mut u64,
+        exited: *mut u64,
+        kernel: *mut u64,
+        user: *mut u64,
+    ) -> i32;
+}
+fn creation_time(pid: u32) -> Option<u64> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    let (mut created, mut exited, mut kernel, mut user) = (0, 0, 0, 0);
+    unsafe {
+        let raw = OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if raw.is_null() {
+            return None;
+        }
+        let _owned = OwnedHandle::from_raw_handle(raw);
+        (GetProcessTimes(raw, &mut created, &mut exited, &mut kernel, &mut user) != 0)
+            .then_some(created)
+    }
+}
+fn possible_child(parent: Option<u64>, child: Option<u64>) -> bool {
+    // A surviving orphan can refer to an older owner of the same PID. When
+    // the times are inaccessible, keep the conservative close confirmation.
+    !matches!((parent, child), (Some(p), Some(c)) if c < p)
 }
 fn has_child(pid: Option<u32>) -> Option<bool> {
     let pid = pid?;
@@ -695,7 +748,7 @@ fn has_child(pid: Option<u32>) -> Option<bool> {
         let mut ok = Process32FirstW(snapshot, &mut entry);
         let mut result = None;
         while ok != 0 {
-            if entry.parent == pid {
+            if entry.parent == pid && possible_child(creation_time(pid), creation_time(entry.pid)) {
                 result = Some(true);
                 break;
             }
@@ -710,7 +763,7 @@ fn has_child(pid: Option<u32>) -> Option<bool> {
 }
 
 // Не переходим по junction/symlink даже для проверки существования конечного пути.
-fn local_dir(path: &str) -> Option<PathBuf> {
+pub(crate) fn local_dir(path: &str) -> Option<PathBuf> {
     use std::os::windows::fs::MetadataExt;
     if !local_syntax(path) {
         return None;
@@ -753,6 +806,20 @@ fn local_syntax(path: &str) -> bool {
 mod tests {
     use super::*;
     use alacritty_terminal::{event::VoidListener, vte::ansi::Processor};
+
+    #[test]
+    fn reused_pid_does_not_make_an_idle_shell_busy() {
+        assert!(!possible_child(Some(200), Some(100)));
+        assert!(possible_child(Some(200), Some(200)));
+        assert!(possible_child(Some(200), None));
+        assert!(possible_child(None, Some(100)));
+        let cmd = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join(r"System32\cmd.exe");
+        let parent = creation_time(std::process::id()).unwrap();
+        let tab = Session::new(&cmd.to_string_lossy(), 120, 25, || {}).unwrap();
+        let child = creation_time(tab.pid.unwrap()).unwrap();
+        assert!(possible_child(Some(parent), Some(child)));
+    }
 
     #[test]
     fn cmd_idle_and_pause() {
@@ -824,6 +891,71 @@ mod tests {
         let mut parser: Processor = Default::default();
         parser.advance(&mut term, output.as_bytes());
         term
+    }
+
+    #[test]
+    fn log_modes_only_decorate_level() {
+        let t = grid(48, 4, "14:20:28  ERROR Database timeout\r\n[INFO] ok\r\n");
+        let off = Session::render(&t, 0);
+        let a = Session::render(&t, 1);
+        let b = Session::render(&t, 2);
+        for (i, c) in off.iter().enumerate() {
+            let hot = (10..15).contains(&i);
+            let expected = if hot {
+                0xff8487
+            } else if (49..53).contains(&i) {
+                0x80caff
+            } else {
+                c.fg
+            };
+            assert_eq!(a[i].fg, expected);
+            assert_eq!(b[i].fg, expected);
+            assert_eq!(a[i].bg, c.bg);
+            assert_eq!(b[i].bg != c.bg, hot);
+            assert_eq!((b[i].ch, b[i].flags), (c.ch, c.flags));
+        }
+    }
+
+    #[test]
+    fn log_guard_and_copy() {
+        for text in [
+            "\x1b[32mERROR green\r\n",
+            "\x1b[41mFATAL bg\r\n",
+            "\x1b[?1049hERROR alt\r\n",
+            "\x1b[?1000hERROR mouse\r\n",
+            "ERROR active",
+            "echo ERROR\r\n",
+            "ERROR_CODE\r\n",
+            "abcdefghijklmnopERROR next\r\n",
+            "INFOx\r\n",
+            "\x1b[7mWARN inv\r\n",
+        ] {
+            let t = grid(16, 5, text);
+            let original = Session::render(&t, 0);
+            assert!(
+                Session::render(&t, 2)
+                    .iter()
+                    .zip(original)
+                    .all(|(a, b)| (a.fg, a.bg) == (b.fg, b.bg)),
+                "{text:?}"
+            );
+        }
+        let mut t = grid(60, 4, "[2026-12-19T10:20:30.001Z] [FATAL] сбой\r\n");
+        let mut selection = Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(0)),
+            Side::Left,
+        );
+        selection.update(Point::new(Line(0), Column(38)), Side::Right);
+        t.selection = Some(selection);
+        let before = t.selection_to_string().unwrap();
+        assert!(before.contains("[FATAL] сбой"));
+        let a = Session::render(&t, 2);
+        assert_eq!(before, t.selection_to_string().unwrap());
+        t.selection = None;
+        let b = Session::render(&t, 2);
+        assert_eq!(b.iter().filter(|c| c.fg == 0xe0a1ff).count(), 5);
+        assert!(!a.iter().any(|c| c.fg == 0xe0a1ff));
     }
 
     fn mc(left: &str, right: &str) -> String {

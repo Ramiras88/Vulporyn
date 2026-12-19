@@ -139,6 +139,22 @@ fn local(path: &str, home: &Path) -> Option<PathBuf> {
     }
     Some(p)
 }
+// OpenSSH also parses a port immediately after the destination. Never
+// reinterpret a remote command or any argument after an explicit `--`.
+fn terminal_port(args: &[String]) -> Option<(&str, &str)> {
+    let (host, value) = match args {
+        [host, opt] => (host, opt.strip_prefix("-p")?),
+        [host, opt, value] if opt == "-p" => (host, value.as_str()),
+        _ => return None,
+    };
+    if host.starts_with('-')
+        || !value.bytes().all(|c| c.is_ascii_digit())
+        || value.parse::<u16>().ok()? == 0
+    {
+        return None;
+    }
+    Some((host, value))
+}
 pub(super) fn resolve(args: &[String]) -> Option<(Target, Vec<String>, String)> {
     let test = env::var_os("VULPORYN_TEST_DIR");
     let home = PathBuf::from(test.clone().or_else(|| env::var_os("USERPROFILE"))?);
@@ -149,6 +165,11 @@ pub(super) fn resolve(args: &[String]) -> Option<(Target, Vec<String>, String)> 
         let a = args.get(pos)?;
         pos += 1;
         if !a.starts_with('-') {
+            if pos < args.len() && opts.port.is_empty() {
+                let (_, port) = terminal_port(&args[pos - 1..])?;
+                opts.port = port.into();
+                pos = args.len();
+            }
             break a;
         }
         if a == "--" {
@@ -310,6 +331,26 @@ mod tests {
             ("test", "2201", "local-pin", "example.test")
         );
         assert_eq!(o.keys.len(), 1);
+    }
+    #[test]
+    fn port_after_destination_only() {
+        let parse = |s: &str| {
+            let args = s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+            terminal_port(&args).map(|(_, p)| p.to_owned())
+        };
+        assert_eq!(parse("user@demo -p22").as_deref(), Some("22"));
+        assert_eq!(parse("user@demo -p 2222").as_deref(), Some("2222"));
+        for s in [
+            "user@demo -p0",
+            "demo -p65536",
+            "demo -p22 cat",
+            "demo -- -p22",
+            "demo -p+22",
+            "demo -p 22 echo",
+            "demo echo",
+        ] {
+            assert!(parse(s).is_none());
+        }
     }
     #[test]
     fn no_command_replay() {

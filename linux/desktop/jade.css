@@ -41,6 +41,14 @@ dialog entry, dialog list {color:#e9f1fb;background:#101421;} dialog row:selecte
 .conflict button.primary {background:#5cdeb2;color:#101421;}
 .conflict button:hover {border-color:#5cdeb2;}
 .conflict button.replace {color:#ffb5a6;}
+.resume label {font:12px Sans;}
+.resume label.route {color:#79e7c2;font-weight:600;}
+.resume label.warning {color:#ffca89;}
+.resume button {background:transparent;border-color:transparent;color:#aec6df;padding:1px 6px;}
+.resume button.primary {padding:2px 11px;}
+.resume progressbar,.resume trough,.resume progress {min-height:3px;min-width:0;margin:0;padding:0;border:none;box-shadow:none;border-radius:0;}
+.resume trough {background:#35485d;}
+.resume progress {background:#ffca89;}
 .conflict checkbutton,.conflict check {padding:0;margin:0;min-height:14px;min-width:14px;}
 .ssh-shade {background:alpha(#080d18,0.44);}
 .ssh-manager {background:#1a2030;color:#e5edf8;border:1px solid #354258;border-radius:7px;padding:12px;font:13px Sans;}
@@ -94,3 +102,44 @@ dialog entry, dialog list {color:#e9f1fb;background:#101421;} dialog row:selecte
 #tabbar .tab.profile-ice .symbol,.ssh-manager image.profile-ice {color:#76dce8;}
 #tabbar .tab.current.profile-ice {box-shadow:inset 0 -2px #76dce8;}
 .ssh-manager button.swatch.profile-ice {background:#76dce8;}
+.ssh-manager.spaces {padding:8px;background:#192235;border-color:#37465d;}
+.ssh-manager.spaces.drawer {border-width:0 0 0 1px;}
+.ssh-manager.spaces .heading {font-size:14px;}
+.ssh-manager.spaces button:not(.primary) {background:transparent;padding:0 5px;}
+.ssh-manager.spaces button:not(.primary):hover {background:#283850;}
+.ssh-manager.spaces button.chosen {background:#24364a;color:#ecf5ff;}
+.ssh-manager.spaces button.jade {color:#5cdeb2;}
+.ssh-manager.spaces button.space-row {padding:4px 7px;font:13px Sans;}
+.ssh-manager.spaces .space-foot {border-top:1px solid #303e55;padding-top:6px;}
+.ssh-manager.spaces viewport,.ssh-manager.spaces scrolledwindow {background:transparent;}
+.output-search, .output-search viewport {background:#101421;color:#dce3f2;}
+.output-search .files {background:#182133;padding:6px 8px;}
+.output-search .files entry {border:1px solid #47716d;min-height:26px;padding:0 6px;border-radius:4px;}
+.output-search .files entry:focus {border-color:#79e3bc;box-shadow:none;}
+.output-search .files button {min-height:28px;padding:0 5px;border-radius:4px;}
+.output-search .files combobox button {background:#222e42;color:#dce4f1;}
+.output-search .files button:disabled {color:#586580;}
+.output-search .files button:focus {box-shadow:inset 0 0 0 1px #79e3bc;}
+.output-search .files button.hold {color:#ffd081;background:#403323;}
+.output-search .files button.jade {color:#79e3bc;}
+.output-search .files .heading {font:600 14px Sans;color:#e5edf8;padding:3px 0;}
+.output-search .context {font:14px Monospace;padding:8px 11px;}
+.output-search .caption {background:#141e2e;color:#a4b4cd;font:12px Sans;padding:5px 10px;}
+.output-search .files treeview {background:#182133;color:#dce4f1;font:13px Monospace;}
+.output-search .files treeview:selected {background:#1b3a3b;box-shadow:inset 3px 0 #79e3bc;}
+
+/* Remote editor: separate top-level; no toolbar on the terminal. */
+.remote-edit .edit-bar {background:#192131;color:#e5edf8;padding:8px 12px;min-height:22px;}
+.remote-edit .edit-title {font:600 13px Sans;}
+.remote-edit .edit-msg {background:#192131;color:#95dcc8;font:13px Sans;padding:9px 12px;border-top:1px solid #354258;}
+.remote-edit .edit-msg.warning {color:#ffd099;}
+.remote-edit textview,.remote-edit textview text,.remote-edit viewport {background:#101421;color:#e5edf8;font:14px Monospace;caret-color:#7be4c1;}
+.remote-edit textview text selection {background:#355774;color:white;}
+.remote-edit .edit-key {color:#b4c6df;font:12px Monospace;padding:9px 12px;}
+.remote-edit .edit-minus,.remote-edit .edit-plus {font:13px Monospace;padding:4px 12px;}
+.remote-edit .edit-minus {background:#392e29;color:#ffd099;}
+.remote-edit .edit-plus {background:#193a33;color:#91f5d6;}
+.remote-edit button {padding:5px 11px;min-height:20px;min-width:0;background:#1d273a;border:1px solid #354258;border-radius:4px;box-shadow:none;text-shadow:none;color:#dfebfb;font:13px Sans;}
+.remote-edit button.primary {background:#7be4c1;color:#0f1b28;}
+.remote-edit button:hover,.remote-edit button:focus {border-color:#97f4d6;box-shadow:inset 0 0 0 1px #315d5d;}
+.remote-edit button:disabled {background:#233044;color:#8596aa;}

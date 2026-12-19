@@ -5,6 +5,7 @@
 #include <string>
 #include <windows.h>
 #include <windowsx.h>
+#include <commctrl.h>
 namespace keys {
 using S = std::wstring;
 enum Id {
@@ -52,6 +53,7 @@ enum Id {
   Dual,
   QuickCopy,
   QuickPaste,
+  OutputSearch,
   Count
 };
 constexpr int C = 256, A = 512, H = 1024, CH = C | H;
@@ -102,7 +104,8 @@ constexpr Item items[] = {{L"Область слева", A + VK_LEFT},
                           {L"SFTP · файлы сервера", CH + 'F'},
                           {L"SFTP · две панели", CH + 'G'},
                           {L"SFTP · быстро скопировать", C + A + 'C'},
-                          {L"SFTP · вставить файлы", C + A + 'V'}};
+                          {L"SFTP · вставить файлы", C + A + 'V'},
+                          {L"Поиск по выводу", CH + 'L'}};
 static_assert(std::size(items) == Count);
 using Map = std::array<int, Count>;
 inline Map defaults() {
@@ -228,7 +231,7 @@ inline void load() {
   const DWORD size = GetFileSize(f, nullptr);
   const DWORD legacy = Upload * sizeof(int);
   bool ok = (size == sizeof v || size == legacy || size == Browser * sizeof(int) ||
-             size == Dual * sizeof(int)) &&
+             size == Dual * sizeof(int) || size == OutputSearch * sizeof(int)) &&
             ReadFile(f, v.data(), size, &bytes, nullptr) && bytes == size;
   CloseHandle(f);
   if (!ok)
@@ -348,18 +351,53 @@ inline bool filter(MSG &m) {
   repaint();
   return true;
 }
+// File panes are owned popups, not children: disabling the terminal alone
+// leaves them clickable and able to cover the settings window.
+inline LRESULT CALLBACK modalGuard(HWND h, UINT m, WPARAM w, LPARAM l,
+                                    UINT_PTR id, DWORD_PTR isPane) {
+  if (m == WM_NCDESTROY)
+    RemoveWindowSubclass(h, modalGuard, id);
+  if (!isPane && m == WM_CLOSE)
+    return 0;
+  if (isPane && m == WM_WINDOWPOSCHANGING) {
+    // files_sync may try to show a pane again during a move or relayout.
+    auto &flags = reinterpret_cast<WINDOWPOS *>(l)->flags;
+    flags = (flags & ~SWP_SHOWWINDOW) | SWP_NOZORDER | SWP_NOACTIVATE;
+  }
+  return DefSubclassProc(h, m, w, l);
+}
+inline BOOL CALLBACK suspendPane(HWND h, LPARAM owner) {
+  wchar_t name[64];
+  if (GetWindow(h, GW_OWNER) == HWND(owner) && IsWindowVisible(h) &&
+      IsWindowEnabled(h) && GetClassNameW(h, name, 64) &&
+      !lstrcmpW(name, L"VulporynFiles") &&
+      SetWindowSubclass(h, modalGuard, UINT_PTR(popup), 1)) {
+    EnableWindow(h, FALSE);
+    ShowWindow(h, SW_HIDE);
+  }
+  return TRUE;
+}
+inline BOOL CALLBACK resumePane(HWND h, LPARAM owner) {
+  if (GetWindow(h, GW_OWNER) == HWND(owner) &&
+      RemoveWindowSubclass(h, modalGuard, UINT_PTR(popup)))
+    EnableWindow(h, TRUE);
+  return TRUE;
+}
 inline LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   switch (m) {
   case WM_ERASEBKGND:
     return 1;
   case WM_DESTROY: {
     auto owner = GetWindow(h, GW_OWNER);
-    popup = nullptr;
-    if (IsWindow(owner)) {
+    if (IsWindow(owner) && RemoveWindowSubclass(owner, modalGuard, UINT_PTR(h))) {
+      EnumThreadWindows(GetCurrentThreadId(), resumePane, LPARAM(owner));
+      // Restore only panes still belonging to live sessions on the active tab.
+      PostMessageW(owner, WM_APP + 79, 0, 0);
       EnableWindow(owner, TRUE);
       SetActiveWindow(owner);
       SetFocus(owner);
     }
+    popup = nullptr;
     return 0;
   }
   case WM_MOUSEWHEEL:
@@ -482,8 +520,11 @@ inline LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 inline void show(HWND owner) {
   if (popup) {
     SetActiveWindow(popup);
+    SetFocus(popup);
     return;
   }
+  if (!IsWindowEnabled(owner))
+    return;
   WNDCLASSW c{};
   c.lpfnWndProc = proc;
   c.hInstance = GetModuleHandleW(nullptr);
@@ -510,8 +551,14 @@ inline void show(HWND owner) {
       std::clamp((r.top + r.bottom - d) / 2, a.top, a.bottom - d), w, d, owner,
       nullptr, c.hInstance, nullptr);
   if (popup) {
+    if (!SetWindowSubclass(owner, modalGuard, UINT_PTR(popup), 0)) {
+      DestroyWindow(popup);
+      return;
+    }
     EnableWindow(owner, FALSE);
+    EnumThreadWindows(GetCurrentThreadId(), suspendPane, LPARAM(owner));
     ShowWindow(popup, SW_SHOW);
+    SetActiveWindow(popup);
     SetFocus(popup);
   }
 }

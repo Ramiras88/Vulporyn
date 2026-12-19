@@ -11,6 +11,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 from vp_core import (  # noqa: E402
     EDITOR_LAYOUTS,
+    LOG_MODES,
     PROFILE_COLORS,
     VERSION,
     ReconnectPolicy,
@@ -19,6 +20,8 @@ from vp_core import (  # noqa: E402
     Workspace,
     action,
     editor_layout,
+    log_mode,
+    set_log_mode,
     profile_file,
     set_editor_layout,
     ssh_details,
@@ -109,7 +112,11 @@ class Pane:
         self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.edge = pack(self.box, style(Gtk.Box(), "edge"))
         self.edge.set_no_show_all(True)
+        from vp_logs import draw_logs
+
         self.term = pack(self.box, terminal(), True)
+        self.term.connect_after("draw", draw_logs, app)
+        self.term.connect("selection-changed", lambda term: term.queue_draw())
         self.pid = None
         self.manual = None
         self.monitor = self.candidate = None
@@ -120,6 +127,9 @@ class Pane:
         self.ended = False
         self.retry_bar = self.retry_button = None
         self.panel = self.socket = self.remote = None
+        self.mux = self.join = None
+        self.tmux = False
+        self.pending_files = self.pending_pair = None
         self.title = (
             (getattr(endpoint, "name", "") or endpoint.label)
             if endpoint
@@ -137,7 +147,20 @@ class Pane:
             return False
         from vp_gtk import Gio
 
-        if self.endpoint:
+        if self.mux:
+            from vp_sessions import channel, identity
+
+            self.socket, expected = self.mux
+            item, self.join = self.join, None
+            try:
+                if self.app.ws.focus is not self or identity(self.socket) != expected or (self.tmux and not item):
+                    raise ValueError
+                args = channel(self.socket, "attach" if item else "plain", item)
+                self.remote = self.endpoint.commands(self.socket)[1]
+            except (OSError, ValueError):
+                alert(self.app.window, "Исходный SSH недоступен. Обновите список сессий.")
+                return self.app.drop(self)
+        elif self.endpoint:
             self.socket = os.path.join(self.app.runtime(), os.urandom(8).hex())
             args, self.remote = self.endpoint.commands(self.socket)
         else:
@@ -474,7 +497,11 @@ class Pane:
                 "Для SFTP сначала войдите по SSH через меню SSH.",
             )
             return
-        hint = self.terminal_directory()
+        # A manual SSH started later must never receive a saved local path.
+        saved = self.pending_files if not self.manual else None
+        if saved:
+            self.pending_files = None
+        hint = saved or self.terminal_directory()
         self.panel = FilePanel(self)
         self.box.pack_start(self.panel.box, False, True, 0)
         self.box.reorder_child(self.panel.box, 0)
@@ -490,6 +517,8 @@ class Pane:
     def finish_exit(self, status):
         if not self.live or self.app.closed or not self.app.ws.owner(self):
             return False
+        if self.mux and status and not ssh_interrupted(status):
+            alert(self.app.window, "Канал SSH закрыт. Проверьте сессию в списке.")
         if not (self.endpoint and ssh_interrupted(status) and self.app.reconnect_policy.enabled()):
             return self.app.drop(self)
         self.app.detach_files(self)
@@ -515,7 +544,7 @@ class Pane:
     def release_transport(self):
         if self.panel:
             self.panel.close()
-        if self.socket:
+        if self.socket and not self.mux:
             try:
                 os.unlink(self.socket)
             except OSError:
@@ -554,7 +583,10 @@ def load_icon():
 class Desktop:
     def __init__(self):
         init_style()
+        self.log_mode = log_mode(profile_file())
         self.ws = Workspace()
+        self.spaces = self.sessions = self.search = None
+        self.file_editor = None
         self.editor = None
         self.key_path = profile_file().with_name("shortcuts.v1")
         try:
@@ -790,26 +822,71 @@ class Desktop:
         page = self.ws.page
         if page is None or self.closed:
             return
+        # GtkStack focuses the first child synchronously when showing a new
+        # split, before we get to grab the pane selected by the workspace.
+        pane = page.current
         self.stack.set_visible_child(self.boxes[page])
+        page.current = pane
         if page not in self.buttons:
             self.draw_tabs()
         self.restyle()
-        pane = page.current
         target = pane.panel.tree if pane.panel else pane.term
-        if not self.manager and not self.editor:
+        if not (self.manager or self.editor or self.spaces or self.sessions or self.search):
             target.grab_focus()
 
-    def new(self, endpoint=None, start=None, program=None, *, adjacent=False):
+    def new(self, endpoint=None, start=None, program=None, *, adjacent=False, mux=None, join=None):
+        if (mux and not endpoint) or (join and not mux):
+            raise ValueError("Нужен открытый SSH-сеанс.")
         pane = Pane(self, endpoint, start, program)
+        pane.mux, pane.join = mux, join
+        if join and endpoint:
+            pane.tmux = True
+            pane.title = join.name + " · " + endpoint.label
+        self.attach_page(pane, adjacent)
+        self.draw_tabs()
+        self.activate()
+
+    def attach_page(self, pane, adjacent=False):
         page = self.ws.add(pane, adjacent=adjacent)
         pair = Gtk.Paned.new(Gtk.Orientation.HORIZONTAL)
         pair.pack1(pane.box, True, True)
         self.boxes[page] = pair
         self.stack.add_named(pair, os.urandom(8).hex())
         pair.show_all()
+        GLib.idle_add(pane.spawn)
+        return page
+
+    def append_layout(self, plan):
+        """Called only after validating the plan and confirming its exact SSH targets."""
+        import weakref
+
+        added, sessions = [], {}
+        for tab in plan.tabs:
+            panes = []
+            for spec in tab.panes:
+                pane = Pane(self, spec.endpoint, spec.start, spec.program)
+                pane.pending_files = spec.files
+                sessions[spec.index] = pane
+                panes.append(pane)
+            page = self.attach_page(panes[0])
+            added.append(page)
+            page.title = tab.title
+            if len(panes) == 2:
+                pair = self.boxes[page]
+                pair.pack2(panes[1].box, True, True)
+                panes[1].box.show_all()
+                GLib.idle_add(panes[1].spawn)
+                self.ws.split(tab.axis, lambda: panes[1])
+                page.current = panes[tab.focus]
+                self.layout_split(page, tab.ratio)
+        self.ws.page = added[plan.active]
+        if plan.compact:
+            self.ws.focus.pending_pair = [
+                (weakref.ref(sessions[idx]) if idx is not None else None, path)
+                for idx, path in plan.compact
+            ]
         self.draw_tabs()
         self.activate()
-        GLib.idle_add(pane.spawn)
 
     def split(self, axis, other=None):
         p = self.ws.focus
@@ -835,23 +912,31 @@ class Desktop:
             return pane
 
         self.ws.split(axis, create)
+        self.layout_split(page, 500)
+        self.activate()
+
+    def layout_split(self, page, ratio):
+        pair = self.boxes[page]
+        p = page.panes[0]
+        pair.pending_ratio = ratio
         style(pair, "split")
-        across = axis == "horizontal"
+        across = page.axis == "horizontal"
         pair.set_orientation(Gtk.Orientation.HORIZONTAL if across else Gtk.Orientation.VERTICAL)
         for pane in page.panes:
             if pane.panel:
                 pane.panel.resize()
 
         # GtkPaned rescales the position from the previous axis during allocation.
-        # Only center after that allocation, then leave the user's divider alone.
-        def center(widget, allocation):
+        # Set the fraction once (possibly much later for hidden tabs).
+        def place(widget, allocation):
             widget.disconnect(handler)
+            widget.pending_ratio = None
             if self.ws.owner(p) is page and len(page.panes) == 2:
-                widget.set_position((allocation.width if across else allocation.height) // 2)
+                span = allocation.width if across else allocation.height
+                widget.set_position(span * ratio // 1000)
 
-        handler = pair.connect_after("size-allocate", center)
+        handler = pair.connect_after("size-allocate", place)
         pair.queue_resize()
-        self.activate()
 
     def close_page(self, page):
         if page in self.ws.pages:
@@ -863,6 +948,9 @@ class Desktop:
             self.close_panes([pane])
 
     def close_blocked(self, panes):
+        if self.file_editor and self.file_editor.pane in panes:
+            self.file_editor.window.present()
+            return True
         # A local-only job may have neither endpoint attached to a pane.
         if self.jobs and (
             any(self.transferring(p) for p in panes)
@@ -879,10 +967,12 @@ class Desktop:
         if not page:
             return
         original = tuple(page.panes)
+        detach = all(getattr(p, "tmux", False) for p in panes)
         if any(p.pid for p in panes) and not alert(
             self.window,
-            "Закрыть сеанс?",
-            "Запущенные процессы могут завершиться.\n" + ", ".join(p.title for p in panes),
+            "Отсоединиться?" if detach else "Закрыть сеанс?",
+            ("Закроется только клиент tmux.\n" if detach else "Запущенные процессы могут завершиться.\n")
+            + ", ".join(p.title for p in panes),
             True,
         ):
             return
@@ -901,11 +991,22 @@ class Desktop:
             alert(self.window, "Дождитесь открытия сеанса")
             return
         folder = p.panel.path if p.panel and not p.panel.loading else None
+        restored = []
+        if p.pending_pair and not p.manual:
+            for ref, path in p.pending_pair:
+                node = ref() if ref else None
+                if ref and not (node and self.ws.owner(node) and node.endpoint and node.ready()):
+                    if not node or node.ended or not self.ws.owner(node):
+                        p.pending_pair = None
+                    alert(self.window, "Сеанс сохранённой панели недоступен. Проверьте вход по SSH.")
+                    return
+                restored.append((node, path))
+            p.pending_pair = None
         for page in self.ws.pages:
             for other in page.panes:
                 if other.panel:
                     other.panel.close()
-        CompactFiles(self, p, folder)
+        CompactFiles(self, p, folder, restored)
 
     def detach_files(self, pane):
         if self.compact and self.compact.uses(pane):
@@ -926,9 +1027,15 @@ class Desktop:
             self.editor.close()
         if self.manager and self.manager.origin is pane:
             self.manager.close()
+        if self.spaces and self.spaces.origin is pane:
+            self.spaces.close()
+        if self.sessions and self.sessions.origin is pane:
+            self.sessions.close()
         self.detach_files(pane)
         pair = self.boxes[page]
         self.ws.remove(pane)
+        if self.search:
+            self.search.forget(pane)
         pane.dispose()
         if not page.panes:
             self.boxes.pop(page).destroy()
@@ -950,7 +1057,9 @@ class Desktop:
         return False
 
     def close_window(self, *args):
-        if self.jobs:
+        if self.file_editor:
+            self.file_editor.window.close()
+        elif self.jobs:
             self.transfers.show()
         elif alert(self.window, "Закрыть Vulporyn?", "Открытые сеансы будут завершены.", True):
             if self.jobs:
@@ -960,9 +1069,19 @@ class Desktop:
         return True
 
     def shutdown(self):
+        if self.file_editor:
+            # Last PTY exited. Keep the draft and its close guard alive.
+            self.file_editor.window.present()
+            return
         if self.closed:
             return
         self.closed = True
+        if self.search:
+            self.search.close()
+        if self.sessions:
+            self.sessions.close()
+        if self.spaces:
+            self.spaces.close()
         if self.compact:
             self.compact.close()
         if self.quick:
@@ -1107,24 +1226,40 @@ class Desktop:
         root = Gtk.MenuItem.new_with_label("Темы")
         themes = Gtk.Menu()
         root.set_submenu(themes)
-        form = Gtk.MenuItem.new_with_label("Форма SSH")
-        themes.append(form)
-        choices = Gtk.Menu()
-        form.set_submenu(choices)
-        current = editor_layout(profile_file())
-        group = None
-        for key, title in EDITOR_LAYOUTS.items():
-            item = Gtk.RadioMenuItem.new_with_label_from_widget(group, title)
-            choices.append(item)
-            group = item
-            if key == current:
-                item.set_active(True)
-        # Connect after initializing the group: opening the menu must never write.
-        for item, key in zip(choices.get_children(), EDITOR_LAYOUTS):
-            item.connect("toggled", self.choose_editor_layout, key)
-        choices.show_all()
+        for name, options, current, choose in (
+            ("Форма SSH", EDITOR_LAYOUTS, editor_layout(profile_file()), self.choose_editor_layout),
+            ("Подсветка логов", LOG_MODES, self.log_mode, self.choose_log_mode),
+        ):
+            section = Gtk.MenuItem.new_with_label(name)
+            themes.append(section)
+            choices = Gtk.Menu()
+            section.set_submenu(choices)
+            group = None
+            for key, title in options.items():
+                item = Gtk.RadioMenuItem.new_with_label_from_widget(group, title)
+                choices.append(item)
+                group = item
+                if key == current:
+                    item.set_active(True)
+            # Opening the menu must never write.
+            for item, key in zip(choices.get_children(), options):
+                item.connect("toggled", choose, key)
+            choices.show_all()
         themes.show_all()
         return root
+
+    def choose_log_mode(self, item, key):
+        if self.closed or not item.get_active() or self.log_mode == key:
+            return
+        try:
+            set_log_mode(profile_file(), key)
+        except (OSError, ValueError):
+            alert(self.window, "Не удалось сохранить подсветку логов", "Проверьте доступ к настройкам.")
+            return
+        self.log_mode = key
+        for page in self.ws.pages:
+            for pane in page.panes:
+                pane.term.queue_draw()
 
     def choose_editor_layout(self, item, key):
         if self.closed or not item.get_active():
@@ -1150,6 +1285,7 @@ class Desktop:
         items = [
             (hint("Новая вкладка", "new"), self.new),
             (self.tab_menu(), None),
+            ("Рабочие пространства…", self.open_spaces),
             ("SSH-подключение…", self.ssh),
             (hint("Палитра SSH", "ssh"), lambda: self.ssh(view="palette")),
             ("Боковая панель SSH", lambda: self.ssh(view="drawer")),
@@ -1164,6 +1300,7 @@ class Desktop:
             (hint("Загрузить файлы…", "upload"), lambda: choose_upload(pane)),
             ("Загрузить папки…", lambda: choose_upload(pane, folder=True)),
             ("Передачи…", self.transfers.show),
+            (hint("Поиск по выводу", "search"), lambda: self.run("search")),
             (self.themes_menu(), None),
             (hint("Горячие клавиши…", "keys"), self.edit_keys),
             ("", None),
@@ -1187,7 +1324,54 @@ class Desktop:
                     retry.set_tooltip_text("Дождитесь завершения передач этого сеанса.")
                 session.append((retry, None))
             items[:0] = [*session, ("", None)]
+        if pane and pane.live and pane.pid and not pane.ended:
+            key, target = pane.foreground()
+            if key and target and Path(key).is_socket():
+                items[:0] = [("Сессии…", lambda: self.open_sessions(pane, key)),
+                             ("Фоновая сессия…", lambda: self.open_sessions(pane, key, True)), ("", None)]
+                if pane.tmux:
+                    items.insert(2, ("Отсоединиться…", lambda: self.close_panes([pane])))
         self.popup = menu_for(items, None if event else self.chevron, event)
+
+    def open_sessions(self, pane, key, create=False):
+        if (self.closed or self.manager or self.editor or self.spaces or self.sessions
+                or self.ws.focus is not pane or not pane.live or not pane.pid or pane.ended):
+            return
+        from vp_sessions import identity
+        from vp_sessions_ui import SessionPanel
+
+        current, target = pane.foreground()
+        if not pane.endpoint and pane.term.get_pty():
+            current, target = inspect_foreground(pane.pid, pane.term.get_pty().get_fd(),
+                                                 pane.control_dir, retry=True)
+        try:
+            if not key or key != current or not target:
+                raise ValueError
+            mux = key, identity(key)
+            if pane.mux and pane.mux != mux:
+                raise ValueError
+        except (ValueError, OSError):
+            alert(self.window, "Нужен активный SSH. Откройте сервер через меню SSH-подключений.")
+            return
+        if self.quick:
+            self.quick.close()
+        self.sessions = SessionPanel(self, pane, target, mux)
+        self.sessions.refresh(create)
+
+    def open_spaces(self):
+        if self.closed or self.manager or self.editor or self.spaces or not self.ws.focus:
+            return
+        if self.quick:
+            self.quick.close()
+        from vp_spaces_ui import SpacePanel
+        from vp_workspaces import Spaces
+
+        try:
+            store = Spaces(profile_file())
+        except (ValueError, OSError):
+            alert(self.window, "Не удалось прочитать workspaces.v1. Файл не изменён.")
+            return
+        self.spaces = SpacePanel(self, store)
 
     def rename(self):
         page = self.ws.page
@@ -1247,6 +1431,12 @@ class Desktop:
             if result[0]:
                 key = Gdk.keyval_name(result[1]) or key
         focus = window.get_focus()
+        if self.search:
+            return self.search.keyboard(focus, key, ctrl, shift, alt)
+        if self.sessions:
+            return self.sessions.keyboard(focus, key, ctrl, shift, alt)
+        if self.spaces:
+            return self.spaces.keyboard(focus, key, ctrl, shift, alt)
         if self.tab_gesture and key == "Escape":
             self.cancel_tab_drag()
             return True
@@ -1298,6 +1488,12 @@ class Desktop:
             return
         if self.quick:
             self.quick.close()
+        if cmd == "search":
+            from vp_search_ui import OutputSearch
+
+            if not (self.search or self.manager or self.editor or self.sessions or self.spaces):
+                self.search = OutputSearch(self)
+            return
         if cmd in ("quick_copy", "quick_paste"):
             if not p.ended:
                 quick_files(p, cmd == "quick_copy")
@@ -1358,10 +1554,17 @@ def check_installation():
         from urllib.parse import unquote, urlsplit  # noqa: F401
 
         from vp_gtk import Gio  # noqa: F401
+        from vp_edit_ui import Editor  # noqa: F401
         from vp_manager import Manager  # noqa: F401
+        from vp_logs import draw_logs  # noqa: F401
+        from vp_search_ui import OutputSearch  # noqa: F401
         from vp_paths import visible_hint  # noqa: F401
         from vp_sftp import copy_files, entries, remote_home, selected_entry  # noqa: F401
         from vp_shortcuts import KeyEditor  # noqa: F401
+        from vp_workspaces import Spaces  # noqa: F401
+        from vp_spaces_ui import SpacePanel  # noqa: F401
+        from vp_sessions import request  # noqa: F401
+        from vp_sessions_ui import SessionPanel  # noqa: F401
 
         if os.name == "posix":
             from fcntl import flock  # noqa: F401

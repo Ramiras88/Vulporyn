@@ -3,9 +3,75 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr},
     path::PathBuf,
 };
+#[path = "mux.rs"]
+mod mux;
 #[cfg(test)]
 #[path = "ssh_tests.rs"]
 mod tests;
+extern "C" {
+    fn ssh_program(force_bundle: bool) -> *const u16;
+}
+pub fn client() -> &'static std::path::Path {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, sync::OnceLock};
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let force = env::args_os().skip(1).any(|s| s == "--bundled-ssh");
+        // The C++ singleton owns this zero-terminated string for the process lifetime.
+        unsafe {
+            let p = ssh_program(force);
+            let mut n = 0;
+            while n < 32768 && *p.add(n) != 0 {
+                n += 1;
+            }
+            PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(p, n)))
+        }
+    })
+}
+
+// Set only the child's PATH. Never expand environment variables, add the
+// working directory or search arbitrary PATH entries for managed SSH.
+pub fn shell_path() -> Option<String> {
+    let dir = client().parent()?.to_str()?;
+    if dir.is_empty() || dir.contains([';', '"', '\n', '\r']) {
+        return None;
+    }
+    let old = env::var_os("PATH").unwrap_or_default().into_string().ok()?;
+    if old
+        .split(';')
+        .next()
+        .is_some_and(|p| p.eq_ignore_ascii_case(dir))
+    {
+        return None;
+    }
+    Some(if old.is_empty() {
+        dir.into()
+    } else {
+        format!("{dir};{old}")
+    })
+}
+// Some Win32-OpenSSH builds lose non-ASCII characters in SSH_ASKPASS.
+// Use Windows' own alternate name for this executable, never a PATH lookup.
+fn askpass_path() -> Option<String> {
+    extern "system" {
+        fn GetShortPathNameW(path: *const u16, short: *mut u16, size: u32) -> u32;
+    }
+    let exe = env::current_exe().ok()?;
+    let name = exe.to_str()?;
+    if !name.is_ascii() {
+        let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+        let mut buf = vec![0u16; 32768];
+        let n = unsafe {
+            GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) as usize
+        };
+        if n > 0 && n < buf.len() {
+            let short = String::from_utf16(&buf[..n]).ok()?;
+            if short.is_ascii() && std::fs::canonicalize(&short).ok()? == exe.canonicalize().ok()? {
+                return Some(short);
+            }
+        }
+    }
+    Some(name.to_owned())
+}
 #[derive(Clone)]
 pub struct Target {
     user: String,
@@ -13,6 +79,9 @@ pub struct Target {
     port: u16,
     auth: i32,
     key: String,
+    // Frozen, validated -i/-o overrides for a manually opened SSH client.
+    manual_options: Vec<String>,
+    attach_once: Option<String>,
 }
 impl Target {
     pub fn parse(addr: &str, auth: i32, key: &str) -> Option<Self> {
@@ -77,6 +146,8 @@ impl Target {
         Some(Self {
             user: user.to_owned(),
             host: host.to_ascii_lowercase(),
+            manual_options: Vec::new(),
+            attach_once: None,
             port,
             auth,
             key: if auth == 2 {
@@ -141,14 +212,21 @@ impl Target {
         format!("{}@{}:{}", self.user, h, self.port)
     }
     pub fn program() -> PathBuf {
-        PathBuf::from(env::var_os("SystemRoot").unwrap_or_default())
-            .join(r"System32\OpenSSH\ssh.exe")
+        client().to_path_buf()
+    }
+    pub fn take_attach(&mut self) -> Option<String> {
+        self.attach_once.take()
     }
     pub fn config(
         &self,
     ) -> Result<(Vec<String>, std::collections::HashMap<String, String>), String> {
         let mut args = self.arguments();
         let mut vars = std::collections::HashMap::new();
+        if !self.manual_options.is_empty() {
+            args.splice(0..0, self.manual_options.iter().cloned());
+            vars.insert("SSH_ASKPASS_REQUIRE".into(), "never".into());
+            return Ok((args, vars));
+        }
         let root = if let Some(tmp) = env::var_os("VULPORYN_TEST_DIR") {
             if self.host != "127.0.0.1" || self.auth == 0 || self.auth == 3 {
                 return Err("loopback fixture only".into());
@@ -174,10 +252,7 @@ impl Target {
             vars.insert("SSH_ASKPASS_REQUIRE".into(), "force".into());
             vars.insert(
                 "SSH_ASKPASS".into(),
-                env::current_exe()
-                    .map_err(|_| "executable path")?
-                    .to_string_lossy()
-                    .into_owned(),
+                askpass_path().ok_or("executable path")?,
             );
             vars.insert("VULPORYN_ASK".into(), self.endpoint());
         } else {
@@ -328,11 +403,11 @@ unsafe fn prepare_transfer(
     // The binary SFTP stream cannot be used for interactive prompts. For
     // automatic login and encrypted keys request a separate Windows dialog.
     if matches!(t.auth, 0 | 2) {
-        let Ok(helper) = env::current_exe() else {
+        let Some(helper) = askpass_path() else {
             return false;
         };
         vars.insert("SSH_ASKPASS_REQUIRE".into(), "force".into());
-        vars.insert("SSH_ASKPASS".into(), helper.to_string_lossy().into_owned());
+        vars.insert("SSH_ASKPASS".into(), helper);
         vars.insert("VULPORYN_ASK".into(), t.endpoint());
         if t.auth == 0 {
             args.splice(

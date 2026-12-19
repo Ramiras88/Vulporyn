@@ -28,6 +28,39 @@ class Launch(unittest.TestCase):
 
 
 class Distribution(unittest.TestCase):
+    def test_edit_payload(self):
+        import build
+        self.assertTrue({'vp_edit.py', 'vp_edit_ui.py'} <= set(build.MODULES))
+        self.assertGreaterEqual(tuple(map(int, build.VERSION.split('.'))), (0, 0, 47))
+
+    def test_search_payload(self):
+        import build
+        self.assertGreaterEqual(tuple(map(int, build.VERSION.split('.'))), (0, 0, 45))
+        self.assertTrue({'vp_search.py', 'vp_search_ui.py'} <= set(build.MODULES))
+        self.assertFalse(any('test' in name or 'smoke' in name for name in build.MODULES))
+
+    def test_log_payload(self):
+        import build
+        self.assertIn('vp_logs.py', build.MODULES)
+        self.assertNotIn('log-mode', build.MODULES)
+
+    def test_session_payload(self):
+        import build
+        self.assertTrue({'vp_sessions.py', 'vp_sessions_ui.py'} <= set(build.MODULES))
+        self.assertFalse(any('smoke' in name for name in build.MODULES))
+
+    def test_workspace_payload(self):
+        import build
+        self.assertTrue({'vp_workspaces.py', 'vp_spaces_ui.py'} <= set(build.MODULES))
+
+    def check_desktop_modules(self, tree):
+        for module in ('vp_workspaces.py', 'vp_spaces_ui.py', 'vp_sessions.py', 'vp_sessions_ui.py', 'vp_logs.py',
+                       'vp_search.py', 'vp_search_ui.py', 'vp_edit.py', 'vp_edit_ui.py'):
+            self.assertEqual((tree/'usr/share/vulporyn'/module).read_bytes(), (SRC/module).read_bytes())
+        self.assertFalse(any(tree.rglob('workspaces.v1')))
+        self.assertFalse(any(tree.rglob('session-view')))
+        self.assertFalse(any(tree.rglob('*_smoke.py')))
+
     def test_deb_menu(self):
         import configparser
         entry = configparser.ConfigParser(interpolation=None)
@@ -50,6 +83,7 @@ class Distribution(unittest.TestCase):
                 self.assertIn(field, info)
             root = Path(tmp) / 'unpacked'
             sp.run(['dpkg-deb', '-R', deb, root], check=True)
+            self.check_desktop_modules(root)
             self.assertEqual({p.name for p in (root/'DEBIAN').iterdir()}, {'control'})
             self.assertEqual((root/'usr/share/applications/vulporyn.desktop').read_bytes(),
                              (HERE/'vulporyn.desktop').read_bytes())
@@ -57,6 +91,7 @@ class Distribution(unittest.TestCase):
             self.assertEqual(icon.read_bytes(), (SRC/'jade.png').read_bytes())
             link = root/'usr/bin/vulporyn'
             self.assertTrue(link.resolve().is_relative_to(root))
+            sp.run([link, '--check'], check=True, timeout=15)
             self.assertEqual(sp.check_output([link, '--version'], text=True).strip(),
                              'Vulporyn Desktop ' + VERSION)
             self.assertFalse(any(root.rglob('test_*')))
@@ -83,6 +118,8 @@ class Distribution(unittest.TestCase):
             self.assertEqual(version.strip(), 'Vulporyn Desktop ' + VERSION)
             sp.run([image, '--appimage-extract'], cwd=tmp, check=True, stdout=sp.DEVNULL, timeout=60)
             tree = Path(tmp)/'squashfs-root'
+            self.check_desktop_modules(tree)
+            sp.run([tree/'AppRun', '--check'], check=True, timeout=15)
             self.assertEqual((tree/'AppRun').read_bytes()[:4], b'\x7fELF')
             self.assertEqual((tree/'.DirIcon').read_bytes(), (SRC/'jade.png').read_bytes())
             self.assertEqual((tree/'vulporyn.desktop').read_bytes(), (HERE/'vulporyn.desktop').read_bytes())

@@ -85,8 +85,8 @@ W parentOf(const W& path) { return path.substr(0,std::max<size_t>(1,path.rfind(L
 // A response can arrive out of order or be shorter than requested. Pass its
 // actual offset to the sink and retry only the unfilled suffix of that range.
 template<class Emit>
-void receive(Sftp& ftp,const W& path,const Metadata& expected,Emit emit) {
-    U size=expected.size;
+void receive(Sftp& ftp,const W& path,const Metadata& expected,Emit emit,U begin=0,U end=ULLONG_MAX) {
+    U size=std::min(expected.size,end);check(begin<=size);
     directories(ftp,parentOf(path));
     inspect(ftp,path).verifySource(expected);
     auto open=ftp.request(3,utf(path)); auto h=getHandle(ftp.reply(open.num(1).num(0)));
@@ -102,7 +102,7 @@ void receive(Sftp& ftp,const W& path,const Metadata& expected,Emit emit) {
         ftp.send(q.num(unsigned(offset>>32)).num(unsigned(offset)).num(length));
         pending.emplace(ftp.seq,Range{offset,length});
     };
-    U next=0;
+    U next=begin;
     while(next<size || !pending.empty()) {
         while(next<size && pending.size()<16) {
             unsigned n=unsigned(std::min<U>(32768,size-next)); issue(next,n); next+=n;
@@ -191,14 +191,53 @@ struct LocalSink {
         lookup(parent,target).require(original);
         if(incoming.mode==DIR) { check(CreateDirectoryW(target.c_str(),nullptr)!=0,diskError); return; }
         auto tmp=child(parent,tempName());
-        Handle file(CreateFileW(tmp.c_str(),GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+        Handle file(CreateFileW(tmp.c_str(),GENERIC_READ|GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
         check(bool(file),diskError);
         try {
-            receive(from,source,incoming,[&](U offset,const char* data,unsigned n){
-                LARGE_INTEGER pos; pos.QuadPart=LONGLONG(offset); DWORD written=0;
-                check(SetFilePointerEx(file.h,pos,nullptr,FILE_BEGIN) && WriteFile(file.h,data,n,&written,nullptr) && written==n,diskError);
-                std::lock_guard<std::mutex> l(from.st.mu); from.st.bytes+=n;
-            });
+            using namespace continuation;
+            U baseline=from.st.bytes,offset=0;
+            bool retry=false;
+            for(;;){
+                try{
+                    if(retry){
+                        from.reconnect(true);
+                        directories(from,parentOf(source));
+                        auto meta=inspect(from,source,true);
+                        if(!incoming.regular() || !meta.regular() || meta.size!=incoming.size || meta.mtime!=incoming.mtime){
+                            from.st.pause(Changed,source,target,offset,incoming.size);throw Cancel{};
+                        }
+                        if(original || lookup(parent,target).mode){
+                            from.st.pause(Destination,source,target,offset,incoming.size);throw Cancel{};
+                        }
+                        bool match=true;
+                        receive(from,source,incoming,[&](U pos,const char* data,unsigned n){
+                            LARGE_INTEGER at{};at.QuadPart=LONGLONG(pos);DWORD got=0;S block(n,0);
+                            check(SetFilePointerEx(file.h,at,nullptr,FILE_BEGIN) && ReadFile(file.h,block.data(),n,&got,nullptr) && got==n,diskError);
+                            if(memcmp(block.data(),data,n))match=false;
+                        },0,offset);
+                        if(!match){
+                            from.st.pause(Damaged,source,target,offset,incoming.size);
+                            if(from.st.resume->phase!=Restart)throw Cancel{};
+                            LARGE_INTEGER zero{};
+                            check(SetFilePointerEx(file.h,zero,nullptr,FILE_BEGIN) && SetEndOfFile(file.h),diskError);
+                            offset=0;
+                        }
+                        lookup(parent,target).require(nullptr);
+                        from.st.progress(baseline+offset);from.st.resume->phase=Idle;
+                    }
+                    receive(from,source,incoming,[&](U pos,const char* data,unsigned n){
+                        LARGE_INTEGER at{};at.QuadPart=LONGLONG(pos);DWORD written=0;
+                        check(SetFilePointerEx(file.h,at,nullptr,FILE_BEGIN) && WriteFile(file.h,data,n,&written,nullptr) && written==n,diskError);
+                        // Never skip a gap left by out-of-order READ replies.
+                        if(pos==offset)offset+=n;
+                        std::lock_guard<std::mutex> l(from.st.mu);from.st.bytes+=n;
+                    },offset);
+                    break;
+                }catch(const wchar_t* e){
+                    if(e!=connection || !from.st.resume || !incoming.size || from.st.stop)throw;
+                    from.st.pause(Interrupted,source,target,offset,incoming.size);retry=true;
+                }
+            }
             // The exclusive handle identifies the exact stage, even for cleanup.
             LARGE_INTEGER actual{};
             check(GetFileSizeEx(file.h,&actual) && U(actual.QuadPart)==incoming.size,diskError);
@@ -272,9 +311,14 @@ struct RelaySink {
     void put(Sftp& from,const W& source,const Metadata& incoming,const W& parent,const W& target,const Metadata* original) {
         lookup(parent,target).require(original);
         if(incoming.mode==DIR) { to.mkdir(target); check(to.type(target)==DIR,unsafePath); return; }
-        to.uploadStream(parent,target,original!=nullptr,[&](auto emit){
-            receive(from,source,incoming,emit);
-        },[&](const W& stage){
+        to.resumable(source,parent,target,incoming.size,original!=nullptr,[&](U begin,U end,auto emit){
+            receive(from,source,incoming,emit,begin,end);
+        },[&](bool,U&){
+            from.reconnect(true);
+            directories(from,parentOf(source));
+            auto now=inspect(from,source,true);
+            return incoming.regular() && now.regular() && now.size==incoming.size && now.mtime==incoming.mtime;
+        },[]{},[&](const W& stage){
             // v3 exposes no stable inode or compare-and-swap operation. Check
             // everything it does expose after CLOSE, just before publication.
             if(original) {
@@ -460,7 +504,13 @@ int copyTree(Sftp& from,Args paths,int count,Sink& sink,void* ctx,ResolveFn reso
         st.poll(); const W& parent=item.parent==root?sink.base:items[item.parent].target;
         if(item.target.empty() || item.merged) continue;
         { std::lock_guard<std::mutex> l(st.mu); st.name=item.name; }
+        if(st.resume && item.incoming.mode==FILEMODE){
+            auto after=std::find_if(items.begin()+(&item-items.data())+1,items.end(),
+                [](const auto& x){return x.incoming.mode==FILEMODE && !x.target.empty();});
+            st.next=after==items.end()?W{}:after->name;
+        }
         sink.put(from,item.source,item.incoming,parent,item.target,item.original.get());
+        if(st.resume && item.incoming.mode==FILEMODE)st.previous=item.name;
         if(item.incoming.mode==FILEMODE) { std::lock_guard<std::mutex> l(st.mu); ++st.done; }
     }
     return partial?3:0;

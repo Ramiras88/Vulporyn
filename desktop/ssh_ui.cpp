@@ -15,6 +15,8 @@
 #include <string_view>
 #include <vector>
 #include "keys.h"
+#include "workspaces.h"
+#include <wincrypt.h>
 
 extern "C" bool ssh_open(HWND,const wchar_t*,const wchar_t*,int,const wchar_t*,unsigned);
 extern "C" bool ssh_valid(const wchar_t*,int,const wchar_t*);
@@ -609,6 +611,50 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     return DefWindowProc(h,msg,wp,lp);
 }
 } // namespace
+
+namespace spaces {
+Text path(bool create) { return dataPath(L"workspaces.v1", create); }
+
+Text identity(const Text& name, const Text& address, int auth, const Text& key) {
+    HCRYPTPROV provider{};
+    HCRYPTHASH hash{};
+    if (!CryptAcquireContextW(&provider, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) return {};
+    bool ok = CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash) != FALSE;
+    // Null separators are unambiguous: profile fields reject embedded NUL.
+    const Text method = std::to_wstring(auth);
+    for (auto field : {&name, &address, &method, &key})
+        ok = ok && CryptHashData(hash, reinterpret_cast<const BYTE*>(field->c_str()),
+                                 DWORD((field->size() + 1) * sizeof(wchar_t)), 0);
+    BYTE digest[32]{};
+    DWORD size = sizeof(digest);
+    ok = ok && CryptGetHashParam(hash, HP_HASHVAL, digest, &size, 0) && size == sizeof(digest);
+    if (hash) CryptDestroyHash(hash);
+    CryptReleaseContext(provider, 0);
+    if (!ok) return {};
+    Text result;
+    constexpr auto hex = L"0123456789abcdef";
+    for (auto b : digest) { result += hex[b >> 4]; result += hex[b & 15]; }
+    return result;
+}
+
+bool resolve(std::vector<Profile>& refs) {
+    if (refs.empty()) return true;
+    Store db;
+    if (!db.load()) return false;
+    for (const auto& p : db.items) {
+        if (std::none_of(refs.begin(), refs.end(), [&](const auto& ref){return ref.name == p.name;})) continue;
+        const auto id = identity(p.name, p.address, p.auth, p.key);
+        // Validate the address only. Accessing a key (possibly on a mapped drive)
+        // is the job of ssh_new, after the user has reviewed the endpoints.
+        if (id.empty() || !ssh_valid(p.address.c_str(), 1, L"")) continue;
+        for (auto& ref : refs) if (ref.name == p.name && ref.id == id) {
+            if (!ref.address.empty()) return false;
+            ref.address = p.address; ref.auth = p.auth; ref.key = p.key; ref.color = colors[p.color];
+        }
+    }
+    return true;
+}
+} // namespace spaces
 
 bool ssh_wide_editor(){
     Str file=dataPath(layoutFile,false);

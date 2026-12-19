@@ -1,5 +1,11 @@
 #define VULPORYN_FILES_OVERLAY
 #include "window_state.h"
+#include "ssh_client.h"
+extern "C" const wchar_t* ssh_program(bool force) noexcept {
+  try { return vpclient::client(force).selected.c_str(); }
+  catch (...) { return L""; }
+}
+#include "workspaces.h"
 #include "files_ui.h"
 #include "transfers.h"
 extern "C" const wchar_t* directory_hint(Tab*,bool);
@@ -51,6 +57,17 @@ bool files_resolve(const Tab *tab, FilesTarget &target) {
     }
   }
   return false;
+}
+// Rebinding is requested by an explicit resume click, never by tab selection.
+// Compare the entire frozen argument vector and environment, not a title or PID.
+HANDLE files_reconnect(const std::vector<std::wstring>& args, std::vector<std::wstring> env) {
+  CapturedFiles live;
+  if(tabs.empty() || !live.capture(cur()))return nullptr;
+  auto& now=live.list.back();
+  std::sort(env.begin(),env.end());
+  std::sort(now.env.begin(),now.env.end());
+  if(args!=now.args || env!=now.env)return nullptr;
+  auto h=now.guard;now.guard=nullptr;return h;
 }
 static bool filesPanel(HWND owner, HWND panel) {
   wchar_t name[64]{};
@@ -235,6 +252,8 @@ static void draw(HWND h) {
         text(pane.x + 10, pane.y + pane.h - 26,
              warning ? L"Предупреждение SSH · проверьте отпечаток сервера и "
                        L"права на ключ"
+             : !page.host[idx].muxName.empty()
+                 ? L"Связь с tmux закрыта · статус задачи неизвестен"
              : page.host[idx]
                  ? L"SSH завершён · ПКМ по вкладке → Переподключить"
                  : L"Сеанс завершён",
@@ -344,7 +363,7 @@ const Tab *files_hit(HWND owner, POINT screen, bool activate) {
 static void add(HWND h, bool cmd) {
   auto p = create_tab(cmd, cols, rows);
   if (!p) {
-    fail(L"Не удалось открыть оболочку через ConPTY.");
+    fail(L"Не удалось открыть терминал. Нужна Windows 10 x64 версии 1809 или новее с ConPTY, либо Windows 11 x64.");
     return;
   }
   tabs.push_back({p, cmd});
@@ -358,6 +377,8 @@ static bool confirmBusy(HWND h) {
              L"Vulporyn", MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
 }
 static bool allowClose(HWND h, const Page &t) {
+  if (!t.other && !t.host[0].muxName.empty())
+    return true; // Closing this SSH client does not kill a tmux session.
   if (t.busy())
     return confirmBusy(h);
   return !t.other ||
@@ -400,6 +421,11 @@ extern "C" bool ssh_open(HWND h, const wchar_t *name, const wchar_t *address,
     return false;
   }
   Remote host{name && *name ? name : address, address, color, auth};
+  if (!*ssh_program(false)) {
+    fail(L"Клиент SSH не найден или повреждён. Установите полный комплект Vulporyn с папкой OpenSSH или добавьте «Клиент OpenSSH» в дополнительных компонентах Windows.");
+    return false;
+  }
+  host.profileId = spaces::identity(host.name, host.address, auth, key ? key : L"");
   auto p = ssh_new(address, auth, key ? key : L"", cols, rows);
   if (!p) {
     fail(L"Не удалось запустить SSH. Проверьте адрес, путь к ключу и наличие "
@@ -423,11 +449,46 @@ extern "C" bool ssh_open(HWND h, const wchar_t *name, const wchar_t *address,
   layout(h);
   return true;
 }
+#include "workspaces.inl"
+#include "workspaces_ui.inl"
+#include "sessions_ui.inl"
+#include "search_ui.inl"
+static bool muxAddTab(HWND owner, Tab* source, void* context, int index) {
+  if (owner != wnd.load() || tabs.empty() || cur() != source || stopped(source))
+    return false;
+  Remote remote = tabs[active].remote();
+  if (!remote) {
+    remote.address = vp_mux_host(context);
+    remote.name = remote.address;
+  }
+  const std::wstring name = vp_mux_field(context,index,0);
+  if (name.empty()) return false;
+  remote.muxName = L"tmux · " + name;
+  auto tab = vp_mux_join(context,index,cols,rows);
+  if (!tab) return false;
+  Page page{tab,false};
+  page.host[0] = std::move(remote);
+  tabs.push_back(std::move(page));
+  active = int(tabs.size()) - 1;
+  layout(owner);
+  return true;
+}
+extern "C" void vp_log_mode(unsigned char);
+static unsigned char logMode = 1;
+static void setLogMode(HWND h, int cmd) {
+  logMode = static_cast<unsigned char>(cmd - 50020);
+  vp_log_mode(logMode);
+  InvalidateRect(h, nullptr, FALSE);
+  if (!sessions_ui::writeFlag(L"log-highlight", "0AB"[logMode]))
+    MessageBoxW(h,L"Не удалось сохранить режим подсветки. Он действует до закрытия окна.",L"Vulporyn",MB_OK|MB_ICONWARNING);
+}
 static void menu(HWND h) {
   auto m = CreatePopupMenu();
   keys::menuItem(m, 1, L"PowerShell", keys::Power);
   keys::menuItem(m, 2, L"CMD", keys::Cmd);
   AppendMenu(m, MF_SEPARATOR, 0, nullptr);
+  AppendMenu(m, MF_STRING, 50015, L"Рабочие пространства…");
+  keys::menuItem(m, 50023, L"Поиск по выводу…", keys::OutputSearch);
   AppendMenu(m, MF_STRING, 3, L"SSH-подключение");
   keys::menuItem(m, 4, L"Быстрый поиск", keys::Palette);
   AppendMenu(m, MF_STRING, 5, L"Боковая панель");
@@ -439,11 +500,21 @@ static void menu(HWND h) {
   AppendMenu(form, MF_STRING, 50011, L"Широкие кнопки");
   CheckMenuRadioItem(form,50010,50011,ssh_wide_editor()?50011:50010,MF_BYCOMMAND);
   AppendMenu(themes, MF_POPUP, UINT_PTR(form), L"Форма SSH");
+  HMENU logs=CreatePopupMenu();
+  AppendMenu(logs, MF_STRING, 50021, L"А · Цвет текста");
+  AppendMenu(logs, MF_STRING, 50022, L"Б · Акцент на сбоях");
+  AppendMenu(logs, MF_STRING, 50020, L"Выключено");
+  CheckMenuRadioItem(logs,0,2,logMode?logMode-1:2,MF_BYPOSITION);
+  AppendMenu(themes, MF_POPUP, UINT_PTR(logs), L"Подсветка логов");
   AppendMenu(m, MF_POPUP, UINT_PTR(themes), L"Темы");
   AppendMenu(transfersMenu, MF_STRING|(files_compare()?MF_CHECKED:0), 50012, L"Сравнивать файлы по центру");
   AppendMenu(m, MF_POPUP, UINT_PTR(transfersMenu), L"Передачи");
   if (!transfers::rows.empty()) AppendMenu(m, MF_STRING, 50002, L"История передач…");
   if (!tabs.empty() && (tabs[active].remote() || manual_available(cur()))) {
+    if (!stopped(cur())) {
+      AppendMenu(m, MF_STRING, 50016, L"Сессии tmux…");
+      AppendMenu(m, MF_STRING, 50017, L"Фоновая сессия…");
+    }
     keys::menuItem(m, 50001, L"Файлы сервера…", keys::Browser);
     keys::menuItem(m, 50003, L"Две панели", keys::Dual);
     keys::menuItem(m, 50004, L"Скопировать с сервера…", keys::QuickCopy);
@@ -474,6 +545,10 @@ static void menu(HWND h) {
   else if(n==50005) browseFiles(h, FileMode::Paste);
   else if(n==50010 || n==50011) ssh_set_wide_editor(h,n==50011);
   else if(n==50012) files_toggle_compare(h);
+  else if(n>=50020 && n<=50022) setLogMode(h,n);
+  else if(n==50015) showWorkspaces(h);
+  else if(n==50023) output_search::open(h);
+  else if(n==50016 || n==50017) showSessions(h,n==50017);
   else if (n == 8 || n == 9)
     files::choose(h, false, n == 9);
   else if (n >= 10 && n - 10 < int(tabs.size())) {
@@ -527,6 +602,7 @@ static void action(HWND h, int n) {
   finishName(h, true);
   auto &t = tabs[active];
   switch (n) {
+  case 50016: case 50017: showSessions(h,n==50017);return;
   case BrowseFiles: browseFiles(h);return;
   case DualFiles: browseFiles(h, FileMode::Dual);return;
   case QuickCopyFiles: browseFiles(h, FileMode::Pick);return;
@@ -547,7 +623,7 @@ static void action(HWND h, int n) {
       return;
     const wchar_t *auths[] = {L"Авто", L"Пароль", L"SSH-ключ", L"SSH-агент"};
     auto message = info.address + L"\nВход: " + auths[info.auth] +
-                   L"\nКлиент: Windows OpenSSH\n" +
+                   (vpclient::client().bundled ? L"\nКлиент: OpenSSH 10.4p1 (комплект, Preview)\n" : L"\nКлиент: Windows OpenSSH\n") +
                    (stopped(cur()) ? L"Сеанс завершён" : L"Клиент запущен");
     MessageBox(h, message.c_str(), L"SSH · Сведения о сеансе",
                MB_OK | MB_ICONINFORMATION);
@@ -573,6 +649,7 @@ static void action(HWND h, int n) {
     }
     auto prev = slot;
     slot = replacement;
+    t.host[t.second ? 1 : 0].muxName.clear();
     close_tab(prev);
     break;
   }
@@ -599,6 +676,7 @@ static void action(HWND h, int n) {
     }
     Page copy{p, t.cmd};
     copy.host[0] = t.remote();
+    copy.host[0].muxName.clear();
     tabs.insert(tabs.begin() + active + 1, std::move(copy));
     ++active;
     break;
@@ -612,6 +690,7 @@ static void action(HWND h, int n) {
         return;
       }
       t.host[1] = t.remote();
+      t.host[1].muxName.clear();
       t.other = p;
       t.second = true;
     }
@@ -625,7 +704,7 @@ static void action(HWND h, int n) {
     break;
   case ClosePane:
     if (t.other) {
-      if (files_in_use(cur()) || (tab_busy(cur()) && !confirmBusy(h)))
+      if (files_in_use(cur()) || (t.remote().muxName.empty() && tab_busy(cur()) && !confirmBusy(h)))
         return;
       auto old = cur();
       if (!t.second) {
@@ -654,6 +733,12 @@ static void tabMenu(HWND h, int i) {
   bool split = tabs[i].other != nullptr;
   if (!transfers::rows.empty()) AppendMenu(m, MF_STRING, TransferHistory, L"История передач…");
   if (tabs[i].remote() || manual_available(tabs[i].focused())) {
+    if (!stopped(cur())) {
+      AppendMenu(m, MF_STRING, 50016, L"Сессии tmux…");
+      AppendMenu(m, MF_STRING, 50017, L"Фоновая сессия…");
+      if (!tabs[i].remote().muxName.empty())
+        AppendMenu(m, MF_STRING, split ? ClosePane : ClosePage, L"Отсоединиться от tmux");
+    }
     keys::menuItem(m, BrowseFiles, L"Файлы сервера…", keys::Browser);
     keys::menuItem(m, DualFiles, L"Две панели", keys::Dual);
     keys::menuItem(m, QuickCopyFiles, L"Скопировать с сервера…", keys::QuickCopy);
@@ -664,7 +749,7 @@ static void tabMenu(HWND h, int i) {
     AppendMenu(m, MF_SEPARATOR, 0, nullptr);
   }
   if(tabs[i].remote()){
-    AppendMenu(m, MF_STRING, Reconnect, L"Переподключить SSH");
+    AppendMenu(m, MF_STRING, Reconnect, tabs[i].remote().muxName.empty() ? L"Переподключить SSH" : L"Открыть обычный SSH вместо tmux");
     AppendMenu(m, MF_STRING, Details, L"Сведения о соединении");
   }
   if (!split)
@@ -904,6 +989,7 @@ static bool shortcut(HWND h, const MSG &msg) {
     case keys::Settings:
       keys::show(h);
       break;
+    case keys::OutputSearch: output_search::open(h);return true;
     case keys::Browser: browseFiles(h);return true;
     case keys::Dual: browseFiles(h,FileMode::Dual);return true;
     case keys::QuickCopy: browseFiles(h,FileMode::Pick);return true;
@@ -1051,6 +1137,19 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     files::legacy(h, reinterpret_cast<HDROP>(w));
     return 0;
   case WM_COMMAND:
+    if (!l && w==50023) { output_search::open(h);return 0; }
+    if (!l && output_search::current) return 0;
+    if (!l && w>=50020 && w<=50022) {
+      setLogMode(h,int(w));return 0;
+    }
+    if (!l && (w == 50016 || w == 50017)) {
+      if (!tabs.empty()) showSessions(h,w==50017);
+      return 0;
+    }
+    if (!l && w == 50015) {
+      showWorkspaces(h);
+      return 0;
+    }
     if (!l && (w==50010 || w==50011 || w==50012)) {
       if(w==50012) files_toggle_compare(h); else ssh_set_wide_editor(h,w==50011);
       return 0;
@@ -1337,12 +1436,15 @@ extern "C" int window_main(bool cmd) {
     return 4;
   auto ole = OleInitialize(nullptr);
   files::attach(h);
+  const char savedLogMode=sessions_ui::readFlag(L"log-highlight");
+  logMode=savedLogMode=='0'?0:savedLogMode=='B'?2:1;
+  vp_log_mode(logMode);
   ShowWindow(h, SW_SHOW);
   UpdateWindow(h);
   keys::load();
   MSG msg{};
   while (GetMessage(&msg, nullptr, 0, 0) > 0) {
-    if (filesNavigation(h, msg) || files_filter(&msg) || upload_filter(&msg) ||
+    if (output_search::filter(msg) || sessionsFilter(&msg) || filesNavigation(h, msg) || files_filter(&msg) || upload_filter(&msg) ||
         keys::filter(msg) || ssh_filter(&msg))
       continue;
     if (editor && msg.hwnd == editor && msg.message == WM_KEYDOWN &&

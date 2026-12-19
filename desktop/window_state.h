@@ -39,6 +39,8 @@ struct Remote {
   std::wstring name, address;
   unsigned color = 0;
   int auth = 0;
+  std::wstring profileId;
+  std::wstring muxName; // only the live tab, never persisted or replayed
   explicit operator bool() const { return !address.empty(); }
 };
 struct Page {
@@ -53,6 +55,8 @@ struct Page {
   const wchar_t *label() const {
     if (!name.empty())
       return name.c_str();
+    if (!remote().muxName.empty())
+      return remote().muxName.c_str();
     if (remote())
       return remote().name.c_str();
     return cmd ? L"CMD" : L"PowerShell";

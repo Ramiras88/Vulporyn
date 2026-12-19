@@ -9,6 +9,22 @@ class KeyTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.file = Path(folder.name) / "vulporyn" / "shortcuts.v1"
 
+    def test_output_search(self):
+        from vp_core import Shortcuts, action
+
+        keys = Shortcuts(self.file)
+        self.assertEqual(action("l", True, True, bindings=keys), "search")
+        self.file.parent.mkdir()
+        original = b'{"overrides":{"new":"Ctrl+Shift+L"},"view":"palette"}'
+        self.file.write_bytes(original)
+        old = Shortcuts(self.file)
+        self.assertEqual(old.lookup("l", True, True), "new")
+        self.assertEqual(old.mapping["search"], "")
+        self.assertEqual(self.file.read_bytes(), original)
+        old.assign("search", "F8")
+        self.assertEqual(Shortcuts(self.file).lookup("F8"), "search")
+        self.assertEqual(Shortcuts(self.file).view, "palette")
+
     def test_compact_files(self):
         from vp_core import Shortcuts
 
@@ -43,7 +59,7 @@ class KeyTests(unittest.TestCase):
         keys = vp_core.Shortcuts(self.file)
         self.assertFalse(self.file.exists())
         self.assertEqual(keys.view, "drawer")
-        self.assertEqual(len(keys.mapping), 44)
+        self.assertEqual(len(keys.mapping), 45)
         self.assertEqual(keys.lookup("less", True, True), "keys")
         keys.assign("new", "F8")
         keys.prefer("palette")

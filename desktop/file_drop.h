@@ -2,7 +2,7 @@
 // Included by window.cpp after pane geometry. Only copy is advertised to
 // Explorer.
 #include <ole2.h>
-#include <shellapi.h>
+#include "file_paths.h"
 #include <shobjidl.h>
 extern "C" bool prepare_upload(const Tab *, HWND, const wchar_t *const *, int);
 extern "C" bool upload_filter(MSG *);
@@ -14,7 +14,6 @@ static bool detected(Tab *tab){
   if(tab!=last || GetTickCount64()-stamp>=250){last=tab;stamp=GetTickCount64();found=manual_available(tab);}
   return found;
 }
-using Paths = std::vector<std::wstring>;
 static Tab *hover = nullptr;
 static bool pathMode = false;
 static Tab *target(POINT pt, bool path) {
@@ -27,27 +26,6 @@ static Tab *target(POINT pt, bool path) {
   bool second = paneAt(p, x, y);
   auto tab = second ? p.other : p.p;
   return tab && (path || p.host[second] || detected(tab)) && !stopped(tab) ? tab : nullptr;
-}
-static Paths read(HDROP drop) {
-  Paths out;
-  if (!drop)
-    return out;
-  UINT count = DragQueryFileW(drop, 0xffffffff, nullptr, 0);
-  if (count > 65536)
-    return {};
-  out.reserve(count);
-  size_t total = 0;
-  for (UINT i = 0; i < count; i++) {
-    UINT n = DragQueryFileW(drop, i, nullptr, 0);
-    if (!n || n > 32767 || (total += n) > 8 * 1024 * 1024)
-      return {};
-    std::wstring s(n + 1, L'\0');
-    if (DragQueryFileW(drop, i, s.data(), n + 1) != n)
-      return {};
-    s.resize(n);
-    out.emplace_back(std::move(s));
-  }
-  return out;
 }
 static bool start(HWND h, Tab *t, const Paths &paths, bool path = false) {
   if (paths.empty() || tabs.empty() || !t)

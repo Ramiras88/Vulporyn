@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.0.40"
+VERSION = "0.0.47"
 AUTH = {"auto": "Автоматически", "password": "Пароль", "key": "SSH-ключ", "agent": "SSH-агент"}
 
 
@@ -401,6 +401,27 @@ def set_conflict_compare(path, value):
         _atomic_setting(setting, b"compare" if value else b"corner")
 
 
+LOG_MODES = {"text": "А · Цвет текста", "accent": "Б · Акцент на сбоях", "off": "Выключено"}
+
+
+def log_mode(path):
+    try:
+        raw = _read_book(path.with_name("log-mode"), 16)
+    except (OSError, ValueError):
+        raw = None
+    return {b"accent\n": "accent", b"off\n": "off"}.get(raw, "text")
+
+
+def set_log_mode(path, mode):
+    if mode not in LOG_MODES:
+        raise ValueError("Неизвестный режим подсветки.")
+    setting = path.with_name("log-mode")
+    setting.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _lock_directory(setting.parent):
+        _read_book(setting, 16)
+        _atomic_setting(setting, (mode + "\n").encode("ascii"))
+
+
 EDITOR_LAYOUTS = {"inline": "В одну строку", "wide": "Широкие кнопки"}
 
 
@@ -688,6 +709,7 @@ SHORTCUTS = {
     "paste": ("Текст", "Вставить текст", "Ctrl+V"),
     "paste2": ("Текст", "Вставить текст · 2", "Ctrl+Shift+V"),
     "paste3": ("Текст", "Вставить текст · 3", "Shift+Insert"),
+    "search": ("Текст", "Поиск по выводу", "Ctrl+Shift+L"),
     "history_up": ("Текст", "История вверх", "Shift+PgUp"),
     "history_down": ("Текст", "История вниз", "Shift+PgDn"),
     "keys": ("Вкладки", "Горячие клавиши", "Ctrl+Shift+,"),
@@ -780,7 +802,7 @@ class Shortcuts:
                 ):
                     raise ValueError("Ошибка формата")
                 # Upgrades must not steal a previously assigned chord.
-                for cmd in ("quick_copy", "quick_paste", "compact"):
+                for cmd in ("quick_copy", "quick_paste", "compact", "search"):
                     if (
                         cmd not in data["overrides"]
                         and self.mapping[cmd] in data["overrides"].values()

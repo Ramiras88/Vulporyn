@@ -9,7 +9,10 @@ static bool activated=false,asked=false;
 static HWND source,destination;
 bool files_area(HWND w,const Tab* t,RECT* r){GetWindowRect(w,r);r->top+=30;int x=(r->left+r->right)/2;if(t->side)r->left=x;else r->right=x;return true;}
 const Tab* files_hit(HWND w,POINT p,bool activate){RECT r;GetWindowRect(w,&r);if(!PtInRect(&r,p))return nullptr;if(activate)activated=true;return &tabs14[p.x>(r.left+r.right)/2];}
+void files_upload(HWND,const FilesTarget&,const std::vector<std::wstring>&,const std::wstring&){assert(false);}
 bool files_resolve(const Tab*,FilesTarget&){return false;}
+extern "C" int edit_run(const wchar_t* const*,int,const wchar_t* const*,int,HANDLE,const wchar_t*,int,
+    const char*,int,const char*,int,void*,bool(*)(void*),void(*)(void*,const char*,int),wchar_t*,int){assert(false);return 2;}
 extern "C" int remote_checked(const wchar_t* const*,int,const wchar_t* const*,int,const wchar_t* const*,int,const wchar_t* const*,int,const wchar_t* const*,int,const wchar_t*,void* ctx,bool(*)(void*,U64,U64,int,int,const wchar_t*),bool(*entry)(void*,const wchar_t*,U64,int),wchar_t*,int,bool,Resolver,const int* kinds){
     assert(!kinds); // Only directory reads; all three transfers are declined.
     assert(entry);entry(ctx,L"/data",0,3);entry(ctx,L"folder",0,1);entry(ctx,L"sample",5,0);return 0;

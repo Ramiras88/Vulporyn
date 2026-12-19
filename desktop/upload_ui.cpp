@@ -91,6 +91,8 @@ struct Job {
             }
             {std::lock_guard<std::mutex> g(lock);
                 if(stop || (guard.h && WaitForSingleObject(guard.h,0)!=WAIT_TIMEOUT)){result=1;finished=true;return;}}
+            ticket->resume.localSource=true;ticket->resume.source=guard.h;
+            continuation::Scope binding(&ticket->resume);
             result=upload_run(args.ptr.data(),args.size(),env.ptr.data(),env.size(),
                 paths.ptr.data(),paths.size(),dest.c_str(),this,report,ask,error,2048);
         } catch(...) {result=2;}
@@ -117,6 +119,7 @@ struct Panel {
     HFONT normal{},heading{};
     HBRUSH bg=CreateSolidBrush(panel),edit=CreateSolidBrush(field);
     Str endpointLabel;
+    DWORD pastePid=0;
     std::shared_ptr<Job> job=std::make_shared<Job>();
     std::thread worker;
     U64 started=0;
@@ -246,6 +249,8 @@ struct Panel {
         if(done){
             worker.join();transfers::finish(job->ticket,job->result);KillTimer(h,1);busy=false;complete=true;
             int r=job->result;failed=r==2;
+            if(pastePid && (r==0 || r==3) && WaitForSingleObject(job->guard.h,0)==WAIT_TIMEOUT)
+                files_refresh_upload(pastePid,job->dest);
             if(!IsWindowVisible(h)){
                 if(r==2 || r==3)ShowWindow(h,SW_SHOWNOACTIVATE);
                 else {PostMessage(h,WM_CLOSE,0,0);return;}
@@ -332,6 +337,18 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         return LRESULT(id==Dest?u.edit:u.bg);
     }
     case WM_TIMER:if(wp==1) u.tick();return 0;
+    case continuation::Rebind:{
+        if(!u.busy || u.cancelling || !u.job->ticket)return FALSE;
+        auto& control=u.job->ticket->resume;
+        if(control.phase!=continuation::Interrupted)return FALSE;
+        if(control.valid())return TRUE;
+        HANDLE live=files_reconnect(u.job->args.store,u.job->env.store);
+        if(!live)return FALSE;
+        if(u.job->guard.h)CloseHandle(u.job->guard.h);
+        u.job->guard.h=live;control.source=live;
+        if(u.pastePid)u.pastePid=GetProcessId(live);
+        return TRUE;
+    }
     case WM_COMMAND:u.command(LOWORD(wp),HIWORD(wp));return 0;
     case WM_CLOSE:u.cancel();return 0;
     case WM_NCDESTROY:reviews.erase(std::remove(reviews.begin(),reviews.end(),ui),reviews.end());delete &u;break;
@@ -340,7 +357,7 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
 }
 } // namespace
 
-extern "C" void upload_show(HWND owner,const wchar_t* endpoint,Args argv,int argc,Args env,int envc,Args paths,int count,HANDLE guard,const wchar_t* prompt){
+static void reviewUpload(HWND owner,const wchar_t* endpoint,Args argv,int argc,Args env,int envc,Args paths,int count,HANDLE guard,const Str& hint,DWORD pastePid=0){
     for(auto p:reviews)if(!p->busy && !p->complete){SetForegroundWindow(p->h);MessageBeep(MB_ICONINFORMATION);return;}
     for(auto p:reviews)if(p->busy && !p->asking)ShowWindow(p->h,SW_HIDE);
     if(!endpoint || !argv || argc<1 || envc<0 || (envc && !env) || !paths || count<1) return;
@@ -348,6 +365,7 @@ extern "C" void upload_show(HWND owner,const wchar_t* endpoint,Args argv,int arg
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);wc.lpszClassName=cls;
     if(!RegisterClass(&wc) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS) return;
     auto p=std::make_unique<Panel>();p->owner=owner;
+    p->pastePid=pastePid;
     if(guard && !DuplicateHandle(GetCurrentProcess(),guard,GetCurrentProcess(),&p->job->guard.h,SYNCHRONIZE,FALSE,0))return;
     p->job->args.copy(argv,argc);p->job->env.copy(env,envc);p->job->paths.copy(paths,count);
     p->dpi=int(GetDpiForWindow(owner));if(!p->dpi) p->dpi=96;
@@ -367,13 +385,26 @@ extern "C" void upload_show(HWND owner,const wchar_t* endpoint,Args argv,int arg
     DwmSetWindowAttribute(h,35,&panel,sizeof(panel));
     if(!ui->build(endpoint)){DestroyWindow(h);return;}
     if(guard){
-        const auto hint=files_directory(guard,prompt?prompt:L"");
         if(!hint.empty() && hint.size()<32768 && Panel::valid(hint)){
             SetDlgItemTextW(h,Folder,hint.front()==L'~'?L"~ — домашняя папка SFTP · проверьте путь":L"Папка назначения · проверьте путь перед отправкой");
             SetDlgItemTextW(h,Dest,hint.c_str());
         }
     }
     ShowWindow(h,SW_SHOW);SetActiveWindow(h);SetFocus(GetDlgItem(h,Dest));
+}
+extern "C" void upload_show(HWND owner,const wchar_t* endpoint,Args argv,int argc,Args env,int envc,Args paths,int count,HANDLE guard,const wchar_t* prompt){
+    reviewUpload(owner,endpoint,argv,argc,env,envc,paths,count,guard,files_directory(guard,prompt?prompt:L""));
+}
+void files_upload(HWND owner,const FilesTarget& target,const std::vector<Str>& paths,const Str& folder){
+    // Use this pane's exact folder, even if both panes share the same SSH PID.
+    auto pointers=[](const std::vector<Str>& items){
+        std::vector<const wchar_t*> result;
+        for(const auto& item:items)result.push_back(item.c_str());
+        return result;
+    };
+    auto a=pointers(target.args),e=pointers(target.env),p=pointers(paths);
+    reviewUpload(owner,target.label.c_str(),a.data(),int(a.size()),e.data(),int(e.size()),
+                 p.data(),int(p.size()),target.guard,folder,GetProcessId(target.guard));
 }
 extern "C" bool upload_filter(MSG* m){
     auto ui=m?lookupUpload(GetAncestor(m->hwnd,GA_ROOT)):nullptr;

@@ -34,8 +34,51 @@ class DesktopLogic(unittest.TestCase):
                 desktop.assert_not_called()
                 return output.call_args.args
 
+    def test_stack_automatic_focus_does_not_change_requested_split(self):
+        chosen = SimpleNamespace(panel=None, term=Mock())
+        other = SimpleNamespace(panel=None, term=Mock())
+        app = self.ui.Desktop.__new__(self.ui.Desktop)
+        app.ws = self.ui.Workspace()
+        page = app.ws.add(chosen)
+        page.panes.append(other)
+        app.closed = False
+        app.editor = app.manager = app.spaces = app.sessions = app.search = None
+        app.buttons = app.boxes = {page: Mock()}
+        app.restyle = Mock()
+        app.stack = Mock()
+        app.stack.set_visible_child.side_effect = lambda _: app.select(other)
+        app.activate()
+        chosen.term.grab_focus.assert_called_once()
+        self.assertIs(page.current, chosen)
+        app.search = Mock()
+        app.activate()
+        chosen.term.grab_focus.assert_called_once()
+        self.assertIs(page.current, chosen)
+
+    def test_returning_tab_borrows_without_unlink_or_replay(self):
+        p = self.ui.Pane.__new__(self.ui.Pane)
+        p.socket = '/tmp/borrowed'
+        p.endpoint = object()
+        p.mux = ('/tmp/borrowed', (1, 2, 3))
+        p.panel = None
+        p.program, p.cwd, p.ended = '/bin/bash', lambda: '/', False
+        app = self.ui.Desktop.__new__(self.ui.Desktop)
+        app.ws = self.ui.Workspace()
+        app.ws.add(p)
+        app.closed = app.quick = False
+        app.new = Mock()
+        with self.assertRaises(ValueError):
+            self.ui.Desktop.new(app, join=object())
+        app.run('clone')
+        app.new.assert_called_once_with(p.endpoint, '/', '/bin/bash', adjacent=True)
+        with patch.object(os, 'unlink') as unlink:
+            p.release_transport()
+            unlink.assert_not_called()
+        self.assertIsNone(p.socket)
+
     def test_check_requires_deferred_imports(self):
-        for name in ("vp_manager", "vp_shortcuts", "vp_paths", "vp_sftp"):
+        for name in ("vp_manager", "vp_shortcuts", "vp_paths", "vp_sftp", "vp_workspaces", "vp_spaces_ui",
+                     "vp_sessions", "vp_sessions_ui", "vp_logs"):
             with self.subTest(name=name), patch.dict(sys.modules, {name: None}):
                 with self.assertRaisesRegex(SystemExit, name):
                     self.check()

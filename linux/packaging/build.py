@@ -13,7 +13,9 @@ SRC = HERE.parent / 'desktop'
 VERSION, = re.findall(r'^VERSION = "(\d+\.\d+\.\d+)"', (SRC/'vp_core.py').read_text('utf8'), re.M)
 NAME = 'Vulporyn-' + VERSION
 MODULES = ('vulporyn.py vp_core.py vp_files.py vp_gtk.py vp_manual.py vp_manager.py '
-           'vp_paths.py vp_sftp.py vp_shortcuts.py jade.css jade.png').split()
+           'vp_paths.py vp_sftp.py vp_shortcuts.py vp_workspaces.py vp_spaces_ui.py '
+           'vp_sessions.py vp_sessions_ui.py vp_logs.py vp_search.py vp_search_ui.py '
+           'vp_edit.py vp_edit_ui.py jade.css jade.png').split()
 ENTRY = 'usr/share/applications/vulporyn.desktop'
 ICON = 'usr/share/icons/hicolor/128x128/apps/vulporyn.png'
 APP = 'usr/share/vulporyn'
