@@ -80,7 +80,15 @@ def exercise(exe, folder, f=None):
         assert len(found) <= 1, ('duplicate window', cls)
         return found[0] if found else None
     def shells():
-        return {x.pid for x in app.children(recursive=True) if x.name().lower() == 'cmd.exe'}
+        live = set()
+        for child in app.children(recursive=True):
+            try:
+                if child.name().lower() == 'cmd.exe':
+                    live.add(child.pid)
+            except psutil.NoSuchProcess:
+                # A shell can exit between enumeration and name lookup during close.
+                continue
+        return live
     def focus():
         info = Gui(c.sizeof(Gui))
         assert u.GetGUIThreadInfo(wp.GetWindowThreadProcessId(owned(main))[0], c.byref(info))

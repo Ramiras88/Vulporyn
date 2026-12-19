@@ -15,7 +15,8 @@ NAME = 'Vulporyn-' + VERSION
 MODULES = ('vulporyn.py vp_core.py vp_files.py vp_gtk.py vp_manual.py vp_manager.py '
            'vp_paths.py vp_sftp.py vp_shortcuts.py vp_workspaces.py vp_spaces_ui.py '
            'vp_sessions.py vp_sessions_ui.py vp_logs.py vp_search.py vp_search_ui.py '
-           'vp_edit.py vp_edit_ui.py jade.css jade.png').split()
+           'vp_edit.py vp_edit_ui.py vp_commands.py vp_commands_ui.py '
+           'vp_import.py vp_import_ui.py vp_fix.py vp_suggest.py suggestions.tsv vp_export.py vp_retry.py jade.css jade.png').split()
 ENTRY = 'usr/share/applications/vulporyn.desktop'
 ICON = 'usr/share/icons/hicolor/128x128/apps/vulporyn.png'
 APP = 'usr/share/vulporyn'

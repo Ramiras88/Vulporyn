@@ -357,6 +357,10 @@ class OutputSearch:
         self.hits.clear()
         self.partial.clear()
         self.dirty.clear()
+        # Stop GTK 3's fading scroll indicators before their widgets go away.
+        # A quick reopen can otherwise dispatch a frame on a destroyed bar.
+        self.scroll.set_overlay_scrolling(False)
+        self.results.set_overlay_scrolling(False)
         self.store.clear()
         self.query.set_text('')
         self.preview.set_text('')

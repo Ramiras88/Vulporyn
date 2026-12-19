@@ -11,6 +11,13 @@
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <algorithm>
+#include <cwctype>
+#include <functional>
+#include <memory>
+#include <map>
+#include <tuple>
+#include <set>
+#include <utility>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -18,7 +25,7 @@
 #include "workspaces.h"
 #include <wincrypt.h>
 
-extern "C" bool ssh_open(HWND,const wchar_t*,const wchar_t*,int,const wchar_t*,unsigned);
+extern "C" bool ssh_open(HWND,const wchar_t*,const wchar_t*,int,const wchar_t*,unsigned,bool saved);
 extern "C" bool ssh_valid(const wchar_t*,int,const wchar_t*);
 bool ssh_wide_editor();
 
@@ -31,13 +38,14 @@ constexpr auto panel=0x191f2e, field=0x101421, jade=0x5cdeb2, ink=0xe0e7f2,
 constexpr const wchar_t* methods[]={L"Автоматически",L"Пароль",L"SSH-ключ",L"SSH-агент"};
 constexpr const wchar_t* titles[]={L"Быстрое подключение",L"Серверы",L"SSH-подключения"};
 enum Id { Search=101, Add, Close, List, Connect, Edit, All, Stars, Groups,
-          Palette=110, Drawer, Catalog, Preferred,
-          Name=201, Address, Group, Auth, Key, Browse, Favorite, Save, Cancel, Remove,
+          Palette=110, Drawer, Catalog, Preferred, Import=115,
+          Name=201, Address, Group, Auth, Key, Browse, Favorite, Save, Cancel, Remove, Retry=211,
           Swatch=220 };
 struct Profile {
     Str name,address,group,key;
     int auth=0, color=0;
     bool favorite=false;
+    Str consent; // VSH2 only: random opt-in generation followed by spaces::identity.
 };
 Str text(HWND w){
     Str s(GetWindowTextLength(w)+1,L'\0');
@@ -72,6 +80,56 @@ bool writeLayout(bool wide){
     DeleteFile(tmp.c_str());
     return false;
 }
+// Bind each generation to the name + route, not to the row number or address alone.
+// A duplicate (even one with retry off) must not revive consent when later deleted.
+using Route=std::tuple<std::wstring_view,std::wstring_view,int,std::wstring_view>;
+Route route(const Profile& p){return {p.name,p.address,p.auth,p.key};}
+// Pass the original only for an untouched checkbox. A fresh opt-in always gets
+// a new generation, including off/on within the same unsaved draft.
+bool setRetry(Profile& p,bool checked,const Profile* original){
+    p.consent.clear();
+    if(!checked || p.auth!=2 || p.key.empty()) return true;
+    if(original && !original->consent.empty()){
+        if(route(*original)==route(p)) p.consent=original->consent;
+        return true;
+    }
+    auto id=spaces::identity(p.name,p.address,p.auth,p.key);
+    HCRYPTPROV provider{};
+    BYTE random[16]{};
+    if(id.empty() || !CryptAcquireContextW(&provider,nullptr,nullptr,PROV_RSA_AES,CRYPT_VERIFYCONTEXT)) return false;
+    bool ok=CryptGenRandom(provider,sizeof(random),random)!=FALSE;
+    CryptReleaseContext(provider,0);
+    if(!ok) return false;
+    constexpr auto hex=L"0123456789abcdef";
+    for(auto b:random){p.consent+=hex[b>>4];p.consent+=hex[b&15];}
+    p.consent+=id;
+    return true;
+}
+bool checkConsents(Profiles& items,bool loading){
+    std::map<Route,int> counts;
+    std::set<Str> generations;
+    for(const auto& p:items){
+        for(const auto* s:{&p.name,&p.address,&p.group,&p.key}){
+            if(!s->empty() && !WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s->data(),int(s->size()),
+                                                   nullptr,0,nullptr,nullptr)) return false;
+        }
+        ++counts[route(p)];
+    }
+    for(auto& p:items){
+        if(p.consent.empty()) continue;
+        if(p.consent.size()!=96 || p.consent.find_first_not_of(L"0123456789abcdef")!=Str::npos ||
+           p.consent.find_first_not_of(L'0')>=32 || !generations.insert(p.consent.substr(0,32)).second) return false;
+        const auto& k=p.key;
+        if(p.auth!=2 || p.name.empty() || k.size()<4 || k.size()>4096 ||
+           !((k[0]>=L'a' && k[0]<=L'z') || (k[0]>=L'A' && k[0]<=L'Z')) || k[1]!=L':' ||
+           (k[2]!=L'\\' && k[2]!=L'/') || k.find_first_of(L"\"%$")!=Str::npos ||
+           counts[route(p)]!=1 || p.consent.compare(32,64,spaces::identity(p.name,p.address,p.auth,p.key))){
+            if(!loading) return false;
+            p.consent.clear();
+        }
+    }
+    return true;
+}
 // UTF-16, version + view, then length-delimited metadata. Never read a key file.
 struct Store {
     Str file,snapshot;
@@ -92,11 +150,12 @@ struct Store {
         CloseHandle(f);
         return ok;
     }
-    bool load(){
-        file=dataPath(L"ssh-profiles.v1");
+    bool load(bool create=true){
+        file=dataPath(L"ssh-profiles.v1",create);
         if(!read(snapshot)) return false;
         if(snapshot.empty()) return true;
-        if(snapshot.compare(0,4,L"VSH1") || snapshot[4]>2) return false;
+        bool v2=snapshot.compare(0,4,L"VSH2")==0;
+        if((!v2 && snapshot.compare(0,4,L"VSH1")) || snapshot[4]>2) return false;
         Profiles result;
         for(size_t i=5;i<snapshot.size();){
             if(snapshot.size()-i<7 || result.size()>=4096) return false;
@@ -104,7 +163,8 @@ struct Store {
             p.auth=snapshot[i++]; p.color=snapshot[i++];
             if(p.auth>3 || p.color>=int(std::size(colors)) || snapshot[i]>1) return false;
             p.favorite=snapshot[i++]!=0;
-            for(auto s:{&p.name,&p.address,&p.group,&p.key}){
+            for(auto s:{&p.name,&p.address,&p.group,&p.key,&p.consent}){
+                if(!v2 && s==&p.consent) break;
                 if(i==snapshot.size()) return false;
                 size_t len=snapshot[i++];
                 if(len>snapshot.size()-i || len>32767) return false;
@@ -113,16 +173,20 @@ struct Store {
             }
             result.push_back(std::move(p));
         }
+        if(v2 && !checkConsents(result,true)) return false;
         preferred=snapshot[4]; items=std::move(result);
         return true;
     }
     bool commit(Profiles next,int view){
         if(!readable || next.size()>4096) return false;
-        Str bytes=L"VSH1";
+        bool v2=std::any_of(next.begin(),next.end(),[](const auto& p){return !p.consent.empty();});
+        if(v2 && !checkConsents(next,false)) return false;
+        Str bytes=v2?L"VSH2":L"VSH1";
         bytes+=wchar_t(view);
         for(auto& p:next){
             bytes+=wchar_t(p.auth); bytes+=wchar_t(p.color); bytes+=wchar_t(p.favorite);
-            for(auto s:{&p.name,&p.address,&p.group,&p.key}){
+            for(auto s:{&p.name,&p.address,&p.group,&p.key,&p.consent}){
+                if(!v2 && s==&p.consent) break;
                 bytes+=wchar_t(s->size()); bytes+=*s;
             }
         }
@@ -150,6 +214,8 @@ struct Store {
         return ok;
     }
 };
+#include "ssh_import.h"
+
 COLORREF rgb(unsigned c){return RGB(c>>16,c>>8,c);}
 void box(HDC dc,RECT r,unsigned bg,unsigned edge,int radius=0){
     auto b=SelectObject(dc,GetStockObject(DC_BRUSH)),p=SelectObject(dc,GetStockObject(DC_PEN));
@@ -207,9 +273,14 @@ struct UI {
     Str error,filter;
     int mode=0,dpi=96,width=0,height=0,split=0,editing=-2,color=0;
     bool favorite=false,building=false,onlyStars=false,withKey=false,wide=false;
+    bool importing=false,retryTouched=false;
+    void openImport();
     // Logical coordinates shared by field frames, child controls and popup sizing.
     static constexpr int margin=13, column=95, rowHeight=30, pitch=36, firstRow=47;
-    int optionsY() const {return firstRow+(withKey?5:4)*pitch+21;}
+    static constexpr int retryHeight=23;
+    int retryY() const {return firstRow+4*pitch+rowHeight+19;}
+    int keyOptionsY() const {return retryY()+retryHeight+3;}
+    int optionsY() const {return withKey?keyOptionsY():firstRow+4*pitch+21;}
     int footerY() const {return optionsY()+(wide?38:49);}
     int px(int v) const {return MulDiv(v,dpi,96);}
     RECT rect(int x,int y,int w,int ht) const {return {px(x),px(y),px(x+w),px(y+ht)};}
@@ -251,8 +322,8 @@ struct UI {
         bool side=editing==-2 && mode==1;
         int w=editing!=-2?454:side?335:mode==0?540:std::clamp(MulDiv(r.right-r.left,96,dpi)-48,650,940);
         int ht=editing!=-2?footerY()+32+margin:mode==0?354:std::clamp(MulDiv(r.bottom-r.top,96,dpi)-(side?30:54),450,side?1400:740);
-        // Keep the same font scale when the optional key row appears.
-        int fullHeight=ht+(editing!=-2 && !withKey?pitch:0);
+        // Reserve the key and retry rows in the DPI calculation, not in the compact form.
+        int fullHeight=ht+(editing!=-2 && !withKey?keyOptionsY()-optionsY():0);
         dpi=std::min({dpi,MulDiv(a.right-a.left,96,w),MulDiv(a.bottom-a.top,96,fullHeight)});
         width=w;height=ht;split=mode==2?w-246:w;
         int x=side?r.left:(r.left+r.right-px(w))/2;
@@ -301,6 +372,26 @@ struct UI {
         ShowWindow(ctl(List),rows.empty()?SW_HIDE:SW_SHOWNA);
         InvalidateRect(ctl(List),nullptr,TRUE);refreshDetails();
     }
+    void collectGroups(){
+        groups.clear();
+        for(auto& p:db.items) if(!p.group.empty()) groups.push_back(p.group);
+        std::sort(groups.begin(),groups.end());groups.erase(std::unique(groups.begin(),groups.end()),groups.end());
+    }
+    void fillGroups(){
+        send(Groups,CB_ADDSTRING,0,LPARAM(L"Все группы"));
+        for(auto& g:groups) send(Groups,CB_ADDSTRING,0,LPARAM(g.c_str()));
+        send(Groups,CB_SETCURSEL,0);
+    }
+    void refreshAfterImport(){
+        // Keep the active manager and its controls alive while the preview unwinds.
+        // The importing guard suppresses synchronous search/filter notifications.
+        if(mode) send(Groups,CB_RESETCONTENT);
+        collectGroups();
+        if(mode) fillGroups();
+        SetWindowText(ctl(Search),L"");
+        filter.clear();onlyStars=false;update();
+        RedrawWindow(h,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_ERASE);
+    }
     void build(int edit=-2,int keep=-2){
         building=true;
         SendMessage(h,WM_SETREDRAW,FALSE,0);
@@ -311,9 +402,7 @@ struct UI {
             wide=ssh_wide_editor();
         }
         place();fonts();
-        groups.clear();
-        for(auto& p:db.items) if(!p.group.empty()) groups.push_back(p.group);
-        std::sort(groups.begin(),groups.end());groups.erase(std::unique(groups.begin(),groups.end()),groups.end());
+        collectGroups();
         int w=width;
         button(Close,L"Закрыть",w-42,9,30);
         if(editing!=-2){
@@ -330,20 +419,24 @@ struct UI {
             send(Auth,CB_SETCURSEL,p.auth);
             input(Key,p.key,column+8,firstRow+4*pitch+5,len-16-80,32767);
             button(Browse,L"Обзор…",w-margin-74,firstRow+4*pitch,74);
+            HWND retry=child(Retry,L"BUTTON",L"Повторить вход через 10 с при обрыве",
+                             BS_AUTOCHECKBOX,column,retryY(),len,retryHeight);
+            SetWindowTheme(retry,L"",L"");
+            retryTouched=false;
+            send(Retry,BM_SETCHECK,p.consent.empty()?BST_UNCHECKED:BST_CHECKED);
             for(int i=0;i<int(std::size(colors));++i) button(Swatch+i,L"Цвет",0,0,30);
             button(Favorite,L"В избранном",0,0,130,32);
             button(Cancel,L"Отмена",0,0,84,32);
             button(Save,L"Сохранить",0,0,110,32);
             layoutEditor();
         }else{
+            button(Import,L"Импорт…",w-220,9,82);
             button(Add,L"+ Новый",w-136,9,90);
             input(Search,L"",46,56,w-105,512);
             if(mode){
                 button(All,L"Все",13,94,49,27); button(Stars,L"Избранное",66,94,36,27);
                 combo(Groups,109,93,std::min(w-122,215));
-                send(Groups,CB_ADDSTRING,0,LPARAM(L"Все группы"));
-                for(auto& g:groups) send(Groups,CB_ADDSTRING,0,LPARAM(g.c_str()));
-                send(Groups,CB_SETCURSEL,0);
+                fillGroups();
             }
             int top=mode?129:91;
             HWND list=child(List,L"LISTBOX",L"",WS_VSCROLL|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT|LBS_OWNERDRAWVARIABLE|LBS_HASSTRINGS,8,top,split-16,height-top-51);
@@ -367,7 +460,7 @@ struct UI {
     // Reflow existing controls in place: layout changes must not reset the draft.
     void layoutEditor(){
         if(!building) place();
-        for(int id:{Key,Browse}) ShowWindow(ctl(id),withKey?SW_SHOWNA:SW_HIDE);
+        for(int id:{Key,Browse,Retry}) ShowWindow(ctl(id),withKey?SW_SHOWNA:SW_HIDE);
         constexpr int gap=8, favoriteWidth=130;
         int right=width-margin, y=footerY(), colorEnd=wide?right-favoriteWidth-gap:right;
         for(int i=0;i<int(std::size(colors));++i){
@@ -457,13 +550,14 @@ struct UI {
             LPCWSTR hint=withKey?L"Сохранится только путь к закрытому ключу.":
                          method==1?L"Пароль запрашивается при входе и не сохраняется.":
                          method==3?L"Нужен запущенный SSH-агент с добавленным ключом.":L"Способ входа выберет OpenSSH.";
-            if(error.empty()) label(dc,rect(column,optionsY()-26,len,21),hint,captionFont,muted);
-            else label(dc,rect(margin,optionsY()-26,w-2*margin,21),error,captionFont,red);
+            int hintY=withKey?retryY()-19:optionsY()-26;
+            if(error.empty()) label(dc,rect(column,hintY,len,19),hint,captionFont,muted);
+            else label(dc,rect(margin,hintY,w-2*margin,19),error,captionFont,red);
             caption(optionsY(),L"Цвет");
             if(!wide) box(dc,rect(margin,footerY()-11,w-2*margin,1),line,line);
             return;
         }
-        label(dc,rect(14,8,w-148,31),titles[mode],heading);
+        label(dc,rect(14,8,w-236,31),titles[mode],heading);
         fieldBox(Search,13,49,w-26);
         label(dc,rect(18,49,27,34),L"\uE721",symbol,muted,DT_CENTER);
         label(dc,rect(w-53,49,36,34),L"Esc",captionFont,muted,DT_CENTER);
@@ -503,27 +597,45 @@ struct UI {
             SetFocus(ctl(p.auth==2&&p.key.empty()?Key:Address));InvalidateRect(h,nullptr,FALSE);return;
         }
         if(p.name.empty()) p.name=p.address.substr(p.address.find(L'@')+1,96);
+        const Profile* original=editing>=0 && !retryTouched?&db.items[editing]:nullptr;
+        if(!setRetry(p,withKey && send(Retry,BM_GETCHECK)==BST_CHECKED,original)){
+            error=L"Не удалось включить повторный вход.";
+            InvalidateRect(h,nullptr,FALSE);return;
+        }
+        for(int j=0;j<int(db.items.size());++j){
+            const auto& other=db.items[j];
+            if(j!=editing && (!p.consent.empty() || !other.consent.empty()) && route(p)==route(other)){
+                error=L"Для повторного входа задайте профилю уникальное имя.";
+                InvalidateRect(h,nullptr,FALSE);return;
+            }
+        }
         auto next=db.items;int i=editing;
         if(i<0){i=0;next.insert(next.begin(),p);}else next[i]=p;
         if(persist(std::move(next),db.preferred)) build(-2,i);
     }
     void close(){HWND parent=owner; DestroyWindow(h);if(IsWindow(parent)){SetActiveWindow(parent);SetFocus(parent);}}
     void connect(){
-        if(index()==-2) return;
-        Profile p=row(selection());
-        if(ssh_open(owner,p.name.c_str(),p.address.c_str(),p.auth,p.key.c_str(),colors[p.color]) && h) close();
+        int i=index();
+        if(i==-2) return;
+        Profile p=i<0?quick:db.items[i];
+        if(ssh_open(owner,p.name.c_str(),p.address.c_str(),p.auth,p.key.c_str(),colors[p.color],i>=0) && h) close();
     }
     void toggle(int i){
         if(i<0) return;
         auto next=db.items;next[i].favorite=!next[i].favorite;
         if(persist(std::move(next),db.preferred)) update(i);
     }
+    void resetRetry(){
+        retryTouched=true;
+        send(Retry,BM_SETCHECK,BST_UNCHECKED);
+    }
     void action(int id,int code=0){
-        if(building) return;
+        if(building || importing) return;
         if(code==EN_SETFOCUS || code==EN_KILLFOCUS){InvalidateRect(h,nullptr,FALSE);return;}
         if(code==EN_CHANGE){
             InvalidateRect(ctl(id),nullptr,TRUE);
             if(id==Search) update();
+            if(id==Name || id==Address || id==Key) resetRetry();
             return;
         }
         if(id==List){
@@ -533,7 +645,12 @@ struct UI {
         }
         if(code==CBN_SELCHANGE){
             InvalidateRect(ctl(id),nullptr,FALSE);
-            if(id==Auth){error.clear();withKey=send(Auth,CB_GETCURSEL)==2;layoutEditor();}
+            if(id==Auth){
+                error.clear();
+                bool key=send(Auth,CB_GETCURSEL)==2;
+                if(withKey!=key) resetRetry();
+                withKey=key;layoutEditor();
+            }
             if(id==Groups){int n=int(send(Groups,CB_GETCURSEL));filter=n>0?groups[n-1]:Str{};onlyStars=false;update();InvalidateRect(ctl(Stars),nullptr,FALSE);InvalidateRect(ctl(All),nullptr,FALSE);}
             return;
         }
@@ -541,6 +658,7 @@ struct UI {
         if(id==Close || id==Cancel){if(editing!=-2) build(-2,editing);else close();return;}
         if(editing!=-2){
             if(id>=Swatch && id<Swatch+int(std::size(colors))){InvalidateRect(ctl(Swatch+color),nullptr,FALSE);color=id-Swatch;InvalidateRect(ctl(id),nullptr,FALSE);}
+            if(id==Retry){retryTouched=true;return;}
             if(id==Favorite){favorite=!favorite;InvalidateRect(ctl(id),nullptr,FALSE);}
             if(id==Groups){
                 HMENU menu=CreatePopupMenu();int i=0;
@@ -563,6 +681,7 @@ struct UI {
             return;
         }
         switch(id){
+        case Import:openImport();return;
         case Add:quick=Profile{};quick.address=text(ctl(Search));quick.group=filter;build(-1);break;
         case Edit:if(index()>=0) build(index());break;
         case Connect:connect();break;
@@ -575,8 +694,11 @@ struct UI {
 };
 // Only the desktop UI thread owns windows. No model or GDI resources until first invocation.
 UI* ui=nullptr;
+#include "ssh_import_ui.inl"
+
 LRESULT CALLBACK listProc(HWND h,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR data){
     auto& u=*reinterpret_cast<UI*>(data);
+    if(u.importing && (msg==WM_LBUTTONDOWN || msg==WM_LBUTTONDBLCLK)) return 0;
     if(msg==WM_LBUTTONDOWN || msg==WM_LBUTTONDBLCLK){
         LRESULT hit=SendMessage(h,LB_ITEMFROMPOINT,0,lp);int i=LOWORD(hit);
         if(HIWORD(hit) || i>=int(u.rows.size())) return 0;
@@ -595,6 +717,10 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     switch(msg){
     case WM_ERASEBKGND:return 1;
     case WM_PAINT:{PAINTSTRUCT ps;HDC dc=BeginPaint(h,&ps);if(u.normal)u.paint(dc);EndPaint(h,&ps);return 0;}
+    case WM_CTLCOLORBTN:case WM_CTLCOLORSTATIC:
+        if(GetDlgCtrlID(HWND(lp))!=Retry) break;
+        SetTextColor(HDC(wp),rgb(ink));SetBkColor(HDC(wp),rgb(panel));
+        SetDCBrushColor(HDC(wp),rgb(panel));return LRESULT(GetStockObject(DC_BRUSH));
     case WM_CTLCOLOREDIT:case WM_CTLCOLORLISTBOX:{
         HDC dc=HDC(wp);SetTextColor(dc,rgb(ink));SetBkColor(dc,rgb(field));
         if(GetDlgCtrlID(HWND(lp))==List){SetDCBrushColor(dc,rgb(panel));return LRESULT(GetStockObject(DC_BRUSH));}
@@ -637,10 +763,7 @@ Text identity(const Text& name, const Text& address, int auth, const Text& key) 
     return result;
 }
 
-bool resolve(std::vector<Profile>& refs) {
-    if (refs.empty()) return true;
-    Store db;
-    if (!db.load()) return false;
+static bool resolve(const Store& db, std::vector<Profile>& refs) {
     for (const auto& p : db.items) {
         if (std::none_of(refs.begin(), refs.end(), [&](const auto& ref){return ref.name == p.name;})) continue;
         const auto id = identity(p.name, p.address, p.auth, p.key);
@@ -653,6 +776,45 @@ bool resolve(std::vector<Profile>& refs) {
         }
     }
     return true;
+}
+bool resolve(std::vector<Profile>& refs) {
+    if (refs.empty()) return true;
+    Store db;
+    return db.load() && resolve(db, refs);
+}
+
+// Metadata only, in memory. A replacement at the same path, even with the
+// same size and timestamp, must not inherit a running session's countdown.
+static Text keyStamp(const Text& key) {
+    if (key.size()<4 || GetDriveTypeW((key.substr(0,2)+L"\\").c_str())!=DRIVE_FIXED) return {};
+    HANDLE f=CreateFileW(key.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                         nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    if (f==INVALID_HANDLE_VALUE) return {};
+    BY_HANDLE_FILE_INFORMATION info{};
+    bool ok=GetFileType(f)==FILE_TYPE_DISK && GetFileInformationByHandle(f,&info);
+    CloseHandle(f);
+    if (!ok || (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        !(info.nFileIndexLow || info.nFileIndexHigh)) return {};
+    Text stamp;
+    for (auto v : {info.dwVolumeSerialNumber,info.nFileIndexHigh,info.nFileIndexLow,
+                   info.nFileSizeHigh,info.nFileSizeLow,info.ftLastWriteTime.dwHighDateTime,
+                   info.ftLastWriteTime.dwLowDateTime}) stamp+=L":"+std::to_wstring(v);
+    return stamp;
+}
+Text retryToken(const Text& id) {
+    Store db;
+    if (id.size() != 64 || !db.load(false)) return {};
+    // Resolve against this same snapshot, never a second read after an edit.
+    for (const auto& p : db.items) {
+        if (p.consent.empty() || p.consent.compare(32, 64, id)) continue;
+        std::vector<Profile> refs{{id, p.name}};
+        if (!resolve(db, refs) || refs[0].auth != 2 || refs[0].key != p.key ||
+            refs[0].address != p.address) return {};
+        auto generation = p.consent.substr(0, 32);
+        const auto stamp = keyStamp(p.key);
+        return stamp.empty() ? Text{} : generation + stamp;
+    }
+    return {};
 }
 } // namespace spaces
 
@@ -680,6 +842,7 @@ void ssh_set_wide_editor(HWND owner,bool wide){
 }
 
 extern "C" void ssh_manager(HWND owner,int mode){
+    if(ui && ui->importing) return;
     if(ui && ui->owner!=owner) DestroyWindow(ui->h);
     bool fresh=!ui;
     if(fresh){
@@ -697,14 +860,19 @@ extern "C" void ssh_manager(HWND owner,int mode){
 }
 
 extern "C" bool ssh_filter(MSG* m){
+    if(ui && m && ui->importing) return import_ui::filter(*m);
     if(!ui || !m || (m->hwnd!=ui->h && !IsChild(ui->h,m->hwnd)) || (m->message!=WM_KEYDOWN && m->message!=WM_SYSKEYDOWN)) return false;
     auto& u=*ui;int id=GetDlgCtrlID(m->hwnd);int key=int(m->wParam);
+    // A held activation/dismissal key must not reach the restored manager.
+    if((m->lParam & (1L<<30)) && (key==VK_RETURN || key==VK_ESCAPE || (id==Import && key==VK_SPACE))) return true;
+    if(key==VK_RETURN && id!=Import && u.editing==-2 && GetFocus()==u.ctl(Import)) return true;
     int bind=keys::find(keys::chord(*m));bool shift=GetKeyState(VK_SHIFT)<0;
     if((id==Auth || (id==Groups && u.editing==-2)) && SendMessage(m->hwnd,CB_GETDROPPEDSTATE,0,0)) return false;
     if(key==VK_ESCAPE){u.action(Close);return true;}
     if(key==VK_TAB && (bind<0 || (bind!=keys::Palette && bind!=keys::Library && bind<keys::NewProfile))){HWND next=GetNextDlgTabItem(u.h,m->hwnd,shift);if(next) SetFocus(next);return true;}
     if(bind==keys::SelectAll && (id==Search || id==Name || id==Address || id==Group || id==Key)){u.send(id,EM_SETSEL,0,-1);return true;}
     if(key==VK_RETURN){
+        if(id==Retry){u.send(Retry,BM_CLICK);return true;}
         if(id!=Auth && id!=List && !(id==Groups && u.editing==-2) && (GetWindowLong(m->hwnd,GWL_STYLE)&BS_TYPEMASK)==BS_OWNERDRAW) u.action(id);
         else if(u.editing!=-2) u.save();else u.connect();
         return true;

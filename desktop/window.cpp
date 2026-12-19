@@ -8,6 +8,18 @@ extern "C" const wchar_t* ssh_program(bool force) noexcept {
 #include "workspaces.h"
 #include "files_ui.h"
 #include "transfers.h"
+#include "completion_ui.inl"
+#include "commands.h"
+#include "commands_target.inl"
+namespace commands_ui { void dismiss(); bool showing(); }
+namespace retry_ui {
+static void sync(HWND, bool);
+static void interrupt(HWND);
+static bool paint(const Remote &, Tab *, const Area &, bool);
+}
+static constexpr UINT OpenCommands = 50025;
+static constexpr UINT ToggleSuggestions = 50026, TabSuggestions = 50027;
+namespace suggest_ui { static void reset(HWND); }
 // All input and lock transitions are serialized on the UI thread. A Tab*
 // identifies a pane; its enclosing Page owns the lock, even after reordering.
 static constexpr UINT ToggleLock = 50024;
@@ -32,12 +44,15 @@ static bool rejectInput(HWND h) {
 }
 extern "C" void vp_write_input(Tab *, const wchar_t *, size_t, bool);
 extern "C" void send_text(Tab *tab, const wchar_t *s, size_t n, bool paste) {
+  if (paste) suggest_ui::reset(wnd.load());
   // Shift-drop can intentionally target the unfocused half of this page.
   if (tab && !tabs.empty() && (tabs[active].p == tab || tabs[active].other == tab) &&
       !rejectInput(wnd.load()))
     vp_write_input(tab, s, n, paste);
 }
 static void toggleLock(HWND h) {
+  suggest_ui::reset(h);
+  if (commands_ui::showing()) commands_ui::dismiss();
   if (tabs.empty() || !IsWindowEnabled(h) || editor) return;
   auto &page = tabs[active];
   if (!page.viewOnly && (tabLockBusy(page.p) || (page.other && tabLockBusy(page.other)))) {
@@ -48,6 +63,8 @@ static void toggleLock(HWND h) {
   highSurrogate = 0;
   page.lockNoticeUntil = 0;
   page.viewOnly = !page.viewOnly;
+  retry_ui::interrupt(h);
+  retry_ui::sync(h,false);
   files::hover = nullptr;
   if (GetCapture() == h) ReleaseCapture();
   files_sync(h);
@@ -212,6 +229,13 @@ static void text(float x, float y, const wchar_t *s, unsigned c,
   rt->DrawText(s, (UINT32)wcslen(s), f, RectF(x, y, x + w, y + 26), brush.Get(),
                D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
+static bool editorFocused(HWND h, bool notify);
+static bool singleShell(Tab *target);
+static void redrawSuggestions(HWND h, bool now) {
+  InvalidateRect(h, nullptr, FALSE);
+  if (now) UpdateWindow(h);
+}
+#include "suggest_ui.inl"
 static int capacity() { return std::max(1, int((W - 242) / 153)); }
 static void reveal() {
   first = std::max(0, std::min({first, active, int(tabs.size()) - capacity()}));
@@ -251,8 +275,16 @@ static void draw(HWND h) {
       text(x + 10, 7, remote ? L"\uE839" : L"\uE756",
            remote || i == active ? accent : muted, symbol.Get());
     }
+    const int unread = tabs[i].unread;
     text(x + 34, 6, tabs[i].label(), i == active ? 0xe9f1fb : muted, ui.Get(),
-         83);
+         unread ? 65 : 83);
+    if (unread) {
+      box(x + 103, 8, 14, 14, unread == 1 ? jade : 0xff8b8a, 7);
+      if (unread == 1)
+        text(x + 103, 7, L"\uE73E", bar, symbol.Get(), 15);
+      else
+        text(x + 108, 5, L"!", bar, ui.Get(), 8);
+    }
     text(x + 126, 5, L"×", muted, ui.Get());
   }
   text(plusX() + 7, 6, L"\uE710", muted, symbol.Get());
@@ -298,6 +330,7 @@ static void draw(HWND h) {
           if (focused && !page.viewOnly && (c.flags & 1))
             box(x, y + ch - 3, cw, 2, jade);
         }
+      if (focused) suggest_ui::paint(h, session, pane, a, len);
       if (stopped(session)) {
         bool warning = false;
         if (page.host[idx]) {
@@ -310,17 +343,19 @@ static void draw(HWND h) {
             }
           }
         }
-        box(pane.x, pane.y + pane.h - 31, pane.w, 31, bar);
-        text(pane.x + 10, pane.y + pane.h - 26,
-             warning ? L"Предупреждение SSH · проверьте отпечаток сервера и "
-                       L"права на ключ"
-             : !page.host[idx].muxName.empty()
-                 ? L"Связь с tmux закрыта · статус задачи неизвестен"
-             : page.viewOnly && page.host[idx] ? L"SSH завершён · Только просмотр"
-             : page.host[idx]
-                 ? L"SSH завершён · ПКМ по вкладке → Переподключить"
-                 : L"Сеанс завершён",
-             warning ? 0xffbe70 : jade, ui.Get(), pane.w - 15);
+        if (!retry_ui::paint(page.host[idx],session,pane,warning)) {
+          box(pane.x, pane.y + pane.h - 31, pane.w, 31, bar);
+          text(pane.x + 10, pane.y + pane.h - 26,
+               warning ? L"Предупреждение SSH · проверьте отпечаток сервера и "
+                         L"права на ключ"
+               : !page.host[idx].muxName.empty()
+                   ? L"Связь с tmux закрыта · статус задачи неизвестен"
+               : page.viewOnly && page.host[idx] ? L"SSH завершён · Только просмотр"
+               : page.host[idx]
+                   ? L"SSH завершён · ПКМ по вкладке → Переподключить"
+                   : L"Сеанс завершён",
+               warning ? 0xffbe70 : jade, ui.Get(), pane.w - 15);
+        }
       }
       if (files::hover == session) {
         auto x = pane.x, y = pane.y, w = pane.w, d = pane.h;
@@ -359,6 +394,7 @@ static void draw(HWND h) {
   }
   auto hr = rt->EndDraw();
   if (hr == D2DERR_RECREATE_TARGET) {
+    suggest_ui::reset(h);
     reset();
     InvalidateRect(h, nullptr, FALSE);
   } else
@@ -381,6 +417,8 @@ bool files_area(HWND owner, const Tab *tab, RECT *screen) {
   return !IsRectEmpty(screen);
 }
 static void layout(HWND h) {
+  suggest_ui::reset(h);
+  if (commands_ui::showing()) commands_ui::dismiss();
   RECT r;
   GetClientRect(h, &r);
   W = r.right / scale;
@@ -397,6 +435,8 @@ static void layout(HWND h) {
     }
   }
   files_sync(h);
+  completion::arrange(h);
+  retry_ui::sync(h,false);
   for (auto &t : tabs) {
     for (int i = 0; i < (t.other ? 2 : 1); i++) {
       auto a = area(t, i != 0);
@@ -487,7 +527,7 @@ static void openManager(HWND h, int mode, bool beside = false) {
   ssh_manager(h, mode);
 }
 extern "C" bool ssh_open(HWND h, const wchar_t *name, const wchar_t *address,
-                         int auth, const wchar_t *key, unsigned color) {
+                         int auth, const wchar_t *key, unsigned color, bool saved) {
   if (!h || h != wnd.load() || tabs.empty() || !address || !*address)
     return false;
   if (splitTarget && (splitTarget != cur() || tabs[active].other || tabs[active].viewOnly)) {
@@ -501,6 +541,7 @@ extern "C" bool ssh_open(HWND h, const wchar_t *name, const wchar_t *address,
     return false;
   }
   host.profileId = spaces::identity(host.name, host.address, auth, key ? key : L"");
+  if (saved && auth == 2) host.retrying.bind(spaces::retryToken(host.profileId));
   auto p = ssh_new(address, auth, key ? key : L"", cols, rows);
   if (!p) {
     fail(L"Не удалось запустить SSH. Проверьте адрес, путь к ключу и наличие "
@@ -528,6 +569,53 @@ extern "C" bool ssh_open(HWND h, const wchar_t *name, const wchar_t *address,
 #include "workspaces_ui.inl"
 #include "sessions_ui.inl"
 #include "search_ui.inl"
+extern "C" unsigned vp_command_pid(const Tab *);
+extern "C" bool vp_fix_layout(Tab *);
+static command_target::Route commandRoute;
+static Tab *commandPane = nullptr;
+static bool ignoreCommandRepeat = false;
+static RECT commandPlacement(HWND owner, int width, int height) {
+  RECT pane{};
+  GetClientRect(owner, &pane);
+  MapWindowPoints(owner, nullptr, reinterpret_cast<POINT *>(&pane), 2);
+  LONG y = pane.bottom - std::lround((ch + 10) * scale);
+  if (!tabs.empty() && cur() == commandPane) {
+    auto a = area(tabs[active], tabs[active].second);
+    LONG x0 = pane.left, y0 = pane.top;
+    pane = {x0 + std::lround(a.x * scale), y0 + std::lround(a.y * scale),
+            x0 + std::lround((a.x + a.w) * scale), y0 + std::lround((a.y + a.h) * scale)};
+    // Use the renderer's cursor bit only. Never infer a prompt from text.
+    size_t count = 0;
+    auto view = cells(cur(), &count);
+    int row = a.ny() - 1;
+    for (size_t i = 0; i < count; ++i)
+      if (view[i].flags & 1) { row = int(i / a.nx()); break; }
+    y = pane.top + std::lround((top - barHeight + row * ch) * scale);
+  }
+  MONITORINFO info{sizeof(info)};
+  if (!GetMonitorInfoW(MonitorFromRect(&pane, MONITOR_DEFAULTTONEAREST), &info)) info.rcWork = pane;
+  return command_target::place(pane, info.rcWork, y, y + std::lround(ch * scale), width,
+                               height, std::lround(8 * scale));
+}
+static bool insertCommand(Tab *target, const std::wstring &text) {
+  if (!target || target != commandPane || tabs.empty() || target != cur() ||
+      tabInputLocked(target) || stopped(target) || !commands::singleLine(text, 2048) ||
+      !commandRoute.matches(vp_command_pid(target)) || stopped(target)) return false;
+  commandPane = nullptr; // One explicit confirmation, one paste, no Return.
+  ignoreCommandRepeat = true;
+  send_text(target, text.data(), text.size(), true);
+  return true;
+}
+#include "commands_ui.inl"
+static void openCommands(HWND h) {
+  if (tabs.empty() || editor || !IsWindowEnabled(h) || commands_ui::showing() ||
+      rejectInput(h) || stopped(cur())) return;
+  highSurrogate = 0;
+  commandPane = cur();
+  // Capture failure still allows browsing, never insertion.
+  commandRoute.capture(vp_command_pid(commandPane));
+  commands_ui::open(h);
+}
 static bool muxAddTab(HWND owner, Tab* source, void* context, int index) {
   if (owner != wnd.load() || tabs.empty() || cur() != source || tabInputLocked(source) || stopped(source))
     return false;
@@ -539,6 +627,7 @@ static bool muxAddTab(HWND owner, Tab* source, void* context, int index) {
   const std::wstring name = vp_mux_field(context,index,0);
   if (name.empty()) return false;
   remote.muxName = L"tmux · " + name;
+  remote.retrying.bind(L"");
   auto tab = vp_mux_join(context,index,cols,rows);
   if (!tab) return false;
   Page page{tab,false};
@@ -557,6 +646,14 @@ static void setLogMode(HWND h, int cmd) {
   if (!sessions_ui::writeFlag(L"log-highlight", "0AB"[logMode]))
     MessageBoxW(h,L"Не удалось сохранить режим подсветки. Он действует до закрытия окна.",L"Vulporyn",MB_OK|MB_ICONWARNING);
 }
+static void toggleSuggestions(HWND h) {
+  suggest_ui::reset(h);
+  const bool on = !vp_suggest_enabled();
+  vp_suggest_enable(on);
+  if (!sessions_ui::writeFlag(L"suggestions", on ? '1' : '0'))
+    MessageBoxW(h, L"Не удалось сохранить настройку подсказок. Она действует до закрытия окна.",
+                L"Vulporyn", MB_OK | MB_ICONWARNING);
+}
 static void menu(HWND h) {
   auto m = CreatePopupMenu();
   keys::menuItem(m, 1, L"PowerShell", keys::Power);
@@ -565,6 +662,11 @@ static void menu(HWND h) {
   AppendMenu(m, MF_STRING, 50015, L"Рабочие пространства…");
   lockItem(m);
   keys::menuItem(m, 50023, L"Поиск по выводу…", keys::OutputSearch);
+  keys::menuItem(m, OpenCommands, L"Команды…", keys::Commands);
+  AppendMenuW(m, MF_STRING | (vp_suggest_enabled() ? MF_CHECKED : 0),
+              ToggleSuggestions, L"Подсказки команд");
+  if (tabs.empty() || tabs[active].viewOnly || stopped(cur()))
+    EnableMenuItem(m, OpenCommands, MF_BYCOMMAND | MF_GRAYED);
   AppendMenu(m, MF_STRING, 3, L"SSH-подключение");
   keys::menuItem(m, 4, L"Быстрый поиск", keys::Palette);
   AppendMenu(m, MF_STRING, 5, L"Боковая панель");
@@ -603,7 +705,7 @@ static void menu(HWND h) {
   AppendMenu(m, MF_SEPARATOR, 0, nullptr);
   for (size_t i = 0; i < tabs.size(); i++)
     AppendMenu(m, MF_STRING | (int(i) == active ? MF_CHECKED : 0), 10 + i,
-               (std::to_wstring(i + 1) + L"   " + tabs[i].label() +
+               (std::to_wstring(i + 1) + L"   " + (tabs[i].unread == 1 ? L"✓  " : tabs[i].unread ? L"!  " : L"") + tabs[i].label() +
                 (i < 9 ? keys::hint(keys::Tab1 + int(i)) : L" "))
                    .c_str());
   POINT pt;
@@ -613,6 +715,7 @@ static void menu(HWND h) {
   DestroyMenu(m);
   if (tabs.empty() || cur() != origin) return;
   if (n == ToggleLock) toggleLock(h);
+  else if (n == ToggleSuggestions) toggleSuggestions(h);
   else if (n == 1 || n == 2)
     add(h, n == 2);
   else if (n >= 3 && n <= 6)
@@ -629,6 +732,7 @@ static void menu(HWND h) {
   else if(n>=50020 && n<=50022) setLogMode(h,n);
   else if(n==50015) showWorkspaces(h);
   else if(n==50023) output_search::open(h);
+  else if(n==OpenCommands) openCommands(h);
   else if(n==50016 || n==50017) showSessions(h,n==50017);
   else if (n == 8 || n == 9)
     files::choose(h, false, n == 9);
@@ -683,6 +787,11 @@ static void action(HWND h, int n) {
   finishName(h, true);
   auto &t = tabs[active];
   if (n == ToggleLock) { toggleLock(h); return; }
+  if (n == TabSuggestions) {
+    suggest_ui::reset(h);
+    t.suggestionsOff = !t.suggestionsOff;
+    return;
+  }
   if (n != NextPane && n != Rename && n != Details && n != TransferHistory &&
       n != BrowseFiles && n != DualFiles && rejectInput(h)) return;
   switch (n) {
@@ -733,7 +842,9 @@ static void action(HWND h, int n) {
     }
     auto prev = slot;
     slot = replacement;
-    t.host[t.second ? 1 : 0].muxName.clear();
+    retry_ui::interrupt(h);
+    highSurrogate = 0;
+    t.host[t.second ? 1 : 0].freshLogin();
     close_tab(prev);
     break;
   }
@@ -760,7 +871,7 @@ static void action(HWND h, int n) {
     }
     Page copy{p, t.cmd};
     copy.host[0] = t.remote();
-    copy.host[0].muxName.clear();
+    copy.host[0].freshLogin();
     tabs.insert(tabs.begin() + active + 1, std::move(copy));
     ++active;
     break;
@@ -774,7 +885,7 @@ static void action(HWND h, int n) {
         return;
       }
       t.host[1] = t.remote();
-      t.host[1].muxName.clear();
+      t.host[1].freshLogin();
       t.other = p;
       t.second = true;
     }
@@ -815,6 +926,9 @@ static void tabMenu(HWND h, int i) {
   layout(h);
   auto m = CreatePopupMenu();
   lockItem(m);
+  if (vp_suggest_enabled() && !tabs[i].cmd && (!tabs[i].host[0] || (tabs[i].other && !tabs[i].host[1])))
+    AppendMenuW(m, MF_STRING | (tabs[i].suggestionsOff ? 0 : MF_CHECKED),
+                TabSuggestions, L"Подсказки в этой вкладке");
   Tab *origin = cur();
   bool split = tabs[i].other != nullptr;
   if (!transfers::rows.empty()) AppendMenu(m, MF_STRING, TransferHistory, L"История передач…");
@@ -1002,11 +1116,54 @@ static bool filesNavigation(HWND h, const MSG &msg) {
   focusFilesOrTerminal(h);
   return true;
 }
+static bool editorFocused(HWND h, bool notify) {
+  GUITHREADINFO ui{sizeof(ui)};
+  if (tabs.empty() || editor || commands_ui::showing() || output_search::current ||
+      !IsWindowEnabled(h) || !IsWindowVisible(h) || IsIconic(h) ||
+      !GetGUIThreadInfo(GetCurrentThreadId(), &ui) || ui.hwndActive != h ||
+      ui.hwndFocus != h || ui.hwndCapture || ui.hwndMenuOwner ||
+      (ui.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE)) ||
+      (notify ? rejectInput(h) : tabs[active].viewOnly) || tabs[active].remote() || tabs[active].cmd)
+    return false;
+  return true;
+}
+static bool singleShell(Tab *target) {
+  if (!target || stopped(target) || *selection(target)) return false;
+  // Only the original idle shell. Never send a fallback key to a child or PTY.
+  command_target::Route route;
+  return route.capture(vp_command_pid(target)) && route.processes.size() == 1 &&
+         route.matches(vp_command_pid(target)) && !stopped(target);
+}
+static void fixLayout(HWND h) {
+  if (editorFocused(h, true) && singleShell(cur())) vp_fix_layout(cur());
+}
 static bool shortcut(HWND h, const MSG &msg) {
   int k = int(msg.wParam), code = keys::chord(msg), id = keys::find(code);
+  // Consume before releasing capture or translating a character, even on
+  // refusal. Releasing Shift first must not turn a held Y into Ctrl+Y.
+  static int heldFixKey = -1;
+  const bool repeat = (msg.lParam & (1L << 30)) != 0;
+  if (suggest_ui::keyDown(h, k, code, id, repeat)) return true;
+  if (id == keys::Suggest) id = -1; // conditional binding: preserve normal terminal encoding
+  if (k == heldFixKey) {
+    if (repeat) return true;
+    heldFixKey = -1;
+  }
+  if (id == keys::FixLayout) {
+    heldFixKey = k;
+    if (!repeat && LOWORD(msg.lParam) <= 1) fixLayout(h);
+    return true;
+  }
   bool ctrl = down(VK_CONTROL);
   if (GetCapture() == h && (id >= 0 || ctrl || k == VK_ESCAPE))
     ReleaseCapture();
+  if (id == keys::CopySel) {
+    // A conditional binding must fall through to normal terminal encoding
+    // (including function keys), not just TranslateMessage for Ctrl+C.
+    if ((msg.lParam & (1L << 30)) || copyText(h, true) || rejectInput(h))
+      return true;
+    id = -1;
+  }
   if (id >= 0 && (id < keys::NewProfile || id >= keys::Upload)) {
     if ((msg.lParam & (1L << 30)) && id != keys::PgUp && id != keys::PgDown &&
         id != keys::Next && id != keys::Prev)
@@ -1068,10 +1225,6 @@ static bool shortcut(HWND h, const MSG &msg) {
     case keys::Copy:
       copyText(h);
       break;
-    case keys::CopySel:
-      if (!copyText(h, true))
-        return code != keys::C + 'C' || rejectInput(h); // до TranslateMessage: не ставить ETX в очередь
-      break;
     case keys::Paste:
     case keys::Paste2:
     case keys::Paste3:
@@ -1086,6 +1239,7 @@ static bool shortcut(HWND h, const MSG &msg) {
       keys::show(h);
       break;
     case keys::OutputSearch: output_search::open(h);return true;
+    case keys::Commands: openCommands(h);return true;
     case keys::Browser: browseFiles(h);return true;
     case keys::Dual: browseFiles(h,FileMode::Dual);return true;
     case keys::QuickCopy: browseFiles(h,FileMode::Pick);return true;
@@ -1148,8 +1302,26 @@ static bool shortcut(HWND h, const MSG &msg) {
   }
   return true;
 }
+#include "retry_ui.inl"
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   float x = GET_X_LPARAM(l) / scale, y = GET_Y_LPARAM(l) / scale;
+  switch (m) {
+  case WM_KILLFOCUS:
+  case WM_ENTERMENULOOP:
+  case WM_ENTERSIZEMOVE:
+    if (m != WM_KILLFOCUS && retry_ui::seconds) retry_ui::interrupt(h);
+    [[fallthrough]];
+  case WM_PASTE:
+  case WM_DROPFILES:
+  case WM_COMMAND:
+  case WM_LBUTTONDBLCLK:
+  case WM_MBUTTONUP:
+  case WM_RBUTTONUP:
+  case WM_CLOSE:
+  case WM_DESTROY:
+    suggest_ui::reset(h);
+    break;
+  }
   switch (m) {
   case WM_NCCALCSIZE:
     // At creation Windows passes a RECT, not NCCALCSIZE_PARAMS. Keep the
@@ -1200,7 +1372,16 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (!IsIconic(h))
       layout(h);
     return 0;
+  case WM_POWERBROADCAST:
+    if (w == PBT_APMSUSPEND) retry_ui::interrupt(h);
+    if (w == PBT_APMRESUMEAUTOMATIC) retry_ui::sync(h,false);
+    return TRUE;
+  case WM_ACTIVATE:
+    if (LOWORD(w) == WA_INACTIVE && retry_ui::seconds) retry_ui::interrupt(h);
+    if (LOWORD(w) != WA_INACTIVE && !tabs.empty()) retry_ui::sync(h,false);
+    break;
   case WM_SIZE:
+    if (w == SIZE_MINIMIZED) retry_ui::interrupt(h);
     if (w != SIZE_MINIMIZED) {
       if (rt)
         check(rt->Resize(SizeU(LOWORD(l), HIWORD(l))));
@@ -1219,6 +1400,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   }
   case Wake:
     pending = false;
+    completion::receive(h);
+    retry_ui::sync(h,false);
     if (!scheduled) {
       scheduled = true;
       SetTimer(h, 1, 16, nullptr);
@@ -1227,6 +1410,11 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       dirty = true;
     return 0;
   case WM_TIMER:
+    if (w == retry_ui::Timer) { retry_ui::sync(h,true); return 0; }
+    if (w == completion::Timer) {
+      if (GetTickCount64() >= completion::until) completion::hide(h);
+      return 0;
+    }
     if (w == LockTimer) {
       KillTimer(h, LockTimer);
       InvalidateRect(h, nullptr, FALSE);
@@ -1245,10 +1433,32 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   case WM_DROPFILES:
     files::legacy(h, reinterpret_cast<HDROP>(w));
     return 0;
+  case WM_DRAWITEM:
+    if (l && retry_ui::draw(*reinterpret_cast<DRAWITEMSTRUCT *>(l))) return TRUE;
+    if (l && completion::draw(*reinterpret_cast<DRAWITEMSTRUCT *>(l))) return TRUE;
+    break;
   case WM_COMMAND:
+    if (l && HIWORD(w) == BN_CLICKED && retry_ui::click(h, HWND(l), LOWORD(w))) return 0;
+    if (!l && commands_ui::showing() && w != ToggleLock) return 0;
+    if (!l && w == OpenCommands) { openCommands(h); return 0; }
+    if (l && HIWORD(w) == BN_CLICKED &&
+        (HWND(l) == completion::jump || HWND(l) == completion::dismiss)) {
+      int i = completion::target();
+      if (HWND(l) == completion::jump && i >= 0 && IsWindowEnabled(h) &&
+          GetTickCount64() < completion::until) {
+        active = i;
+        tabs[i].second = tabs[i].toastSecond && tabs[i].other;
+      }
+      completion::hide(h);
+      layout(h);
+      SetFocus(h);
+      return 0;
+    }
     if (!l && w==50023) { output_search::open(h);return 0; }
     if (!l && output_search::current) return 0;
     if (!l && w == ToggleLock) { toggleLock(h); return 0; }
+    if (!l && w == ToggleSuggestions) { toggleSuggestions(h); return 0; }
+    if (!l && w == TabSuggestions) { action(h, TabSuggestions); return 0; }
     if (!l && w>=50020 && w<=50022) {
       setLogMode(h,int(w));return 0;
     }
@@ -1306,6 +1516,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   }
     [[fallthrough]];
   case WM_LBUTTONDOWN: {
+    if (suggest_ui::pointer(h, x, y, 0)) return 0;
+    suggest_ui::reset(h);
     SetFocus(h);
     if (y < barHeight) {
       if (x > W - 44)
@@ -1339,6 +1551,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
       }
       t.second = paneAt(t, x, y);
+      retry_ui::sync(h,false);
       auto pane = area(t, t.second);
       x -= pane.x;
       y -= pane.y - barHeight;
@@ -1412,9 +1625,12 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (!tabs.empty()) {
       POINT pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
       ScreenToClient(h, &pt);
+      const int delta = GET_WHEEL_DELTA_WPARAM(w);
+      if (delta && suggest_ui::pointer(h, pt.x / scale, pt.y / scale, delta)) return 0;
+      suggest_ui::reset(h);
       auto &t = tabs[active];
       wheel(paneAt(t, pt.x / scale, pt.y / scale) ? t.other : t.p,
-            GET_WHEEL_DELTA_WPARAM(w) * 3 / 120);
+            delta * 3 / 120);
       InvalidateRect(h, nullptr, FALSE);
     }
     return 0;
@@ -1428,6 +1644,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     else if (!tabs.empty() && !onDivider(tabs[active], x, y)) {
       auto &t = tabs[active];
       t.second = paneAt(t, x, y);
+      retry_ui::sync(h,false);
       InvalidateRect(h, nullptr, FALSE);
       auto target=cur();
       if (!(w & MK_SHIFT) && !down(VK_SHIFT) && copyText(h, true)) {
@@ -1460,11 +1677,14 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return 0;
   }
   case WM_CHAR:
+    if (commands_ui::showing()) return 0;
+    if (!w) suggest_ui::reset(h);
     if (!tabs.empty() && w) {
       if (rejectInput(h)) return 0;
       auto &high = highSurrogate;
       wchar_t c = wchar_t(w);
       if (IS_HIGH_SURROGATE(c)) {
+        suggest_ui::reset(h);
         high = c;
         return 0;
       }
@@ -1472,9 +1692,12 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       bool two = high && IS_LOW_SURROGATE(c);
       high = 0;
       send_text(cur(), two ? pair : &c, two ? 2 : 1, false);
+      suggest_ui::typed(h, unsigned(c));
     }
     return 0;
   case WM_CLOSE:
+    retry_ui::interrupt(h);
+    if (commands_ui::showing()) { commands_ui::dismiss(); return 0; }
     if (!upload_can_close(h) || !files_can_close(h))
       return 0;
     if (tabs.size() == 1) {
@@ -1501,6 +1724,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       DestroyWindow(h);
     return 0;
   case WM_DESTROY:
+    retry_ui::interrupt(h);
     files::detach(h);
     wnd = nullptr;
     PostQuitMessage(0);
@@ -1538,7 +1762,7 @@ extern "C" int window_main(bool cmd) {
   if (!RegisterClass(&wc))
     return 2;
   HWND h =
-      CreateWindow(wc.lpszClassName, L"Vulporyn", WS_OVERLAPPEDWINDOW,
+      CreateWindow(wc.lpszClassName, L"Vulporyn", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                    CW_USEDEFAULT, CW_USEDEFAULT, int(1024 * scale),
                    int(650 * scale), nullptr, nullptr, wc.hInstance, nullptr);
   if (!h)
@@ -1546,6 +1770,7 @@ extern "C" int window_main(bool cmd) {
   wnd = h;
   BOOL yes = TRUE;
   DwmSetWindowAttribute(h, 20, &yes, sizeof yes);
+  vp_suggest_enable(sessions_ui::readFlag(L"suggestions") == '1');
   layout(h);
   add(h, cmd);
   if (tabs.empty())
@@ -1560,6 +1785,16 @@ extern "C" int window_main(bool cmd) {
   keys::load();
   MSG msg{};
   while (GetMessage(&msg, nullptr, 0, 0) > 0) {
+    if (msg.hwnd == h && msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE && retry_ui::escape(h)) {
+      continue;
+    }
+    if (commands_ui::filter(msg)) continue;
+    if (msg.hwnd == h && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN)) {
+      if (commands_ui::showing()) continue;
+      if (ignoreCommandRepeat && (msg.lParam & (1L << 30)) &&
+          (msg.wParam == VK_RETURN || msg.wParam == VK_SPACE)) continue;
+      ignoreCommandRepeat = false;
+    }
     if (output_search::filter(msg) || sessionsFilter(&msg) || filesNavigation(h, msg) || files_filter(&msg) || upload_filter(&msg) ||
         keys::filter(msg) || ssh_filter(&msg))
       continue;

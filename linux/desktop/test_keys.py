@@ -9,6 +9,49 @@ class KeyTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.file = Path(folder.name) / "vulporyn" / "shortcuts.v1"
 
+    def test_suggest_existing_owner_and_remap(self):
+        from vp_core import Shortcuts, action
+
+        self.assertEqual(action("space", True), "suggest")
+        self.file.parent.mkdir()
+        original = b'{"overrides":{"new":"Ctrl+Space"},"view":"palette"}'
+        self.file.write_bytes(original)
+        old = Shortcuts(self.file)
+        self.assertEqual(old.lookup("space", True), "new")
+        self.assertEqual(old.mapping["suggest"], "")
+        self.assertEqual(self.file.read_bytes(), original)
+        old.assign("suggest", "F9")
+        self.assertEqual(Shortcuts(self.file).lookup("F9"), "suggest")
+
+    def test_fix_existing_owner_and_remap(self):
+        from vp_core import Shortcuts, action
+
+        self.assertEqual(action("y", True, True), "fix")
+        self.file.parent.mkdir()
+        original = b'{"overrides":{"new":"Ctrl+Shift+Y"},"view":"palette"}'
+        self.file.write_bytes(original)
+        old = Shortcuts(self.file)
+        self.assertEqual(old.lookup("y", True, True), "new")
+        self.assertEqual(old.mapping["fix"], "")
+        self.assertEqual(self.file.read_bytes(), original)
+        old.assign("fix", "F8")
+        self.assertEqual(Shortcuts(self.file).lookup("F8"), "fix")
+        self.assertEqual(Shortcuts(self.file).view, "palette")
+
+    def test_commands(self):
+        from vp_core import Shortcuts, action
+
+        self.assertEqual(action("b", True, True), "commands")
+        self.file.parent.mkdir()
+        original = b'{"overrides":{"new":"Ctrl+Shift+B"},"view":"palette"}'
+        self.file.write_bytes(original)
+        old = Shortcuts(self.file)
+        self.assertEqual(old.lookup("b", True, True), "new")
+        self.assertEqual(old.mapping["commands"], "")
+        self.assertEqual(self.file.read_bytes(), original)
+        old.assign("commands", "F8")
+        self.assertEqual(Shortcuts(self.file).lookup("F8"), "commands")
+
     def test_output_search(self):
         from vp_core import Shortcuts, action
 
@@ -59,7 +102,7 @@ class KeyTests(unittest.TestCase):
         keys = vp_core.Shortcuts(self.file)
         self.assertFalse(self.file.exists())
         self.assertEqual(keys.view, "drawer")
-        self.assertEqual(len(keys.mapping), 45)
+        self.assertEqual(len(keys.mapping), 48)
         self.assertEqual(keys.lookup("less", True, True), "keys")
         keys.assign("new", "F8")
         keys.prefer("palette")

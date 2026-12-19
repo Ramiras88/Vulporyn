@@ -38,11 +38,10 @@ static HGLOBAL owned;
 ''' + fragment('static bool copyText(', 'static void paste(') + r'''
 static bool consumed(int code) {
   HWND h = nullptr;
-  switch (keys::find(code)) {
-''' + fragment('case keys::CopySel:', 'case keys::Paste:') + r'''
-  default: return false;
-  }
-  return true;
+  MSG msg{};
+  int id = keys::find(code);
+''' + fragment('if (id == keys::CopySel)', 'if (id >= 0 && (id < keys::NewProfile') + r'''
+  return id >= 0;
 }
 int main() {
   const int ctrlC = keys::C + 'C';
@@ -54,6 +53,13 @@ int main() {
   GlobalFree(owned);
   locked = false;
   if (consumed(ctrlC)) return 4;
+  keys::current[keys::CopySel] = VK_F8;
+  if (consumed(VK_F8)) return 5;
+  locked = true;
+  if (!consumed(VK_F8)) return 6;
+  selected = true; copied = false;
+  if (!consumed(VK_F8) || selected || !copied) return 7;
+  GlobalFree(owned);
   return 0;
 }
 '''
@@ -71,4 +77,4 @@ if __name__ == '__main__':
             raise AssertionError({1: 'Ctrl+C под замком дошёл до TranslateMessage',
                                   2: 'Копирование без выделения', 3: 'Не скопировано выделение',
                                   4: 'Без замка Ctrl+C не дошёл до терминала'}.get(code, code))
-        print('PASS: Ctrl+C до TranslateMessage, копирование выделения, прерывание без замка')
+        print('PASS: Ctrl+C и F8 с выделением, без него и под замком до TranslateMessage')

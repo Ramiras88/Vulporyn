@@ -15,6 +15,14 @@ window.vulp, .vulp stack, .vulp paned, vte-terminal {background:#101421;color:#d
 #tabbar .tab.current .symbol, .jade {color:#5cdeb2;}
 #tabbar .tab.remote .symbol {color:#be9cf0;}
 #tabbar .tab button {font:12px Sans;}
+#tabbar .command-mark {min-width:14px;min-height:14px;border-radius:7px;background:#5cdeb2;color:#101421;font:bold 11px Sans;}
+#tabbar .command-mark.failed {background:#ff949a;font-size:10px;}
+.command-toast {background:#202d40;border:1px solid #455572;border-radius:6px;padding:0 4px 0 10px;box-shadow:0 4px 18px alpha(black,0.33);}
+.command-toast button {background:none;border:none;box-shadow:none;text-shadow:none;color:#dce3f2;font:13px Sans;min-height:0;min-width:0;padding:0;margin:0;}
+.command-toast button:last-child {color:#a6b6cc;font:17px Sans;}
+.command-toast button:hover {color:white;}
+.command-toast .signal {color:#5cdeb2;font-weight:600;}
+.command-toast.failed .signal {color:#ff949a;}
 vte-terminal {padding:6px 10px 5px;}
 .split .edge {background:#283346;min-height:2px;}
 .split .edge.on {background:#5cdeb2;}
@@ -49,6 +57,13 @@ dialog entry, dialog list {color:#e9f1fb;background:#101421;} dialog row:selecte
 .resume progressbar,.resume trough,.resume progress {min-height:3px;min-width:0;margin:0;padding:0;border:none;box-shadow:none;border-radius:0;}
 .resume trough {background:#35485d;}
 .resume progress {background:#ffca89;}
+.retry-card {background:#1b2435;border-color:#40516b;}
+.retry-card label {font:13px Sans;}
+.retry-card label.heading {font-weight:600;}
+.retry-card button {padding:2px 10px;}
+.retry-card progressbar,.retry-card trough,.retry-card progress {min-height:2px;min-width:0;margin:0;padding:0;border:none;box-shadow:none;border-radius:0;}
+.retry-card trough {background:transparent;}
+.retry-card progress {background:#5cdeb2;}
 .conflict checkbutton,.conflict check {padding:0;margin:0;min-height:14px;min-width:14px;}
 .ssh-shade {background:alpha(#080d18,0.44);}
 .ssh-manager {background:#1a2030;color:#e5edf8;border:1px solid #354258;border-radius:7px;padding:12px;font:13px Sans;}
@@ -74,6 +89,17 @@ dialog entry, dialog list {color:#e9f1fb;background:#101421;} dialog row:selecte
 .ssh-manager .inline-actions button:not(.primary) {font-weight:normal;}
 .ssh-manager .warning,.ssh-manager button.danger {color:#ffb5a6;}
 .ssh-manager.key-editor.drawer {border-width:0 0 0 1px;}
+.import-page treeview.view {background:#131a2a;color:#e5edf8;border:none;outline:none;}
+.import-page treeview.view:selected {background:#213d41;color:#f0fffa;}
+.import-page treeview.view:hover {background:#25354a;}
+.import-page treeview check {background:#202a3b;border:1px solid #71849c;border-radius:2px;}
+.import-page treeview check:checked {background:#5cdeb2;color:#182936;border-color:#5cdeb2;}
+.import-page treeview check:disabled {background:#252c37;border-color:#455267;}
+.ssh-manager .import-page scrolledwindow {border:1px solid #354258;}
+.import-page .import-info {padding:4px 8px;}
+.import-page .import-file {font:12px Monospace;color:#c5e1ef;}
+.import-page button:not(.primary):not(.combo) {background:transparent;}
+.import-page button:not(.primary):hover {background:#2b384b;}
 .key-editor .chord {font:12px Monospace;color:#c0cfe4;}
 .key-editor .chord.modified,.key-editor row:selected .chord {color:#79e7c2;}
 .key-editor button {padding:0 5px;}
@@ -127,6 +153,26 @@ dialog entry, dialog list {color:#e9f1fb;background:#101421;} dialog row:selecte
 .output-search .caption {background:#141e2e;color:#a4b4cd;font:12px Sans;padding:5px 10px;}
 .output-search .files treeview {background:#182133;color:#dce4f1;font:13px Monospace;}
 .output-search .files treeview:selected {background:#1b3a3b;box-shadow:inset 3px 0 #79e3bc;}
+
+/* Command palette: no persistent terminal chrome. */
+.ssh-manager.commands {background:#1a2233;border-color:#41536c;padding:8px 10px 6px;}
+.commands entry {min-height:27px;border-color:#40506a;}
+.commands button:not(.primary) {background:transparent;min-height:23px;padding:0 5px;}
+.commands button:not(.primary):hover {background:#2a384c;}
+.commands button.chosen {background:#1d393a;color:#89edca;}
+.commands button.jade {color:#5cdeb2;}
+.commands combobox button {border-color:#354258;}
+.commands .muted {color:#abbacf;}
+.commands .command-list {border:1px solid #303e54;border-width:1px 0;}
+.commands .command-list list,.commands .command-list viewport {background:#121928;}
+.commands row {padding:0 7px 0 0;min-height:28px;border-radius:0;}
+.commands row:selected {background:#233e41;}
+.commands row:selected > box > label:nth-child(2) {color:#8cecca;font-weight:600;}
+.commands row button {font:17px Sans;color:#92a6bd;}
+.commands row button.favorite,.commands row button.favorite label {color:#f5c77e;}
+.ssh-manager.commands .warning {color:#ffb5a6;}
+.commands .preview {font:14px Monospace;color:#f3f6fe;}
+.commands viewport {background:transparent;}
 
 /* Remote editor: separate top-level; no toolbar on the terminal. */
 .remote-edit .edit-bar {background:#192131;color:#e5edf8;padding:8px 12px;min-height:22px;}

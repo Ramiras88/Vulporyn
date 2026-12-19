@@ -4,7 +4,7 @@ import os
 from dataclasses import replace
 
 from vp_core import AUTH, PROFILE_COLORS, Endpoint, SSHProfile, editor_layout, profile_file
-from vp_gtk import Gtk, Pango, alert, label, pack, style
+from vp_gtk import GLib, Gtk, Pango, alert, label, pack, style
 
 VIEWS = {"palette": "Палитра", "drawer": "Панель", "catalog": "Каталог"}
 TITLES = {"palette": "Быстрое подключение", "drawer": "Серверы", "catalog": "SSH-подключения"}
@@ -48,6 +48,7 @@ class Manager:
         self.origin = app.ws.focus
         self.view = view
         self.editing = False
+        self.chooser = self.preview = None
         self.matches = []
         self.index = 0
         self.row_height = 1
@@ -60,12 +61,16 @@ class Manager:
         self.layer.show_all()
         self.layer.grab_add()
         self.viewport_size = None
+        self.pending_import_layout = None
         self.resize_id = app.overlay.connect("size-allocate", self.resized)
         self.switch(view)
 
     def build(self):
         head = pack(self.panel, Gtk.Box(spacing=4))
         self.title = pack(head, style(label(), "heading"), True)
+        self.import_button = control(head, "Импорт…", self.choose_import, "Импорт из OpenSSH")
+        self.import_mode = control(head, "Подробно", self.toggle_import)
+        self.import_mode.set_no_show_all(True)
         self.add = control(
             head, "+ Новый", self.create, self.app.keys.hint("Новый профиль", "profile_new")
         )
@@ -180,6 +185,13 @@ class Manager:
         pack(self.keyrow, style(Gtk.Label(label="Ключ", xalign=0, width_request=76), "muted"))
         pack(self.keyrow, self.keyfile, True)
         control(self.keyrow, "Обзор…", self.browse)
+        self.retry = pack(form, Gtk.CheckButton(label="Один автоповтор через 10 с после обрыва",
+                                                margin_start=82))
+        self.retry.set_tooltip_text("Только по ключу, без запросов и повтора команд. Можно отменить.")
+        self.retry.show_all()
+        self.retry.set_no_show_all(True)
+        for entry in (self.address, self.keyfile):
+            entry.connect("changed", lambda *_: self.retry.set_active(False))
         self.auth.connect("changed", self.auth_changed)
         for entry in (self.name, self.address, self.group, self.keyfile):
             entry.connect("activate", lambda *_: self.store())
@@ -235,11 +247,26 @@ class Manager:
     def resized(self, _, allocation):
         # Never change child requisitions in response to the child's own relayout.
         if self.viewport_size != (allocation.width, allocation.height):
+            if not self.preview:
+                self.layout()
+            elif self.pending_import_layout is None:
+                # The overlay has already allocated the previous wide child. Defer
+                # changes to its orientation and size request until after allocation.
+                self.pending_import_layout = GLib.idle_add(self.resize_import)
+
+    def resize_import(self):
+        self.pending_import_layout = None
+        if self.preview and self.app.manager is self:
             self.layout()
+            self.app.overlay.queue_resize()
+        return False
 
     def layout(self):
         w, h = self.app.overlay.get_allocated_width(), self.app.overlay.get_allocated_height()
         self.viewport_size = (w, h)
+        if self.preview:
+            self.preview.layout(w, h)
+            return
         drawer = not self.editing and self.view == "drawer"
         catalog = not self.editing and self.view == "catalog"
         palette = not self.editing and self.view == "palette"
@@ -273,12 +300,13 @@ class Manager:
         style(self.panel, "drawer", drawer)
 
     def switch(self, view, keep=None):
-        if self.editing:
+        if self.editing or self.preview or self.chooser:
             return
         self.view = view
         self.pages.set_visible_child_name("browser")
         self.title.set_text(TITLES[view] + (" рядом" if self.beside else ""))
         self.remove.hide()
+        self.import_button.show()
         self.add.show()
         for key, btn in self.views.items():
             style(btn, "chosen", key == view)
@@ -484,12 +512,44 @@ class Manager:
     def create(self):
         self.editor(None)
 
+    def choose_import(self):
+        if self.editing or self.preview or self.chooser or self.app.manager is not self:
+            return
+        from vp_import_ui import choose_file
+
+        self.error.hide()
+        self.chooser = choose_file(self)
+
+    def toggle_import(self):
+        if self.preview:
+            self.preview.toggle_mode()
+
+    def end_import(self, saved=None):
+        if not self.preview:
+            return
+        page, self.preview = self.preview, None
+        self.pages.set_visible_child_name("browser")
+        page.box.destroy()
+        self.import_mode.hide()
+        self.import_button.show()
+        self.add.show()
+        self.error.hide()
+        if saved:
+            self.finish(saved[0])
+        else:
+            self.title.set_text(TITLES[self.view] + (" рядом" if self.beside else ""))
+            self.layout()
+        self.app.overlay.queue_resize()
+        # Never route a held Return from confirmation to the SSH search field.
+        self.import_button.grab_focus()
+
     def editor(self, profile):
         self.previous = self.current()
         self.editing = True
         self.original = profile
         self.error.hide()
         self.add.hide()
+        self.import_button.hide()
         self.title.set_text("Профиль SSH" if profile else "Новый сервер")
         self.remove.set_visible(bool(profile))
         self.pages.set_visible_child_name("editor")
@@ -503,6 +563,10 @@ class Manager:
         self.favorite.set_active(bool(profile and profile.favorite))
         self.auth.set_active_id(profile.auth if profile else "auto")
         self.auth_changed()
+        from vp_retry import current
+
+        self.retry.set_active(current(profile))
+        self.retry_original = profile if self.retry.get_active() else None
         self.layout()
         self.form_scroll.get_vadjustment().set_value(0)
         self.name.grab_focus()
@@ -510,6 +574,8 @@ class Manager:
     def auth_changed(self, *_):
         mode = self.auth.get_active_id()
         self.keyrow.set_visible(mode == "key")
+        self.retry.set_active(False)
+        self.retry.set_visible(mode == "key")
         self.hint.set_text(
             {
                 "key": "Сохранится только путь к закрытому ключу.",
@@ -547,6 +613,17 @@ class Manager:
                 self.favorite.get_active(),
                 next(k for k, choice in self.colors.items() if choice.get_active()),
             )
+            if self.retry.get_active() and auth == "key":
+                from vp_retry import consent, current
+
+                old = self.retry_original
+                if old and (old.endpoint, old.key) == (record.endpoint, record.key):
+                    if not current(old):
+                        self.retry.set_active(False)
+                        raise ValueError("Ключ изменился. Проверьте его и разрешите автоповтор заново.")
+                    record = replace(record, retry=old.retry)
+                else:
+                    record = consent(record)
         except ValueError as exc:
             self.warn(str(exc))
             return
@@ -572,6 +649,9 @@ class Manager:
         self.switch(self.view, selected)
 
     def back(self):
+        if self.preview:
+            self.end_import()
+            return
         if not self.editing:
             self.close()
             return
@@ -579,6 +659,7 @@ class Manager:
         self.pages.set_visible_child_name("browser")
         self.title.set_text(TITLES[self.view] + (" рядом" if self.beside else ""))
         self.remove.hide()
+        self.import_button.show()
         self.add.show()
         self.layout()
         self.refresh(self.previous)
@@ -586,7 +667,7 @@ class Manager:
 
     def open_selected(self):
         profile = self.current()
-        if not profile or self.editing or self.app.manager is not self:
+        if not profile or self.editing or self.preview or self.chooser or self.app.manager is not self:
             return
         if self.beside and (
             self.app.ws.focus is not self.origin or len(self.app.ws.page.panes) != 1
@@ -608,6 +689,13 @@ class Manager:
         if self.app.manager is not self:
             return
         self.app.manager = None
+        if self.chooser:
+            self.chooser.destroy()
+            self.chooser = None
+        self.preview = None
+        if self.pending_import_layout is not None:
+            GLib.source_remove(self.pending_import_layout)
+            self.pending_import_layout = None
         self.app.overlay.disconnect(self.resize_id)
         for signal in self.scroll_signals:
             self.adjustment.disconnect(signal)
@@ -617,6 +705,10 @@ class Manager:
             self.origin.term.grab_focus()
 
     def keyboard(self, focus, key, ctrl, shift, alt):
+        if self.chooser:
+            return True
+        if self.preview and self.preview.group.get_property("popup-shown"):
+            return False
         if self.editing and self.group_combo.get_property("popup-shown"):
             return False  # The menu owns arrows, Enter and Escape until it closes.
         if self.editing and focus is self.group and key == "Down" and not (ctrl or shift):
@@ -632,6 +724,15 @@ class Manager:
                 self.app.window.set_focus(None)
                 self.panel.child_focus(direction)
             return True
+        if self.preview:
+            if not focus or not focus.is_ancestor(self.panel):
+                self.preview.tree.grab_focus()
+                return True
+            if focus is self.preview.tree and key in ("space", "Return", "KP_Enter"):
+                if key == "space" and not (ctrl or shift or alt):
+                    self.preview.toggle(self.preview.index)
+                return True
+            return bool(ctrl or alt)
         cmd = self.app.keys.lookup(key, ctrl, shift, alt)
         if isinstance(focus, Gtk.Entry):
             if cmd == "select_text":

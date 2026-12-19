@@ -5,7 +5,7 @@ from codecs import BOM_UTF8
 
 from vp_edit import Changed, File, LIMIT, Recovery, differences
 from vp_files import notice, worker
-from vp_gtk import ALT, CTRL, SHIFT, Gdk, Gtk, Pango, alert, button, label, pack, style
+from vp_gtk import ALT, CTRL, SHIFT, Gdk, Gtk, Pango, alert, button, label, pack, shortcut_key, style
 
 
 class PrivateView(Gtk.TextView):
@@ -239,12 +239,9 @@ class Editor:
                 else:
                     win.close()
             return True
-        if state == CTRL:
-            keymap = Gdk.Keymap.get_for_display(win.get_display())
-            key = keymap.translate_keyboard_state(event.hardware_keycode, Gdk.ModifierType(0), 0)
-            if (key[1] if key[0] else event.keyval) == Gdk.KEY_s:
-                self.save()
-                return True
+        if state == CTRL and shortcut_key(win, event) == 's':
+            self.save()
+            return True
         return False
 
     def close(self, *_):

@@ -9,6 +9,7 @@
 #include <richedit.h>
 #include <dwmapi.h>
 #include "file_paths.h"
+#include "explorer_target.h"
 #include "transfers.h"
 #include <commctrl.h>
 #include <shobjidl.h>
@@ -81,6 +82,7 @@ std::vector<const wchar_t*> argvOf(const Strings& strings){
 // Workers never touch windows. Only the timer consumes results, after joining.
 struct Job {
     transfers::Ticket ticket;
+    std::shared_ptr<const explorer_target::Target> localDrop;
     Server src,dst;
     Strings paths;
     std::vector<int> kinds;
@@ -151,11 +153,26 @@ struct Job {
     }
     void run() noexcept {
         try {
+            std::unique_ptr<void,decltype(&CloseHandle)> pinned(nullptr,CloseHandle);
             if(ticket){
                 while(!ticket->ready && running())Sleep(30);
                 if(!running()){result=1;done=true;return;}
-            }
-            if(ticket){
+                // A queued job may outlive Explorer. Check the directory, not
+                // the window, on this worker before opening a transfer channel.
+                if(localDrop){
+                    if(dest==localDrop->path && explorer_target::same_folder(*localDrop)){
+                        HANDLE dir=CreateFileW(dest.c_str(),FILE_LIST_DIRECTORY|FILE_READ_ATTRIBUTES,
+                            FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,
+                            FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr);
+                        if(dir!=INVALID_HANDLE_VALUE)pinned.reset(dir);
+                    }
+                    // Hold without FILE_SHARE_DELETE across SSH startup, prompts
+                    // and all files. The local sink guards each child separately.
+                    if(!pinned || !explorer_target::same_folder(*localDrop)){
+                        wcscpy_s(error,L"Папка на ПК изменилась или недоступна. Выберите её заново.");
+                        result=2;done=true;return;
+                    }
+                }
                 ticket->resume.source=src->target.guard;
                 ticket->resume.destination=dst?dst->target.guard:nullptr;
             }
@@ -691,7 +708,9 @@ struct UI {
             if(n->code==LVN_BEGINDRAG){
                 if(blocked(panes[side].server))return;
                 held=selection(side);if(held.paths.empty())return;
-                fromSide=side;drag=true;hovered=nullptr;GetCursorPos(&mouse);SetCapture(h);status(L"Перетащите на сервер · Esc для отмены");
+                fromSide=side;drag=true;hovered=nullptr;GetCursorPos(&mouse);SetCapture(h);
+                if(GetCapture()!=h){finishDrag(*this);return;}
+                status(picker?L"Перетащите на сервер · Esc для отмены":L"В SFTP или Проводник · Esc для отмены");
             }
         }
     }
@@ -819,6 +838,75 @@ void finishDrag(UI& u){
         ListView_SetItemState(other->list(i),-1,0,LVIS_DROPHILITED);
     u.status(L"Без перезаписи");PostMessage(u.owner,WM_APP+79,0,0);
 }
+// Re-resolve the exact SSH process (also for manually typed ssh). Display
+// labels and tab indices are not proof that the original route is still live.
+bool exportSource(UI& u,int side,const Selection& frozen){
+    if(!u.h || u.picker || u.background || u.job || u.modal || u.drag || u.closing ||
+       (side && !u.twin) || !frozen.src || frozen.paths.empty() || !frozen.src->live() ||
+       u.blocked(frozen.src) || !u.panes[0].live())return false;
+    auto current=u.selection(side);
+    if(current.src!=frozen.src || current.cwd!=frozen.cwd || current.paths!=frozen.paths ||
+       current.kinds!=frozen.kinds)return false;
+    const auto& original=frozen.src->target;
+    FilesTarget now;
+    if(!original.guard || !files_resolve(original.tab,now) || !now.guard)return false;
+    const DWORD pid=GetProcessId(now.guard);
+    CloseHandle(now.guard);
+    return pid && pid==GetProcessId(original.guard) && frozen.src->live() &&
+           original.label==now.label && original.args==now.args &&
+           std::is_permutation(original.env.begin(),original.env.end(),now.env.begin(),now.env.end());
+}
+bool reviewable(const Str& s){
+    return !s.empty() && s.size()<=1024 && std::none_of(s.begin(),s.end(),[](wchar_t c){
+        return c<32 || (c>=127 && c<=159) || (c>=0x2028 && c<=0x202e) || (c>=0x2066 && c<=0x2069);
+    });
+}
+void exportDrop(UI& u,Selection sel,int side,POINT pt,HWND root){
+    if(!sel.src || !u.h)return;
+    files::Pending pending(u.tab(),sel.src->target.tab);
+    auto stale=[&]{if(u.h)u.status(L"Источник или папка изменились · повторите перенос");};
+    if(!exportSource(u,side,sel)){stale();return;}
+    // Both shell automation and MessageBox may dispatch window messages.
+    struct Review {
+        UI& panel;
+        explicit Review(UI& p):panel(p){p.modal=true;}
+        ~Review(){panel.modal=false;}
+    };
+    try {
+        auto folder=std::make_shared<explorer_target::Target>();
+        {
+            Review guard(u);
+            if(!explorer_target::resolve(pt,*folder) || folder->root!=root || !reviewable(folder->path)){
+                if(u.h)u.status(L"Откройте локальную папку в Проводнике или выберите «Скачать на ПК»");
+                return;
+            }
+        }
+        if(!exportSource(u,side,sel) || !reviewable(sel.src->target.label) || !reviewable(sel.cwd)){
+            stale();return;
+        }
+        Str message=L"Скопировать на компьютер?  Объектов: "+to_wstring(sel.paths.size())+
+            L"\n\nИз: "+sel.src->target.label+L"\n"+sel.cwd+L"\nВ: "+folder->path+L"\n";
+        size_t shown=0;
+        for(const auto& path:sel.paths){
+            auto name=path.substr(path.rfind(L'/')+1);
+            if(!reviewable(name)){u.status(L"Имя нельзя показать безопасно · передача отменена");return;}
+            if(shown<6 && message.size()+name.size()<1800){message+=L"\n"+name;++shown;}
+        }
+        if(shown<sel.paths.size())message+=L"\nИ ещё: "+to_wstring(sel.paths.size()-shown);
+        message+=L"\n\nОригиналы останутся на сервере.";
+        {
+            Review guard(u);
+            HWND parent=IsWindowVisible(u.h)?u.h:u.owner;
+            if(MessageBoxW(parent,message.c_str(),L"Копирование SFTP",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)!=IDYES){
+                if(u.h)u.status(L"Копирование отменено");return;
+            }
+            if(!u.h || !explorer_target::unchanged(*folder,pt)){stale();return;}
+        }
+        if(!exportSource(u,side,sel)){stale();return;}
+        auto j=std::make_shared<Job>();sel.moveTo(*j);j->side=side;
+        j->dest=folder->path;j->localDrop=std::move(folder);u.start(j);
+    } catch(...){if(u.h)u.status(L"Не удалось проверить папку Проводника");}
+}
 void dragMove(UI& u,POINT pt,bool drop){
     if(!u.drag)return;
     Server dst; Str dest;PanelPtr receiver;int side=0,index=-1;
@@ -861,8 +949,14 @@ void dragMove(UI& u,POINT pt,bool drop){
     if(dst && (dst->locked() || !u.held.src || u.held.src->locked() ||
                (receiver && receiver->servers.front()->locked())))dst.reset();
     if(dst && same(dst,u.held.src) && dest==u.held.cwd)dst.reset();
+    const bool external=!over && root && root!=u.owner && !u.picker && !u.background &&
+        u.held.src && u.held.src->live() && !u.held.src->locked() && !u.servers.front()->locked() &&
+        explorer_target::candidate(pt);
     if(drop){
-        auto selection=u.held;ReleaseCapture();if(u.drag)finishDrag(u);
+        if(GetCapture()!=u.h){finishDrag(u);return;}
+        auto selection=std::move(u.held);const int sourceSide=u.fromSide;
+        ReleaseCapture();if(u.drag)finishDrag(u);
+        if(external){exportDrop(u,std::move(selection),sourceSide,pt,root);return;}
         if(!dst || !dst->live() || !selection.src || !selection.src->live())return;
         if(dest.empty()){
             rememberCopy(std::move(selection));files_hit(u.owner,pt,true);
@@ -880,16 +974,17 @@ void dragMove(UI& u,POINT pt,bool drop){
         if(prev!=want){if(prev>=0)ListView_SetItemState(w,prev,0,LVIS_DROPHILITED);
             if(want>=0)ListView_SetItemState(w,want,LVIS_DROPHILITED,LVIS_DROPHILITED);}
     }
-    SetCursor(LoadCursor(nullptr,dst?IDC_HAND:IDC_NO));
-    if(!dst){if(u.tip)ShowWindow(u.tip,SW_HIDE);return;}
+    SetCursor(LoadCursor(nullptr,(dst || external)?IDC_HAND:IDC_NO));
+    if(!dst && !external){if(u.tip)ShowWindow(u.tip,SW_HIDE);return;}
     if(!u.tip){
         u.tip=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TRANSPARENT,L"STATIC",L"",WS_POPUP|SS_CENTERIMAGE|SS_NOPREFIX|SS_PATHELLIPSIS,0,0,1,1,u.h,nullptr,GetModuleHandle(nullptr),nullptr);
         SendMessage(u.tip,WM_SETFONT,(WPARAM)u.font,0);
     }
-    auto hint=L"  →  "+dst->target.label+L"   "+(dest.empty()?Str(L"Выбрать папку…"):dest);
+    auto hint=external?L"  Проводник · копировать на ПК: "+to_wstring(u.held.paths.size()):
+        L"  →  "+dst->target.label+L"   "+(dest.empty()?Str(L"Выбрать папку…"):dest);
     if(text(u.tip)!=hint)SetWindowText(u.tip,hint.c_str());
     MONITORINFO mi{sizeof(mi)};GetMonitorInfo(MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST),&mi);
-    int w=std::min<int>(u.px(530),mi.rcWork.right-mi.rcWork.left);
+    int w=std::min<int>(u.px(external?268:530),mi.rcWork.right-mi.rcWork.left);
     SetWindowPos(u.tip,HWND_TOP,std::clamp<LONG>(pt.x+12,mi.rcWork.left,mi.rcWork.right-w),pt.y+u.px(53)>mi.rcWork.bottom?pt.y-u.px(46):pt.y+u.px(17),w,u.px(32),SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }
 LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){

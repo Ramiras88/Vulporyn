@@ -104,6 +104,8 @@ class _Local:
 class _LocalDestination(_Local):
     """Remember selected directories, not just their names, across conflict prompts."""
 
+    local_pin = None
+
     def __init__(self):
         self.directories = {}
         self.anchors = {}
@@ -160,6 +162,10 @@ class _LocalDestination(_Local):
                         self.anchors[path] = fd
                     else:
                         temporary = fd
+                    if self.local_pin:
+                        from vp_export import check_directory
+
+                        check_directory(path, fd, self.local_pin)
                     info = os.fstat(fd)
                 self._remember(path, info)
             yield fd
@@ -1035,6 +1041,7 @@ class Resume:
         self.count = self.total = self.ack = self.limit = 0
         self.prefix = self.source_hash = self.local_stage = None
         self.parents = {}
+        self.local_pin = None
         self.sides = None
 
 
@@ -1225,6 +1232,7 @@ def resume_files(state, src_argv, dst_argv, cancel, progress):
     with _side(src_argv, cancel) as src, _destination(dst_argv, cancel) as dst:
         if isinstance(dst, _LocalDestination):
             dst.directories.update(state.parents)
+            dst.local_pin = state.local_pin
         # A later item may have changed too. Refuse before touching the first one.
         new_dirs = set()
         for path, target, size in state.remaining:
@@ -1393,6 +1401,7 @@ def copy_files(
     planned=None,
     source_dirs=None,
     resume=None,
+    local_pin=None,
 ):
     """Copy files/trees, publishing per file. Completed files survive cancellation.
 
@@ -1406,6 +1415,12 @@ def copy_files(
     ):
         raise ValueError("Expected one local source directory per name")
     with _side(src_argv, cancel) as src, _destination(dst_argv, cancel) as dst:
+        if local_pin is not None:
+            if not isinstance(dst, _LocalDestination) or local_pin[0] != dst_dir:
+                raise ValueError("Изменилась папка назначения")
+            dst.local_pin = local_pin
+            if resume is not None:
+                resume.local_pin = local_pin
         base = _directory(src, src_dir, cancel)
         roots = None
         if source_dirs is not None:

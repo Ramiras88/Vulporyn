@@ -7,7 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -50,8 +50,10 @@ class QueueTests(unittest.TestCase):
         queue.app = SimpleNamespace(closed=False, window=None, ws=Workspace())
         self.page = queue.app.ws.add(pane)
         queue.pending, queue.paused, queue.dispatch = [], [], lambda: None
-        self.enterContext(patch.object(self.ui, 'alert'))
-        self.identity = self.enterContext(patch('vp_sessions.identity', return_value=(1, 2, 3)))
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(self.ui, 'alert'))
+        self.identity = stack.enter_context(patch('vp_sessions.identity', return_value=(1, 2, 3)))
         job = self.ui.Job(None, '/src', ('big',), pane, '/dst')
         self.assertTrue(job.keys)
         queue.pause(job)
@@ -234,7 +236,9 @@ class ResumeTests(unittest.TestCase):
                         f.close()
                     self.server.opened.clear()
 
-        self.enterContext(patch.object(s, '_side', fixture))
+        side = patch.object(s, '_side', fixture)
+        side.start()
+        self.addCleanup(side.stop)
         self.progress = []
         self.assertTrue(hasattr(s, 'Resume'), 'No in-memory resume state')
         self.state = s.Resume()

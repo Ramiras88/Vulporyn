@@ -203,6 +203,37 @@ impl Target {
         ]);
         args
     }
+    pub(crate) fn retry_allowed(&self) -> bool {
+        self.auth == 2
+            && self.manual_options.is_empty()
+            && self.attach_once.is_none()
+            && std::path::Path::new(&self.key).is_file()
+    }
+    // Only the fresh PTY launch receives these flags. Do not silently change
+    // the profile, an explicit subsequent login, or an SFTP subprocess.
+    pub(crate) fn restrict_retry(&self, args: &mut Vec<String>) -> Result<(), String> {
+        if !self.retry_allowed() {
+            return Err("Manual login required".into());
+        }
+        let host_check = args
+            .iter_mut()
+            .find(|arg| arg.as_str() == "StrictHostKeyChecking=ask")
+            .ok_or("Missing host verification policy")?;
+        *host_check = "StrictHostKeyChecking=yes".into();
+        args.splice(
+            0..0,
+            [
+                "BatchMode=yes",
+                "PasswordAuthentication=no",
+                "KbdInteractiveAuthentication=no",
+                "GlobalKnownHostsFile=none",
+                "NumberOfPasswordPrompts=0",
+            ]
+            .into_iter()
+            .flat_map(|opt| ["-o".to_owned(), opt.to_owned()]),
+        );
+        Ok(())
+    }
     pub fn endpoint(&self) -> String {
         let h = if self.host.contains(':') {
             format!("[{}]", self.host)

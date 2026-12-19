@@ -54,6 +54,9 @@ enum Id {
   QuickCopy,
   QuickPaste,
   OutputSearch,
+  Commands,
+  FixLayout,
+  Suggest,
   Count
 };
 constexpr int C = 256, A = 512, H = 1024, CH = C | H;
@@ -105,7 +108,10 @@ constexpr Item items[] = {{L"Область слева", A + VK_LEFT},
                           {L"SFTP · две панели", CH + 'G'},
                           {L"SFTP · быстро скопировать", C + A + 'C'},
                           {L"SFTP · вставить файлы", C + A + 'V'},
-                          {L"Поиск по выводу", CH + 'L'}};
+                          {L"Поиск по выводу", CH + 'L'},
+                          {L"Команды", CH + 'B'},
+                          {L"Исправить раскладку", CH + 'Y'},
+                          {L"Список подсказок команд", C + VK_SPACE}};
 static_assert(std::size(items) == Count);
 using Map = std::array<int, Count>;
 inline Map defaults() {
@@ -231,7 +237,9 @@ inline void load() {
   const DWORD size = GetFileSize(f, nullptr);
   const DWORD legacy = Upload * sizeof(int);
   bool ok = (size == sizeof v || size == legacy || size == Browser * sizeof(int) ||
-             size == Dual * sizeof(int) || size == OutputSearch * sizeof(int)) &&
+             size == Dual * sizeof(int) || size == OutputSearch * sizeof(int) ||
+             size == Commands * sizeof(int) || size == FixLayout * sizeof(int) ||
+             size == Suggest * sizeof(int)) &&
             ReadFile(f, v.data(), size, &bytes, nullptr) && bytes == size;
   CloseHandle(f);
   if (!ok)
@@ -293,7 +301,13 @@ inline void change(int n) {
     return;
   }
   recording = false;
-  note = L"Сохранено";
+  // Manager shortcuts do not apply to a focused terminal. CopySel also
+  // leaves the key to the application when nothing is selected.
+  const bool terminal = row != CopySel && (row < NewProfile || row >= Upload);
+  const bool common = (n >= VK_F1 && n <= VK_F12) || (n >= C + 'A' && n <= C + 'Z');
+  note = terminal && common
+             ? L"Сохранено · " + label(n) + L" теперь получает Vulporyn, а не терминал"
+             : L"Сохранено";
 }
 inline void repaint() {
   offset = std::clamp(offset, std::max(0, row - visible + 1),

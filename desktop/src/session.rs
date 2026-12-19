@@ -30,10 +30,15 @@ pub struct Cell {
     pub flags: u32,
 }
 
+#[path = "completion.rs"]
+mod completion;
+use completion::Completion;
 #[path = "logs.rs"]
 mod logs;
 #[path = "search.rs"]
 mod search;
+#[path = "suggest.rs"]
+mod suggest;
 use crate::palette::{dim, palette, terminal_fill};
 fn rgb(color: Color, colors: &Colors) -> u32 {
     let value = match color {
@@ -80,6 +85,7 @@ impl Dimensions for Size {
 // Parser callbacks can run with the terminal locked. Never re-lock it here.
 struct Events {
     wake: fn(),
+    ssh_loss: AtomicBool,
     output_revision: AtomicU64,
     done: AtomicBool,
     tx: OnceLock<EventLoopSender>,
@@ -95,6 +101,15 @@ impl EventListener for Listener {
             Event::ColorRequest(i, format) => {
                 let [_, r, g, b] = palette(i).to_be_bytes();
                 format(Rgb { r, g, b })
+            }
+            Event::ChildExit(status) => {
+                // Win32 OpenSSH reports a lost channel without remote exit-status
+                // as DWORD(-1). Never infer login from age, PTY text or 255:
+                // even a slow authentication failure can return 255.
+                self.0
+                    .ssh_loss
+                    .store(status.code() == Some(-1), Ordering::Release);
+                return;
             }
             Event::Exit => {
                 self.0.done.store(true, Ordering::Release);
@@ -116,6 +131,8 @@ impl EventListener for Listener {
 
 type Worker = JoinHandle<(EventLoop<tty::Pty, Listener>, State)>;
 pub struct Session {
+    prefix: suggest::Prefix,
+    completion: Option<Completion>,
     term: Arc<FairMutex<Term<Listener>>>,
     events: Arc<Events>,
     tx: EventLoopSender,
@@ -151,31 +168,73 @@ impl Session {
         rows: usize,
         wake: fn(),
         cwd: Option<PathBuf>,
+        remote: Option<crate::ssh::Target>,
+    ) -> Result<Self, String> {
+        Self::launch(shell, cols, rows, wake, cwd, remote, false)
+    }
+    pub fn retry_candidate(&self) -> bool {
+        self.remote.is_some() && self.exited() && self.events.ssh_loss.load(Ordering::Acquire)
+    }
+    pub fn retry(&self, cols: usize, rows: usize, wake: fn()) -> Result<Self, String> {
+        if !self.retry_candidate() || !self.events.ssh_loss.swap(false, Ordering::AcqRel) {
+            return Err("Not an interrupted SSH session".into());
+        }
+        let target = self.remote.clone().ok_or("No managed SSH target")?;
+        Self::launch(
+            &crate::ssh::Target::program().to_string_lossy(),
+            cols,
+            rows,
+            wake,
+            None,
+            Some(target),
+            true,
+        )
+    }
+    fn launch(
+        shell: &str,
+        cols: usize,
+        rows: usize,
+        wake: fn(),
+        cwd: Option<PathBuf>,
         mut remote: Option<crate::ssh::Target>,
+        retry: bool,
     ) -> Result<Self, String> {
         let path = Path::new(shell);
         if !path.is_absolute() || !path.is_file() || shell.contains('\0') {
             return Err(format!("Invalid shell: {shell}"));
         }
         #[cfg(windows)]
-        let (program, args) = {
+        let (program, args, signal) = {
             // The Windows backend appends the program verbatim before escaping arguments.
             let name = path
                 .file_name()
                 .unwrap()
                 .to_string_lossy()
                 .to_ascii_lowercase();
+            let mut signal = None;
             let args = match name.as_str() {
-                "pwsh.exe" | "powershell.exe" => vec!["-NoLogo".into(), "-NoProfile".into()],
+                "pwsh.exe" | "powershell.exe" => {
+                    let mut args = vec!["-NoLogo".into(), "-NoProfile".into()];
+                    if remote.is_none() {
+                        signal = Completion::start(wake);
+                        if signal.is_some() {
+                            args.extend(Completion::args());
+                        }
+                    }
+                    args
+                }
                 "cmd.exe" => vec!["/D".into()],
                 _ => vec![],
             };
-            (format!("\"{shell}\""), args)
+            (format!("\"{shell}\""), args, signal)
         };
         #[cfg(unix)]
         let (program, args) = (shell.to_owned(), Vec::new());
         let (args, env) = if let Some(t) = &mut remote {
             let (mut argv, vars) = t.config()?;
+            if retry {
+                t.restrict_retry(&mut argv)?;
+            }
             // Consume before storing the target: duplicate/reconnect/SFTP must
             // open plain SSH, not re-attach or run a command from a prior tab.
             if let Some(attach) = t.take_attach() {
@@ -207,11 +266,16 @@ impl Session {
             opts.env.insert("TERM".into(), "xterm-256color".into());
             opts.env.insert("COLORTERM".into(), "truecolor".into());
         }
+        let completion = signal.map(|(source, name)| {
+            opts.env.insert("VP_COMPLETION".into(), name);
+            source
+        });
         let size = Size::new(cols, rows);
         let pty = tty::new(&opts, size.0, 0).map_err(|e| format!("{shell}: {e}"))?;
         let pid = pty.child_watcher().pid().map(|id| id.get());
         let events = Arc::new(Events {
             wake,
+            ssh_loss: AtomicBool::new(false),
             output_revision: AtomicU64::new(0),
             done: AtomicBool::new(false),
             tx: OnceLock::new(),
@@ -229,6 +293,8 @@ impl Session {
         let _ = events.tx.set(tx.clone());
         let worker = Some(io.spawn());
         Ok(Self {
+            completion,
+            prefix: Default::default(),
             term,
             events,
             tx,
@@ -239,12 +305,48 @@ impl Session {
             remote,
         })
     }
+    pub fn take_completion(&self) -> i32 {
+        if self.exited() || self.remote.is_some() {
+            return 0;
+        }
+        self.completion.as_ref().map_or(0, Completion::take)
+    }
+    pub fn fix_layout(&self) -> bool {
+        if self.exited() || self.remote.is_some() {
+            return false;
+        }
+        let term = self.term.lock();
+        if term.selection.is_some()
+            || term.grid().display_offset() != 0
+            || term.mode().contains(TermMode::ALT_SCREEN)
+            || !self.completion.as_ref().is_some_and(Completion::arm_fix)
+        {
+            return false;
+        }
+        self.send_editor_key()
+    }
+    fn send_editor_key(&self) -> bool {
+        // Private Ctrl+Shift+F12 binding. Neither text nor a line terminator.
+        self.tx
+            .send(Msg::Input(b"\x1b[24;6~".to_vec().into()))
+            .is_ok()
+    }
     pub fn input(&mut self, data: &[u8]) {
         if data.is_empty() || self.exited() {
             return;
         }
         let mut t = self.term.lock();
-        self.submitted |= data.contains(&b'\r') || data.contains(&b'\n');
+        let submit = data.contains(&b'\r') || data.contains(&b'\n');
+        if let Some(hook) = &self.completion {
+            self.prefix.before_input(hook, data);
+        }
+        self.submitted |= submit;
+        if submit || data.contains(&3) {
+            self.prefix = Default::default();
+            if let Some(hook) = &self.completion {
+                hook.submitted();
+            }
+        }
         let changed = t.selection.take().is_some() || t.grid().display_offset() != 0;
         if t.grid().display_offset() != 0 {
             t.scroll_display(Scroll::Bottom);
@@ -266,6 +368,7 @@ impl Session {
             text.replace("\r\n", "\r").replace('\n', "\r")
         };
         self.input(data.as_bytes());
+        self.prefix = Default::default();
     }
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let size = Size::new(cols, rows);
@@ -274,7 +377,31 @@ impl Session {
             return;
         }
         *self.events.size.lock().unwrap() = size.0;
+        // On a fresh CMD screen ConPTY repaints from the top after a split.
+        // Bottom-anchored reflow can push the same rows into history first.
+        let top_anchored = size.columns() < t.columns()
+            && size.screen_lines() == t.screen_lines()
+            && self.remote.is_none()
+            && self.cmd()
+            && !t.mode().contains(TermMode::ALT_SCREEN)
+            && t.history_size() == 0;
         t.resize(size);
+        if top_anchored && t.history_size() != 0 {
+            // Trade only unused rows below the cursor for the newly wrapped
+            // rows. Never discard output, deduplicate text or resize the PTY twice.
+            let grid = t.grid_mut();
+            let height = grid.screen_lines();
+            let cursor = grid.cursor.point.line.0.max(grid.saved_cursor.point.line.0);
+            let spare = (cursor + 1..height as i32)
+                .rev()
+                .take(grid.history_size())
+                .take_while(|&y| grid[Line(y)].is_clear())
+                .count();
+            if spare > 0 {
+                grid.resize(true, height - spare, size.columns());
+                grid.resize(true, height, size.columns());
+            }
+        }
         let _ = self.tx.send(Msg::Resize(size.0));
         drop(t);
         (self.events.wake)();
@@ -807,6 +934,296 @@ mod tests {
     use super::*;
     use alacritty_terminal::{event::VoidListener, vte::ansi::Processor};
 
+    #[track_caller]
+    fn wait_until(seconds: u64, check: impl Fn() -> bool) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+        while !check() {
+            assert!(
+                std::time::Instant::now() < until,
+                "ConPTY fixture timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    }
+
+    fn fixture_visible(tab: &crate::Tab, marker: &str) -> bool {
+        tab.pty.snapshot().chunks(160).any(|row| {
+            row.iter()
+                .filter_map(|c| char::from_u32(c.ch))
+                .collect::<String>()
+                .starts_with(marker)
+        })
+    }
+
+    fn powershell_fixtures() -> [crate::Tab; 2] {
+        [
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+            PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join(r"PowerShell\7\pwsh.exe"),
+        ]
+        .map(|exe| crate::Tab {
+            pty: Session::new(exe.to_str().unwrap(), 160, 30, || {}).unwrap(),
+            view: vec![],
+            copy: vec![],
+        })
+        .map(|tab| {
+            wait_until(12, || fixture_visible(&tab, "VP_READY"));
+            tab
+        })
+    }
+
+    #[test]
+    #[ignore = "isolated Windows ConPTY, both local PowerShell editions"]
+    fn suggest_conpty() {
+        use super::suggest::*;
+        let mut tabs = powershell_fixtures();
+        assert!(!vp_suggest_enabled());
+        vp_suggest_enable(true);
+        for tab in &mut tabs {
+            let visible = |tab: &crate::Tab, text: &str| {
+                tab.pty.snapshot().chunks(160).any(|row| {
+                    row.iter()
+                        .filter_map(|c| char::from_u32(c.ch))
+                        .collect::<String>()
+                        .contains(text)
+                })
+            };
+            wait_until(5, || tab.pty.completion.as_ref().unwrap().editing());
+            for c in b"docker compose " {
+                tab.pty.input(&[*c]);
+                vp_suggest_typed(tab, u32::from(*c));
+            }
+            wait_until(5, || visible(tab, "> docker compose "));
+            wait_until(3, || vp_suggest_count(tab) >= 5);
+            assert!(vp_suggest_accept(tab, 0));
+            assert!(!vp_suggest_accept(tab, 0));
+            wait_until(4, || visible(tab, "> docker compose logs"));
+            tab.pty.input(b"#end");
+            wait_until(4, || visible(tab, "> docker compose logs#end"));
+            // A suffix after an edit or dismissal is not a new command.
+            vp_suggest_reset(tab);
+            for &b in b"git s" {
+                tab.pty.input(&[b]);
+                vp_suggest_typed(tab, u32::from(b));
+            }
+            wait_until(4, || visible(tab, "logs#endgit s"));
+            assert_eq!(vp_suggest_count(tab), 0, "suffix after editor reset");
+            assert!(!vp_suggest_accept(tab, 0));
+            tab.pty.input(b"\x03");
+            assert_eq!(vp_suggest_count(tab), 0);
+            // ETX does not guarantee a new reader. Clear the synthetic line,
+            // prove only a comment is pending and explicitly request a prompt.
+            tab.pty.input(b"\x1b");
+            wait_until(4, || !visible(tab, "logs#endgit s"));
+            tab.pty.input(b"#VP_NEXT");
+            wait_until(4, || visible(tab, "> #VP_NEXT"));
+            tab.pty.input(b"\r");
+            wait_until(5, || tab.pty.completion.as_ref().unwrap().editing());
+            for &b in b"git s" {
+                tab.pty.input(&[b]);
+                vp_suggest_typed(tab, u32::from(b));
+            }
+            wait_until(4, || vp_suggest_count(tab) >= 2);
+            assert!(vp_suggest_accept(tab, 1));
+            wait_until(4, || visible(tab, "> git show"));
+        }
+        vp_suggest_enable(false);
+    }
+
+    #[test]
+    #[ignore = "isolated Windows ConPTY, both PowerShell editions"]
+    fn fix_layout_conpty() {
+        let mut tabs = powershell_fixtures();
+        for tab in &mut tabs {
+            let visible = |tab: &crate::Tab, text: &str| {
+                tab.pty.snapshot().chunks(160).any(|row| {
+                    row.iter()
+                        .filter_map(|c| char::from_u32(c.ch))
+                        .collect::<String>()
+                        .contains(text)
+                })
+            };
+            tab.pty.input("'VP_FIXED:вщслук зы'".as_bytes());
+            wait_until(5, || visible(tab, "'VP_FIXED:вщслук зы'"));
+            // An unarmed terminal sequence must not act as the UI shortcut.
+            tab.pty.input(b"\x1b[24;6~#");
+            wait_until(4, || visible(tab, "'#"));
+            assert!(visible(tab, "'VP_FIXED:вщслук зы'#"));
+            tab.pty.select(0, 0, false);
+            assert!(!crate::vp_fix_layout(tab));
+            tab.pty.clear_selection();
+            assert!(crate::vp_fix_layout(tab));
+            wait_until(4, || visible(tab, "'VP_FIXED:docker ps'"));
+            assert!(!fixture_visible(tab, "VP_FIXED:"));
+            tab.pty.input(b"\r");
+            assert!(!crate::vp_fix_layout(tab));
+            wait_until(4, || fixture_visible(tab, "VP_FIXED:docker ps"));
+            tab.pty.input("'VP_MIX:docker дщпы api'\x1b[D".as_bytes());
+            wait_until(5, || visible(tab, "'VP_MIX:docker дщпы api'"));
+            assert!(crate::vp_fix_layout(tab));
+            wait_until(5, || visible(tab, "'VP_MIX:docker logs api'"));
+            tab.pty.input(b"!\r");
+            wait_until(4, || fixture_visible(tab, "VP_MIX:docker logs api!"));
+            tab.pty
+                .input(b"$s = Read-Host -Prompt VP_READ -AsSecureString; 'VP_LEN:' + $s.Length\r");
+            wait_until(4, || fixture_visible(tab, "VP_READ:"));
+            // The console flushes queued keys when enabling secure input.
+            // Require a masked echo before exercising the negative path.
+            std::thread::sleep(std::time::Duration::from_millis(450));
+            tab.pty.input(b"abc");
+            wait_until(4, || visible(tab, "***"));
+            assert!(!crate::vp_fix_layout(tab));
+            tab.pty.input(b"\r");
+            wait_until(5, || fixture_visible(tab, "VP_LEN:3"));
+            // Use an explicit editing action, not the console's SUB/EOF byte.
+            tab.pty
+                .input(b"Set-PSReadLineKeyHandler -Key F9 -Function Undo; 'VP_BOUND'\r");
+            wait_until(4, || fixture_visible(tab, "VP_BOUND"));
+            tab.pty.input("'VP_UNDO:пше ыефегы'".as_bytes());
+            wait_until(4, || visible(tab, "'VP_UNDO:пше ыефегы'"));
+            assert!(crate::vp_fix_layout(tab));
+            wait_until(4, || visible(tab, "'VP_UNDO:git status'"));
+            tab.pty.input(b"\x1b[20~");
+            wait_until(4, || visible(tab, "'VP_UNDO:пше ыефегы'"));
+            assert!(!fixture_visible(tab, "VP_UNDO:"));
+            // A shell-local rebind must never turn the internal chord into Enter.
+            tab.pty.input(b"\r");
+            wait_until(4, || fixture_visible(tab, "VP_UNDO:пше ыефегы"));
+            tab.pty.input(b"Set-PSReadLineKeyHandler -Chord Ctrl+Shift+F12 -Function AcceptLine; 'VP_REBIND'\r");
+            wait_until(5, || fixture_visible(tab, "VP_REBIND"));
+            tab.pty.input(b"'VP_INERT'");
+            wait_until(5, || visible(tab, "'VP_INERT'"));
+            assert!(!crate::vp_fix_layout(tab));
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated Windows ConPTY, both PowerShell editions, real 10s threshold"]
+    fn completion_conpty() {
+        let mut tabs = powershell_fixtures();
+        for tab in &mut tabs {
+            assert_eq!(crate::take_completion(tab), 0);
+            tab.pty
+                .input(b"$Host.UI.RawUI.WindowTitle = 'VP_COMPLETION:1'; 'VP_SHORT'\r");
+            tab.pty.input(
+                b"if (!$env:VP_COMPLETION -and (prompt) -eq (& $global:__vpCompletion.Prompt)) \
+                  { 'VP_ORIGINAL' }; Start-Sleep -Milliseconds 10200; 'VP_DONE'\r",
+            );
+        }
+        for tab in &tabs {
+            wait_until(4, || fixture_visible(tab, "VP_ORIGINAL"));
+            assert!(fixture_visible(tab, "VP_SHORT"));
+            assert_eq!(crate::take_completion(tab), 0);
+        }
+        for tab in &mut tabs {
+            wait_until(18, || fixture_visible(tab, "VP_DONE"));
+            tab.pty.select(0, 0, false);
+            let before = tab.pty.selected().unwrap();
+            wait_until(3, || crate::take_completion(tab) == 1);
+            assert_eq!(tab.pty.selected().as_ref(), Some(&before));
+            // Prompt redraws must not publish the same history entry again.
+            tab.pty
+                .input(b"$null = prompt; $null = prompt; 'VP_REDRAW'\r");
+            wait_until(4, || fixture_visible(tab, "VP_REDRAW"));
+            assert_eq!(crate::take_completion(tab), 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated Windows ConPTY, real native failure and terminating error"]
+    fn completion_error() {
+        let mut tabs = powershell_fixtures();
+        for tab in &mut tabs {
+            tab.pty
+                .input(b"Start-Sleep -Milliseconds 10200; & $env:ComSpec /d /c exit 17\r");
+        }
+        for tab in &mut tabs {
+            wait_until(17, || crate::take_completion(tab) == 2);
+            assert_eq!(crate::take_completion(tab), 0);
+            tab.pty.input(
+                b"if ($LASTEXITCODE -eq 17) { 'VP_CODE' }; \
+                  Start-Sleep -Milliseconds 10200; throw 'fixture'\r",
+            );
+        }
+        for tab in &tabs {
+            wait_until(4, || fixture_visible(tab, "VP_CODE"));
+            wait_until(17, || crate::take_completion(tab) == 2);
+            assert_eq!(crate::take_completion(tab), 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated Windows ConPTY, nonterminating PowerShell error"]
+    fn completion_write_error() {
+        let mut tabs = powershell_fixtures();
+        for tab in &mut tabs {
+            tab.pty
+                .input(b"Start-Sleep -Seconds 11; Write-Error vp-private-error\r");
+        }
+        for tab in &mut tabs {
+            wait_until(18, || crate::take_completion(tab) == 2);
+            assert_eq!(crate::take_completion(tab), 0);
+            // The typed command and the PowerShell diagnostic both remain visible.
+            wait_until(4, || {
+                tab.pty
+                    .snapshot()
+                    .chunks(160)
+                    .filter(|row| {
+                        row.iter()
+                            .filter_map(|c| char::from_u32(c.ch))
+                            .collect::<String>()
+                            .contains("vp-private-error")
+                    })
+                    .count()
+                    >= 2
+            });
+            tab.pty.input(b"if (!$?) { 'VP_FALSE' }\r");
+            wait_until(4, || fixture_visible(tab, "VP_FALSE"));
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated Windows ConPTY, synthetic disconnect exit code; no network"]
+    fn completion_disconnect() {
+        let mut tabs = powershell_fixtures();
+        for tab in &mut tabs {
+            tab.pty
+                .input(b"Start-Sleep -Milliseconds 10200; & $env:ComSpec /d /c exit 255\r");
+            tab.pty
+                .input(b"if ($LASTEXITCODE -eq 255) { 'VP_DISCONNECT' }\r");
+        }
+        for tab in &tabs {
+            wait_until(18, || fixture_visible(tab, "VP_DISCONNECT"));
+            assert_eq!(crate::take_completion(tab), 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated Windows ConPTY, launcher must not pass down ignore-Ctrl+C"]
+    fn completion_stopped() {
+        let mut tabs = powershell_fixtures();
+        for tab in &mut tabs {
+            tab.pty.input(b"'VP_STARTED'; Start-Sleep -Seconds 40\r");
+        }
+        for tab in &tabs {
+            wait_until(4, || fixture_visible(tab, "VP_STARTED"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10300));
+        for tab in &mut tabs {
+            assert_eq!(crate::take_completion(tab), 0);
+            tab.pty.input(b"\x03");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        for tab in &mut tabs {
+            tab.pty
+                .input(b"'VP_' + (Get-History -Count 1).ExecutionStatus\r");
+        }
+        for tab in &tabs {
+            wait_until(5, || fixture_visible(tab, "VP_Stopped"));
+            assert_eq!(crate::take_completion(tab), 0);
+        }
+    }
+
     #[test]
     fn reused_pid_does_not_make_an_idle_shell_busy() {
         assert!(!possible_child(Some(200), Some(100)));
@@ -822,10 +1239,53 @@ mod tests {
     }
 
     #[test]
+    fn cmd_split_preserves_repeated_output() {
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+        let mut tab = Session::new(&cmd.to_string_lossy(), 120, 25, || {}).unwrap();
+        let marker = "INFO vpRepeat";
+        let rows = |tab: &Session| {
+            let t = tab.term.lock();
+            (t.grid().topmost_line().0..=t.grid().bottommost_line().0)
+                .filter(|&y| {
+                    marker
+                        .chars()
+                        .enumerate()
+                        .all(|(i, ch)| t.grid()[Line(y)][Column(i)].c == ch)
+                })
+                .collect::<Vec<_>>()
+        };
+        tab.input(format!("prompt {}$G\r", "P".repeat(56)).as_bytes());
+        tab.input(b"cls & echo INFO vpRepeat& echo INFO vpRepeat& echo ERROR vpEnd\r");
+        wait_until(6, || {
+            rows(&tab) == [0, 1] && tab.term.lock().grid().cursor.point.column.0 == 57
+        });
+        let prompt_row = tab.term.lock().grid().cursor.point.line.0;
+        for width in [50, 120, 25, 120] {
+            let revision = tab.events.output_revision.load(Ordering::Relaxed);
+            tab.resize(width, 25);
+            wait_until(6, || {
+                let t = tab.term.lock();
+                tab.events.output_revision.load(Ordering::Relaxed) != revision
+                    && t.grid()[Line(2)][Column(0)].c == 'E'
+                    && t.grid().cursor.point.column.0 == 57 % width
+                    && t.grid().cursor.point.line.0 == prompt_row + (57 / width) as i32
+            });
+            assert_eq!(
+                rows(&tab),
+                [0, 1],
+                "resize must not add a copy to scrollback"
+            );
+        }
+    }
+
+    #[test]
     fn cmd_idle_and_pause() {
         let cmd = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
             .join(r"System32\cmd.exe");
         let mut tab = Session::new(&cmd.to_string_lossy(), 120, 25, || {}).unwrap();
+        assert!(tab.completion.is_none());
+        assert!(!tab.fix_layout());
+        assert_eq!(tab.take_completion(), 0);
         let wait = |check: &dyn Fn() -> bool| {
             for _ in 0..100 {
                 std::thread::sleep(std::time::Duration::from_millis(40));

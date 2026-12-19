@@ -7,15 +7,24 @@ fn main() {
         "sessions_api.h",
         "sessions_ui.inl",
         "search_ui.inl",
+        "completion_ui.inl",
+        "commands.h",
+        "commands_target.inl",
+        "commands_ui.inl",
+        "suggest_ui.inl",
+        "../linux/desktop/suggestions.tsv",
         "keys.h",
         "file_drop.h",
         "file_paths.h",
         "manual_child.h",
         "ssh_client.h",
         "window_state.h",
+        "retry.h",
+        "retry_ui.inl",
         "upload.cpp",
         "upload_ui.cpp",
         "files_ui.cpp",
+        "explorer_target.h",
         "edit_engine.inl",
         "edit_text.h",
         "edit_ui.inl",
@@ -25,6 +34,8 @@ fn main() {
         "../shared/queue.h",
         "remote_engine.inl",
         "ssh_ui.cpp",
+        "ssh_import.h",
+        "ssh_import_ui.inl",
         "credentials.cpp",
         "jade.ico",
         "app.rc",
@@ -52,7 +63,7 @@ fn main() {
     println!("cargo:rustc-link-arg={out}");
     for lib in [
         "user32", "dwrite", "d2d1", "gdi32", "dwmapi", "shell32", "credui", "advapi32", "comdlg32",
-        "comctl32", "uxtheme", "ole32", "uuid", "crypt32", "version",
+        "comctl32", "uxtheme", "ole32", "oleaut32", "uuid", "crypt32", "version",
     ] {
         println!("cargo:rustc-link-lib={lib}");
     }

@@ -1,5 +1,46 @@
 use super::*;
 
+#[test]
+fn retry_only_plain_managed_key_session() {
+    let mut t = Target::parse("demo@127.0.0.1:2222", 0, "").unwrap();
+    for auth in [0, 1, 3] {
+        t.auth = auth;
+        assert!(!t.retry_allowed());
+    }
+    t.auth = 2;
+    assert!(!t.retry_allowed());
+    t.key = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    t.attach_once = Some("never replay".to_owned());
+    assert!(!t.retry_allowed());
+    t.attach_once = None;
+    t.manual_options.push("-v".into());
+    assert!(!t.retry_allowed());
+    t.manual_options.clear();
+    assert!(t.retry_allowed());
+    let original = t.arguments();
+    let mut args = original.clone();
+    t.restrict_retry(&mut args).unwrap();
+    for rule in [
+        "BatchMode=yes",
+        "StrictHostKeyChecking=yes",
+        "ConnectionAttempts=1",
+        "PreferredAuthentications=publickey",
+        "IdentityAgent=none",
+        "IdentitiesOnly=yes",
+        "PermitLocalCommand=no",
+        "PasswordAuthentication=no",
+        "KbdInteractiveAuthentication=no",
+    ] {
+        assert!(args.iter().any(|a| a == rule), "missing {rule}");
+    }
+    assert!(!args.iter().any(|a| a == "StrictHostKeyChecking=ask"));
+    assert_eq!(args.last().unwrap(), "127.0.0.1");
+    assert_eq!(t.arguments(), original);
+}
+
 // Optional fixture run; requires a disposable, pre-pinned loopback server.
 #[test]
 #[ignore = "requires isolated loopback fixture"]

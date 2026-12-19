@@ -1,0 +1,84 @@
+docker compose logs	Журнал
+docker compose ps	Контейнеры
+docker compose up -d	Запуск в фоне
+docker compose config	Конфигурация
+docker compose top	Процессы
+docker compose logs --tail	Последние строки
+docker compose logs --follow	Следить за журналом
+docker compose build	Собрать образы
+docker compose version	Версия Compose
+docker ps	Контейнеры
+docker ps --all	Все контейнеры
+docker ps --quiet	Только ID
+docker ps --size	Размеры
+docker ps --filter	Условие
+docker logs --tail	Последние строки
+docker logs --follow	Следить за журналом
+docker images	Образы
+docker inspect	Свойства
+docker stats	Нагрузка
+docker network ls	Сети
+docker volume ls	Тома
+docker system df	Занятое место
+git status	Состояние
+git show	Детали коммита
+git stash list	Отложенные правки
+git switch	Сменить ветку
+git log --oneline	Краткая история
+git log --graph --oneline	Граф коммитов
+git log --stat	Статистика изменений
+git status --short	Краткий статус
+git diff	Изменения
+git diff --stat	Сводка
+git diff --cached	В индексе
+git branch --show-current	Текущая ветка
+git branch --all	Все ветки
+git remote -v	Адреса репозиториев
+git fetch --all	Обновить ссылки
+git tag --list	Метки
+git rev-parse --show-toplevel	Корень проекта
+ssh -p	Порт
+ssh -i	Файл ключа
+ssh -V	Версия клиента
+ssh -v	Подробный вывод
+scp -P	Порт
+scp -r	Копировать каталог
+sftp -P	Порт
+python -m venv	Создать окружение
+python -m pip list	Список пакетов
+python -m unittest	Запустить тесты
+python --version	Версия Python
+python3 -m venv	Создать окружение
+python3 -m pip list	Список пакетов
+python3 --version	Версия Python
+npm run	Сценарии проекта
+npm list	Зависимости
+npm --version	Версия npm
+kubectl get pods	Поды
+kubectl get services	Сервисы
+kubectl get nodes	Узлы
+kubectl config current-context	Активный контекст
+kubectl logs	Журнал
+curl --head	Только заголовки
+curl --version	Версия curl
+systemctl status	Состояние службы
+systemctl list-units	Юниты
+systemctl --failed	Сбои
+journalctl -u	Журнал службы
+journalctl -f	Следить за журналом
+journalctl -b	Текущая загрузка
+ip addr	Адреса
+ip route	Маршруты
+ls -la	Все файлы
+df -h	Место на дисках
+du -sh	Размер каталога
+Get-ChildItem	Файлы и папки
+Get-Content	Содержимое файла
+Get-Command	Найти команду
+Get-Process	Процессы
+Get-Service	Службы
+Get-Location	Текущий каталог
+Get-Help	Справка
+Set-Location	Сменить каталог
+Test-Path	Проверить путь
+Select-String	Найти текст

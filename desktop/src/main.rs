@@ -3,6 +3,7 @@
 mod palette;
 mod session;
 mod ssh;
+mod ssh_import;
 use session::{Cell, Session};
 use std::{path::PathBuf, ptr, slice};
 struct Tab {
@@ -101,8 +102,20 @@ extern "C" fn duplicate_tab(source: &Tab, x: i32, y: i32) -> *mut Tab {
     make_tab(source.pty.duplicate(x as usize, y as usize, notify))
 }
 #[no_mangle]
+extern "C" fn vp_ssh_loss(source: &Tab) -> bool {
+    source.pty.retry_candidate()
+}
+#[no_mangle]
+extern "C" fn vp_ssh_retry(source: &Tab, x: i32, y: i32) -> *mut Tab {
+    make_tab(source.pty.retry(x as usize, y as usize, notify))
+}
+#[no_mangle]
 extern "C" fn tab_busy(source: &Tab) -> bool {
     source.pty.busy()
+}
+#[no_mangle]
+extern "C" fn take_completion(p: &Tab) -> i32 {
+    p.pty.take_completion()
 }
 fn make_tab(result: Result<Session, String>) -> *mut Tab {
     match result {
@@ -117,6 +130,14 @@ fn make_tab(result: Result<Session, String>) -> *mut Tab {
 #[no_mangle]
 unsafe extern "C" fn close_tab(p: *mut Tab) {
     drop(Box::from_raw(p))
+}
+#[no_mangle]
+extern "C" fn vp_fix_layout(p: &Tab) -> bool {
+    p.pty.fix_layout()
+}
+#[no_mangle]
+extern "C" fn vp_command_pid(p: &Tab) -> u32 {
+    p.pty.live_pid().unwrap_or_default()
 }
 #[no_mangle]
 extern "C" fn stopped(p: &Tab) -> bool {

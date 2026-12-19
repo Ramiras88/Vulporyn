@@ -34,6 +34,96 @@ class DesktopLogic(unittest.TestCase):
                 desktop.assert_not_called()
                 return output.call_args.args
 
+    def test_non_keyboard_insertions_invalidate_suggestions(self):
+        from vp_commands_ui import CommandPalette
+
+        pane = self.ui.Pane.__new__(self.ui.Pane)
+        pane.term, pane.suggest, pane.app = Mock(), Mock(), Mock()
+        pane.ready = lambda: True
+        pane.socket = None
+        pane.command_target = lambda: 'local'
+        palette = CommandPalette.__new__(CommandPalette)
+        palette.app = pane.app
+        pane.app.commands = palette
+        palette.index, palette.held, palette.editing, palette.origin = 0, set(), False, pane
+        palette.insert, palette.preview, palette.close = Mock(), Mock(), Mock()
+        palette.update = palette.preview.get_text = lambda *_: 'git'
+        palette.target = 'local'
+        palette.send()
+        pane.term.feed_child.assert_called_once_with(b'git')
+        pane.suggest.reset.assert_called_once_with()
+        pane.suggest.reset.reset_mock()
+        pane.app.ws.page = pane.app.ws.owner.return_value
+        pane.app.ws.focus = pane
+        with patch.object(self.files, 'blocked', return_value=False), \
+             patch.object(self.files, 'drop_path_text', return_value='path'), \
+             patch.object(self.files, 'location', return_value='local'), \
+             patch.object(self.files, 'alert', return_value=True):
+            self.files.insert_paths(pane, ['path'])
+        pane.term.paste_text.assert_called_once_with('path')
+        pane.suggest.reset.assert_called_once_with()
+
+    def test_suggestion_pointer_only_intercepts_rows(self):
+        pane = self.ui.Pane.__new__(self.ui.Pane)
+        pane.app, pane.suggest, term = Mock(), Mock(), Mock()
+        term.get_input_enabled.return_value = True
+        event = SimpleNamespace(button=1, state=0, type=self.adapter.Gdk.EventType.BUTTON_PRESS,
+                                direction=self.adapter.Gdk.ScrollDirection.DOWN)
+        pane.suggest.hit.return_value = 2
+        self.assertTrue(pane.scroll(term, event))
+        pane.suggest.move.assert_called_once_with(1)
+        self.assertTrue(pane.clicked(term, event))
+        pane.suggest.accept.assert_called_once_with()
+        self.assertEqual(pane.suggest.index, 2)
+        pane.suggest.hit.return_value = None
+        self.assertFalse(pane.clicked(term, event))
+        self.assertFalse(pane.scroll(term, event))
+        pane.suggest.accept.assert_called_once_with()
+
+    def test_fix_disarms_before_vte_forwards_accept_line(self):
+        pane = self.ui.Pane.__new__(self.ui.Pane)
+        pane.events = self.ui.CommandEvents()
+        pane.event_fd, pane.ended = 11, False
+        term = Mock()
+        term.get_input_enabled.return_value = True
+        for key, state, remains in (('a', 0, True), ('Return', 0, False),
+                                    ('KP_Enter', 0, False), ('j', 4, False), ('m', 4, False)):
+            pane.events.feed(b'R\n')
+            event = SimpleNamespace(keyval=ord(key[0]), state=state)
+            self.adapter.Gdk.keyval_name.return_value = key
+            self.assertFalse(pane.terminal_key(term, event))
+            self.assertEqual(pane.events.editing, remains, key)
+        pane.events.feed(b'R\n')
+        term.get_input_enabled.return_value = False
+        self.adapter.Gdk.keyval_name.return_value = 'Return'
+        self.assertTrue(pane.terminal_key(term, SimpleNamespace(keyval=13, state=0, is_modifier=True)))
+        self.assertTrue(pane.events.editing, 'blocked Return cannot accept the line')
+
+    def test_terminal_shortcut_hint_after_recording(self):
+        from vp_shortcuts import KeyEditor
+
+        for cmd, key, ctrl, shift, warn in (
+            ('new', 'x', True, False, True), ('new', 'F1', False, False, True),
+            ('new', 'F12', False, False, True), ('new', 'F8', False, True, False),
+            ('new', 'z', True, True, False), ('selection', 'F8', False, False, False),
+            ('profile_edit', 'F8', False, False, False), ('profile_new', 'x', True, False, False),
+        ):
+            with self.subTest(cmd=cmd, key=key, shift=shift):
+                editor = KeyEditor.__new__(KeyEditor)
+                editor.recording, editor.record_index = True, 0
+                editor.rows = Mock()
+                editor.rows.get_row_at_index.return_value.cmd = cmd
+                editor.keys = self.ui.Shortcuts(None)
+                editor.keys._commit = Mock()
+                editor.present, editor.message, editor.app = Mock(), Mock(), Mock()
+                self.assertTrue(editor.keyboard(None, key, ctrl, shift, False))
+                value = editor.keys._commit.call_args.args[0][cmd]
+                message = editor.message.call_args.args[0]
+                self.assertEqual('терминал' in message, warn)
+                if warn:
+                    self.assertIn(value, message)
+                    self.assertIn('Vulporyn', message)
+
     def test_stack_automatic_focus_does_not_change_requested_split(self):
         chosen = SimpleNamespace(panel=None, term=Mock())
         other = SimpleNamespace(panel=None, term=Mock())
@@ -54,6 +144,66 @@ class DesktopLogic(unittest.TestCase):
         app.activate()
         chosen.term.grab_focus.assert_called_once()
         self.assertIs(page.current, chosen)
+
+    def test_return_in_search_cannot_repeat_onto_insert(self):
+        from vp_commands_ui import CommandPalette
+
+        palette = CommandPalette.__new__(CommandPalette)
+        palette.app = Mock()
+        palette.app.commands = palette
+        palette.layer, palette.insert, palette.query = Mock(), Mock(), Mock()
+        palette.armed, palette.fields, palette.held = None, {}, set()
+        palette.index, palette.editing = 0, False
+        palette.update = Mock(return_value='')
+        event = SimpleNamespace(hardware_keycode=36, state=0)
+        with patch.object(self.adapter.Gtk, 'Entry', type(palette.query)):
+            self.assertTrue(palette.keyboard(palette.query, event, 'Return'))
+            palette.send()
+            self.assertTrue(palette.keyboard(palette.insert, event, 'Return'))
+            palette.release(palette.app.window, event)
+            palette.update.assert_not_called()
+            self.assertIsNone(palette.armed)
+            self.assertFalse(palette.held)
+
+    def test_command_target_tracks_manual_master_and_lock(self):
+        p = self.ui.Pane.__new__(self.ui.Pane)
+        p.app = SimpleNamespace(ws=self.ui.Workspace(), closed=False)
+        page = p.app.ws.add(p)
+        p.pid, p.live, p.ended, p.mux, p.endpoint = 123, True, False, None, None
+        p.term = Mock()
+        p.term.get_pty.return_value.get_fd.return_value = 7
+        p.foreground = Mock(return_value=(None, None))
+        with patch.object(os, 'tcgetpgrp', create=True, return_value=123) as fg, \
+                patch('vp_sessions.identity', return_value=(1, 2, 3)) as identity:
+            local = p.command_target()
+            self.assertTrue(local)
+            fg.return_value = 456
+            p.foreground.return_value = (False, None)
+            self.assertIsNone(p.command_target())
+            p.foreground.return_value = ('socket', 'alias')
+            master = p.command_target()
+            self.assertTrue(master)
+            self.assertNotEqual(local, master)
+            owner = SimpleNamespace(foreground=p.foreground)
+            locked = p.app.ws.add(owner)
+            p.app.ws.page = page
+            locked.locked = True
+            self.assertIsNone(p.command_target())
+            locked.locked = False
+            identity.return_value = (1, 2, 4)
+            self.assertNotEqual(master, p.command_target())
+            identity.side_effect = OSError
+            self.assertIsNone(p.command_target())
+            fg.return_value, p.foreground.return_value = 123, (None, None)
+            page.locked = True
+            self.assertIsNone(p.command_target())
+            page.locked = False
+            p.app.ws.lock_epoch += 1
+            self.assertNotEqual(local, p.command_target())
+            page.current = object()
+            self.assertIsNone(p.command_target())
+            page.current, p.ended = p, True
+            self.assertIsNone(p.command_target())
 
     def test_returning_tab_borrows_without_unlink_or_replay(self):
         p = self.ui.Pane.__new__(self.ui.Pane)
@@ -78,7 +228,8 @@ class DesktopLogic(unittest.TestCase):
 
     def test_check_requires_deferred_imports(self):
         for name in ("vp_manager", "vp_shortcuts", "vp_paths", "vp_sftp", "vp_workspaces", "vp_spaces_ui",
-                     "vp_sessions", "vp_sessions_ui", "vp_logs"):
+                     "vp_sessions", "vp_sessions_ui", "vp_logs", "vp_commands", "vp_commands_ui",
+                     "vp_import", "vp_import_ui", "vp_suggest", "vp_retry"):
             with self.subTest(name=name), patch.dict(sys.modules, {name: None}):
                 with self.assertRaisesRegex(SystemExit, name):
                     self.check()
@@ -89,9 +240,10 @@ class DesktopLogic(unittest.TestCase):
     def test_check_rejects_missing_or_empty_resources(self):
         with tempfile.TemporaryDirectory() as home:
             root = Path(home)
-            for name in ("jade.css", "jade.png"):
-                other = "jade.png" if name == "jade.css" else "jade.css"
-                (root / other).write_bytes((self.ui.HERE / other).read_bytes())
+            resources = ("jade.css", "jade.png", "suggestions.tsv")
+            for name in resources:
+                for other in resources:
+                    (root / other).write_bytes((self.ui.HERE / other).read_bytes())
                 item = root / name
                 item.unlink(missing_ok=True)
                 with self.subTest(name=name), patch.object(self.ui, "HERE", root):
@@ -104,6 +256,7 @@ class DesktopLogic(unittest.TestCase):
     def test_check_loads_theme_and_icon_without_ssh_or_profiles(self):
         with patch.object(self.ui, "profile_file", side_effect=AssertionError):
             output = self.check()
+        self.assertIn("0.0.56", output)
         self.assertIn("VTE", output)
         self.assertIs(output[output.index("SSH") + 1], False)
         css = self.adapter.Gtk.CssProvider.return_value
@@ -446,7 +599,7 @@ class Sessions(unittest.TestCase):
 
         gtk = SimpleNamespace(Orientation=SimpleNamespace(VERTICAL=1))
         adapter = SimpleNamespace(
-            Gtk=gtk, Pango=None, alert=None, label=None, pack=None, style=None
+            Gtk=gtk, GLib=None, Pango=None, alert=None, label=None, pack=None, style=None
         )
         with patch.dict("sys.modules", vp_gtk=adapter):
             manager = runpy.run_path(str(Path(__file__).with_name("vp_manager.py")))

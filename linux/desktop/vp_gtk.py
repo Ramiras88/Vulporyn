@@ -25,6 +25,7 @@ __all__ = [
     "init_style",
     "label",
     "pack",
+    "shortcut_key",
     "style",
     "terminal",
 ]
@@ -33,6 +34,33 @@ ROOT = Path(__file__).resolve().parent
 CTRL = Gdk.ModifierType.CONTROL_MASK
 SHIFT = Gdk.ModifierType.SHIFT_MASK
 ALT = Gdk.ModifierType.MOD1_MASK
+
+# Only keys supported by the shortcut editor. The Russian full stop is on
+# the US slash key, not a second alias for the US period (Ю).
+_RU_KEYS = dict(zip("йцукенгшщзфывапролдячсмитьбю.", "qwertyuiopasdfghjklzxcvbnm,./"))
+
+
+def shortcut_key(window, event):
+    """Resolve a shortcut name without changing text input or switching groups."""
+    if event.state & (Gdk.ModifierType.SUPER_MASK | Gdk.ModifierType.MOD4_MASK
+                      | Gdk.ModifierType.MOD5_MASK):
+        return None
+    name = Gdk.keyval_name(event.keyval) or ""
+    if not event.hardware_keycode or not event.state & (CTRL | ALT):
+        return name
+    keymap = Gdk.Keymap.get_for_display(window.get_display())
+    base = keymap.translate_keyboard_state(event.hardware_keycode, Gdk.ModifierType(0), 0)
+    if not base[0]:
+        return name
+    # Keep the existing primary layout (e.g. AZERTY / QWERTZ) unless it is
+    # Russian. Check distinctive unshifted symbols, not numeric X11 keycodes.
+    char = chr(Gdk.keyval_to_unicode(base[1]))
+    if char in _RU_KEYS and all(
+        any(k.group == 0 and k.level == 0 for k in keymap.get_entries_for_keyval(symbol)[1] or ())
+        for symbol in (Gdk.KEY_Cyrillic_yeru, Gdk.KEY_Cyrillic_hardsign, Gdk.KEY_Cyrillic_e)
+    ):
+        return _RU_KEYS[char]
+    return Gdk.keyval_name(base[1]) or name
 
 
 def init_style():

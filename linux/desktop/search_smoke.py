@@ -195,7 +195,7 @@ def exercise():
     pump(.3)
     key('Control_L', 'Shift_L', 'comma')
     e = app.editor
-    assert len(e.rows.get_children()) == 45
+    assert len(e.rows.get_children()) == len(app.keys.mapping) == 48
     e.query.set_text('Ctrl+Shift+L')
     assert e.current() == 'search'
     key('Return')
@@ -216,7 +216,7 @@ def exercise():
     release(v)
     assert not worker.live and app.ws.focus is api
     assert b'timeout' not in app.key_path.read_bytes()
-    print('VP45_SEARCH_OK editor F8, 45 bindings, stale split released')
+    print('VP45_SEARCH_OK editor F8, 48 bindings, stale split released')
     api.term.feed(b'\r\nINFO [old.*] marker\r\n' + b'DEBUG padding\r\n' * 110)
     pump(.4)
     assert '[old.*]' not in visible(api)
@@ -243,6 +243,24 @@ def exercise():
     key('Escape')
     release(v)
     print('VP45_HISTORY_OK literal scrollback, soft wrap, 500 result ceiling, reverse wrap')
+
+    # Keep one GTK loop alive across repeated destruction and late fade frames.
+    import gc
+    for i in range(24):
+        key('F8')
+        view = app.search
+        assert view and view.query.is_focus()
+        view.query.set_text('hit')
+        if i % 2:
+            view.switcher.clicked()
+        pump(.08)
+        assert view.hits and view.scroll.get_mapped()
+        key('Escape')
+        release(view)
+        del view
+        gc.collect()
+    pump(2.5)
+    print('PASS SEARCH 24 close cycles, list and preview, focus restored')
 
 
 app = Desktop()

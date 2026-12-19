@@ -1,6 +1,8 @@
 """One modal keyboard editor, two presentations, no terminal input replay."""
 
-from vp_core import DEFAULT_KEYS, SHORTCUTS, chord
+import re
+
+from vp_core import DEFAULT_KEYS, MANAGER_KEYS, SHORTCUTS, chord
 from vp_gtk import GLib, Gtk, alert, label, pack, style
 from vp_manager import control, field
 
@@ -157,6 +159,13 @@ class KeyEditor:
         self.present()
         self.message(message)
 
+    def assign(self, cmd, value):
+        message = "Сохранено"
+        if (cmd not in MANAGER_KEYS and cmd != "selection" and value != self.keys.mapping[cmd]
+                and re.fullmatch(r"Ctrl\+[A-Z]|F(?:[1-9]|1[0-2])", value)):
+            message += f" · {value} → Vulporyn, не терминал"
+        self.commit(lambda: self.keys.assign(cmd, value), message)
+
     def prefer(self):
         self.commit(lambda: self.keys.prefer(self.view), "Основной вид сохранён")
 
@@ -181,7 +190,7 @@ class KeyEditor:
                 value = ""
             elif key == "BackSpace":
                 value = DEFAULT_KEYS[cmd]
-            self.commit(lambda: self.keys.assign(cmd, value), "Сохранено")
+            self.assign(cmd, value)
             return True
         if key in ("Tab", "ISO_Left_Tab") and not ctrl and not alt:
             direction = Gtk.DirectionType.TAB_BACKWARD if shift else Gtk.DirectionType.TAB_FORWARD
@@ -210,7 +219,7 @@ class KeyEditor:
             focus != self.query or not self.query.get_text()
         ):
             value = "" if key == "Delete" else DEFAULT_KEYS[row.cmd]
-            self.commit(lambda: self.keys.assign(row.cmd, value), "Сохранено")
+            self.assign(row.cmd, value)
             return True
         return False
 

@@ -14,4 +14,6 @@ struct Profile {
 Text identity(const Text& name, const Text& address, int auth, const Text& key);
 Text path(bool create);
 bool resolve(std::vector<Profile>& refs);
+// Empty unless this exact, unique saved key profile has a current opt-in.
+Text retryToken(const Text& id);
 }

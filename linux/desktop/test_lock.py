@@ -3,6 +3,7 @@
 import os
 import sys
 import unittest
+from contextlib import ExitStack
 from unittest.mock import Mock, patch
 
 from vp_core import Workspace
@@ -98,7 +99,7 @@ class LockTests(unittest.TestCase):
         p.endpoint, p.box, p.mux = Mock(label='lab'), Mock(), None
         p.ended, p.pid = True, None
         self.policy = app.reconnect_policy = Mock()
-        self.drop = self.enterContext(patch.object(app, 'drop'))
+        self.drop = self.stack.enter_context(patch.object(app, 'drop'))
         self.policy.enabled.return_value = True
         with patch.object(self.ui, 'button') as button:
             p.finish_exit(255 << 8)
@@ -168,15 +169,17 @@ class LockTests(unittest.TestCase):
             check.assert_not_called()
 
     def setUp(self):
-        self.enterContext(patch.dict(sys.modules, vp_gtk=Mock(CTRL=4, ALT=8, SHIFT=1)))
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.dict(sys.modules, vp_gtk=Mock(CTRL=4, ALT=8, SHIFT=1)))
         for name in ('vulporyn', 'vp_files', 'vp_sessions_ui'):
             sys.modules.pop(name, None)
         import vulporyn
         import vp_files
 
         self.ui, self.files = vulporyn, vp_files
-        self.notice = self.enterContext(patch.object(vp_files, 'notice'))
-        self.enterContext(patch.object(vulporyn, 'notice', self.notice))
+        self.notice = self.stack.enter_context(patch.object(vp_files, 'notice'))
+        self.stack.enter_context(patch.object(vulporyn, 'notice', self.notice))
         self.app = app = vulporyn.Desktop.__new__(vulporyn.Desktop)
         app.ws, app.window, app.restyle = Workspace(), Mock(), Mock()
         app.closed = False
@@ -200,7 +203,7 @@ class LockTests(unittest.TestCase):
         return p
 
     def test_paste_cancelled_even_if_unlocked_during_confirmation(self):
-        self.enterContext(patch.object(os, 'tcgetpgrp', return_value=11, create=True))
+        self.stack.enter_context(patch.object(os, 'tcgetpgrp', return_value=11, create=True))
         self.ui.Gtk.Clipboard.get.return_value.wait_for_text.return_value = 'one\ntwo'
 
         def confirm(*_):
@@ -208,7 +211,7 @@ class LockTests(unittest.TestCase):
             self.app.set_locked(self.page, False)
             return True
 
-        alert = self.enterContext(patch.object(self.ui, 'alert', side_effect=confirm))
+        alert = self.stack.enter_context(patch.object(self.ui, 'alert', side_effect=confirm))
         self.b.paste()
         alert.assert_called_once()
         self.b.term.paste_text.assert_not_called()

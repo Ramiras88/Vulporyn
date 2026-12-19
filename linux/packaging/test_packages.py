@@ -28,6 +28,48 @@ class Launch(unittest.TestCase):
 
 
 class Distribution(unittest.TestCase):
+    def test_retry_payload(self):
+        import build
+        self.assertIn('vp_retry.py', build.MODULES)
+        self.assertFalse({'test_retry.py', 'retry_smoke.py'} & set(build.MODULES))
+
+    def test_export_payload(self):
+        import build
+        self.assertIn('vp_export.py', build.MODULES)
+        self.assertFalse({'test_export.py', 'export_smoke.py'} & set(build.MODULES))
+
+    def test_suggest_payload(self):
+        import build
+        self.assertTrue({'vp_suggest.py', 'suggestions.tsv'} <= set(build.MODULES))
+        self.assertFalse({'suggest_smoke.py', 'test_suggest.py'} & set(build.MODULES))
+        lines = (SRC / 'suggestions.tsv').read_text('utf8').splitlines()
+        commands = []
+        for row in lines:
+            command, hint = row.split('\t')
+            self.assertRegex(command, r'^[A-Za-z0-9][A-Za-z0-9 -]{1,62}$')
+            self.assertTrue(hint.isprintable() and 0 < len(hint) <= 48)
+            commands.append(command)
+        self.assertEqual(len(commands), len(set(commands)))
+        self.assertIn('docker compose logs', commands)
+
+    def test_fix_payload(self):
+        import build
+        self.assertIn('vp_fix.py', build.MODULES)
+        self.assertFalse({'fix_smoke.py', 'test_fix.py'} & set(build.MODULES))
+
+    def test_import_payload(self):
+        import build
+        self.assertTrue({'vp_import.py', 'vp_import_ui.py'} <= set(build.MODULES))
+        self.assertFalse({'config', 'ssh-profiles.v1', 'import_smoke.py', 'test_import.py'} & set(build.MODULES))
+
+    def test_commands_payload(self):
+        import build
+        expected = {p.name for p in SRC.glob('vp_commands*.py')}
+        self.assertIn('vp_commands.py', expected)
+        self.assertTrue(expected <= set(build.MODULES))
+        self.assertNotIn('commands.v1', build.MODULES)
+        self.assertFalse(any('test' in name or 'smoke' in name for name in build.MODULES))
+
     def test_edit_payload(self):
         import build
         self.assertTrue({'vp_edit.py', 'vp_edit_ui.py'} <= set(build.MODULES))
@@ -55,9 +97,10 @@ class Distribution(unittest.TestCase):
 
     def check_desktop_modules(self, tree):
         for module in ('vp_workspaces.py', 'vp_spaces_ui.py', 'vp_sessions.py', 'vp_sessions_ui.py', 'vp_logs.py',
-                       'vp_search.py', 'vp_search_ui.py', 'vp_edit.py', 'vp_edit_ui.py'):
+                       'vp_search.py', 'vp_search_ui.py', 'vp_edit.py', 'vp_edit_ui.py', 'vp_commands.py'):
             self.assertEqual((tree/'usr/share/vulporyn'/module).read_bytes(), (SRC/module).read_bytes())
         self.assertFalse(any(tree.rglob('workspaces.v1')))
+        self.assertFalse(any(tree.rglob('commands.v1')))
         self.assertFalse(any(tree.rglob('session-view')))
         self.assertFalse(any(tree.rglob('*_smoke.py')))
 

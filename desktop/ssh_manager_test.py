@@ -95,8 +95,12 @@ def check_editor(h, wide=False, editing=False):
     if g.IsWindowVisible(g.GetDlgItem(h,205)):
         key,browse=map(bounds,(205,206))
         assert fields[-1][3] < key[1] and key[2] < browse[0] and browse[3] < bounds(220)[1]
+        retry=bounds(211)
+        assert max(key[3],browse[3]) < retry[1] and retry[3] < bounds(220)[1]
+        assert 0 < retry[0] < retry[2] < w and g.SendMessage(g.GetDlgItem(h,211),wc.BM_GETCHECK)==0
     else:
         assert not g.IsWindowVisible(g.GetDlgItem(h,206))
+        assert not g.IsWindowVisible(g.GetDlgItem(h,211))
     if editing:
         remove=bounds(210)
         assert remove[3] < fields[0][1] and remove[2] < bounds(103)[0]

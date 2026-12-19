@@ -51,6 +51,7 @@ try:
         init_style,
         label,
         pack,
+        shortcut_key,
         style,
         terminal,
     )
@@ -103,10 +104,17 @@ def menu_for(items, anchor=None, event=None):
     return menu
 
 
-from vp_manual import ManualTarget, inspect_foreground, shell_args  # noqa: E402
+from vp_manual import CommandEvents, ManualTarget, inspect_foreground, shell_args  # noqa: E402
 
 
 class Pane:
+    event_fd = event_watch = ssh_check = None
+    suggest = None
+    retry_card = retry_source = master_watch = None
+    automatic = established = False
+    retry_epoch = None
+    loss_watch = None
+
     def __init__(self, app, endpoint=None, start=None, program=None):
         self.app, self.endpoint = app, endpoint
         self.program = program or shell()
@@ -116,7 +124,12 @@ class Pane:
         self.edge.set_no_show_all(True)
         from vp_logs import draw_logs
 
-        self.term = pack(self.box, terminal(), True)
+        self.term = terminal()
+        if getattr(endpoint, "retry", None):
+            self.retry_layer = pack(self.box, Gtk.Overlay(), True)
+            self.retry_layer.add(self.term)
+        else:
+            pack(self.box, self.term, True)
         self.term.connect_after("draw", draw_logs, app)
         self.term.connect("selection-changed", lambda term: term.queue_draw())
         self.pid = None
@@ -166,11 +179,36 @@ class Pane:
                 return self.app.drop(self)
         elif self.endpoint:
             self.socket = os.path.join(self.app.runtime(), os.urandom(8).hex())
-            args, self.remote = self.endpoint.commands(self.socket)
+            if self.automatic:
+                self.term.set_input_enabled(False)
+                args, self.remote = self.endpoint.commands(self.socket, batch=True)
+            else:
+                args, self.remote = self.endpoint.commands(self.socket)
+                if not self.tmux and getattr(self.endpoint, 'retry', None):
+                    from vp_retry import LossWatch, allowed
+
+                    if self.app.reconnect_policy.enabled() and allowed(self.endpoint, profile_file()):
+                        try:
+                            self.loss_watch = LossWatch(self.socket, self.term, GLib)
+                            args[1:1] = self.loss_watch.options()
+                        except (OSError, GLib.Error):
+                            pass  # Keep manual SSH working without automatic retry.
         else:
             self.control_dir = Path(self.app.runtime()) / os.urandom(5).hex()
             self.control_dir.mkdir(mode=0o700)
-            args = shell_args(self.program, self.control_dir)
+            if Path(self.program).name == "bash":
+                self.start_events()
+                if self.event_fd is not None:
+                    from vp_fix import prepare
+
+                    from vp_suggest import Suggestions
+
+                    prepare(self.term)
+                    try:
+                        self.suggest = Suggestions(self)
+                    except OSError:
+                        pass  # The independent Readline fix must remain available.
+            args = shell_args(self.program, self.control_dir, events=self.event_fd is not None)
             if len(args) > 1:
                 try:
                     folder = Gio.File.new_for_path(str(self.control_dir))
@@ -186,6 +224,8 @@ class Pane:
             "TERM_PROGRAM_VERSION=" + VERSION,
             "PWD=" + self.start,
         ]
+        if self.automatic:
+            settings += ["SSH_ASKPASS_REQUIRE=never", "SSH_ASKPASS=", "SSH_AUTH_SOCK="]
         # The GI annotations for GSpawnChildSetupFunc differ between releases.
         prefix = (Vte.PtyFlags.DEFAULT, self.start, args, settings, GLib.SpawnFlags.DEFAULT, None)
         suffix = (-1, self.cancellable, self.started, None)
@@ -203,10 +243,106 @@ class Pane:
         if not self.live or self.ended:
             return
         if error or pid <= 0:
+            if self.automatic:
+                self.exited(term, 255 << 8)
+                return
             alert(self.app.window, "Не удалось открыть сеанс", str(error))
             self.app.drop(self)
             return
         self.pid = pid
+        if not (self.mux or self.tmux) and getattr(self.endpoint, "retry", None):
+            from vp_retry import allowed
+
+            if self.automatic or allowed(self.endpoint, profile_file()):
+                self.master_watch = GLib.timeout_add(125, self.observe_master)
+
+    def observe_master(self):
+        # A PID, PTY output and elapsed time are not proof of authentication.
+        # Only OpenSSH creates this random private per-pane socket after login.
+        if self.live and self.pid and not self.ended and not self.app.closed:
+            if not self.ready():
+                return True
+            self.established = True
+            page = self.app.ws.owner(self)
+            if self.automatic and page and not page.locked:
+                self.term.set_input_enabled(True)
+        self.master_watch = None
+        return False
+
+    def start_events(self):
+        path = self.control_dir / "events"
+        try:
+            os.mkfifo(path, 0o600)
+            self.event_fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
+            self.events = CommandEvents()
+            self.event_watch = GLib.io_add_watch(
+                self.event_fd, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_ERR | GLib.IO_HUP,
+                self.read_events,
+            )
+        except (OSError, GLib.Error):
+            self.stop_events()  # Optional: never prevent a normal shell from opening.
+
+    def read_events(self, fd, condition):
+        if not self.live or self.ended or self.app.closed or self.event_fd != fd:
+            return False
+        try:
+            data = os.read(fd, 4096)
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if not data:
+            self.event_watch = None
+            self.stop_events()
+            return False
+        start = self.events.started
+        now = GLib.get_monotonic_time()
+        for finished, status in self.events.feed(data):
+            # Bash supplies the exact threshold. Veto a clock jump, or a full
+            # cycle queued while the UI could not observe foreground SSH.
+            if start is not None and abs((finished - start) - (now - self.event_clock)) <= 250_000:
+                self.app.command_done(self, finished, status)
+            start = None
+        if self.suggest:
+            self.suggest.reset(bool(self.events.prompt))
+        if self.events.started is not None and self.events.started != start:
+            self.event_clock = now
+        if self.events.started is None:
+            if self.ssh_check:
+                GLib.source_remove(self.ssh_check)
+                self.ssh_check = None
+        elif not self.ssh_check:
+            self.ssh_check = GLib.timeout_add(500, self.exclude_ssh)
+        return True
+
+    def exclude_ssh(self):
+        # Also exclude `command ssh` and absolute paths bypassing the wrapper.
+        # Only a veto: never infer a command start or result from a PTY/process.
+        try:
+            pty = self.term.get_pty()
+            fg = os.tcgetpgrp(pty.get_fd()) if pty else 0
+            if fg == self.pid or (fg > 0 and Path(os.readlink(f"/proc/{fg}/exe")).name != "ssh"):
+                return True
+        except OSError:
+            pass
+        self.events.started = self.ssh_check = None
+        return False
+
+    def stop_events(self):
+        if self.suggest:
+            self.suggest.close()
+            self.suggest = None
+        for source in (self.event_watch, self.ssh_check):
+            if source:
+                GLib.source_remove(source)
+        self.event_watch = self.ssh_check = None
+        if self.event_fd is not None:
+            os.close(self.event_fd)
+            self.event_fd = None
+            try:
+                os.unlink(self.control_dir / "events")
+            except OSError:
+                pass
 
     def cwd(self):
         if self.pid and self.live and not self.endpoint:
@@ -382,19 +518,36 @@ class Pane:
 
     def terminal_key(self, term, event):
         # Window shortcuts (including selection copy and search) ran first.
-        if term.get_input_enabled() or self.ended:
+        if self.ended:
             return False
-        if not event.is_modifier:
-            notice(self.app, "Только просмотр")
-        return True
+        if not term.get_input_enabled():
+            if not event.is_modifier:
+                notice(self.app, "Только просмотр")
+            return True
+        if self.event_fd is not None and self.events.editing:
+            # Revoke before VTE queues accept-line, not just at Bash's PS0.
+            key = Gdk.keyval_name(event.keyval)
+            if key in ("Return", "KP_Enter", "ISO_Enter") or (
+                event.state & CTRL and key in ("j", "m", "J", "M", "Cyrillic_o", "Cyrillic_softsign")
+            ):
+                self.events.editing = False
+        if self.suggest:
+            return self.suggest.key(event)
+        return False
 
     def scroll(self, term, event):
-        if term.get_input_enabled():
-            return False
-        # Scroll locally even when the foreground program requests mouse reports.
         delta = event.delta_y if event.direction == Gdk.ScrollDirection.SMOOTH else (
             -1 if event.direction == Gdk.ScrollDirection.UP else 1
         )
+        if term.get_input_enabled():
+            if self.suggest:
+                if self.suggest.hit(event) is not None:
+                    if delta:
+                        self.suggest.move(-1 if delta < 0 else 1)
+                    return True
+                self.suggest.dismiss()
+            return False
+        # Scroll locally even when the foreground program requests mouse reports.
         adj = term.get_vadjustment()
         adj.set_value(adj.get_value() + delta * 3)
         return True
@@ -405,6 +558,17 @@ class Pane:
         return False
 
     def clicked(self, term, event):
+        if self.suggest:
+            index = self.suggest.hit(event)
+            if (index is not None and event.button == 1 and event.type == Gdk.EventType.BUTTON_PRESS
+                    and not event.state & (CTRL | ALT | SHIFT)):
+                self.suggest.index = index
+                self.suggest.accept()
+                return True
+            if event.button == 2:
+                self.suggest.reset()
+            else:
+                self.suggest.dismiss()
         self.app.select(self)
         if event.button == 1 and not term.get_input_enabled():
             # VTE otherwise suppresses local selection in mouse-tracking mode.
@@ -471,7 +635,35 @@ class Pane:
             pass
         return None
 
+    def command_target(self):
+        """Pin a known local shell or SSH master, not merely a tab or hostname."""
+        from vp_sessions import identity
+
+        page = self.app.ws.page
+        if not page or page.locked or self not in page.panes or not self.term.get_mapped():
+            return None
+        target = self.paste_target()
+        if target is None:
+            return None
+        (_, _, group, key, _), _ = target
+        if key is None and not self.endpoint and group == self.pid:
+            return page, self.term, target, None
+        if key:
+            # A locked tab can own this master even before SFTP has been opened.
+            if any(p.foreground()[0] == key for other in self.app.ws.pages if other.locked
+                   for p in other.panes):
+                return None
+            try:
+                master = key, identity(key)
+            except (OSError, ValueError):
+                return None
+            if not self.mux or master == self.mux:
+                return page, self.term, target, master
+        return None
+
     def paste(self, expected=None):
+        if self.suggest:
+            self.suggest.reset()
         if not self.term.get_input_enabled():
             notice(self.app, "Только просмотр")
             return
@@ -549,15 +741,102 @@ class Pane:
     def exited(self, term, status):
         if self.live and not self.ended:
             self.ended = True
+            watch, self.loss_watch = self.loss_watch, None
+            lost = watch is not None and watch.finish(self.pid)
             self.pid = None
+            self.stop_master_watch()
+            self.retry_epoch = None
+            if lost and status == (255 << 8) and self.retry_safe():
+                self.retry_epoch = self.app.ws.lock_epoch
+            self.stop_events()
             GLib.idle_add(self.finish_exit, status)
+
+    def stop_master_watch(self):
+        if self.master_watch:
+            GLib.source_remove(self.master_watch)
+            self.master_watch = None
+
+    def retry_safe(self):
+        if not self.established or self.automatic or not self.live or not self.ended:
+            return False
+        app = self.app
+        page = app.ws.owner(self)
+        return (not (self.pid or self.cancellable or self.mux or self.tmux or self.manual)
+                and not app.closed and page and page is app.ws.page and not page.locked
+                and self.term.get_mapped() and app.window.is_active()
+                and not (app.jobs or app.transfers.paused or app.file_editor or app.editor
+                         or app.manager or app.sessions or app.session_workers or app.search
+                         or app.commands or app.spaces or app.compact or app.quick or app.drag)
+                and not Gtk.grab_get_current() and app.reconnect_policy.enabled())
+
+    def retry_valid(self):
+        from vp_retry import allowed
+
+        return (self.retry_epoch == self.app.ws.lock_epoch and self.retry_safe()
+                and allowed(self.endpoint, profile_file()) and os.access("/usr/bin/ssh", os.X_OK)
+                and os.path.isdir(self.start) and os.access(self.start, os.X_OK))
+
+    def countdown(self):
+        width = min(283, self.term.get_allocated_width() - 20)
+        if not self.endpoint or not self.retry_bar or width < 222 or self.term.get_allocated_height() < 110:
+            return
+        card = self.retry_card = style(style(Gtk.EventBox(), "conflict"), "retry-card")
+        card.set_halign(Gtk.Align.END)
+        card.set_valign(Gtk.Align.END)
+        card.set_margin_bottom(10)
+        card.set_margin_end(10)
+        card.set_size_request(width, -1)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        card.add(body)
+        heading = pack(body, Gtk.Box(spacing=4, margin_top=10, margin_start=10, margin_end=10))
+        pack(heading, style(Gtk.Label(label="Связь потеряна"), "heading"))
+        pack(heading, style(label("· " + self.endpoint.label), "muted"), True).set_tooltip_text(self.endpoint.label)
+        row = pack(body, Gtk.Box(spacing=6, margin_start=10, margin_end=10))
+        self.retry_tick = pack(row, label("Вход через 10 с"), True)
+        self.retry_cancel = pack(row, button("Отменить", self.cancel_countdown))
+        self.retry_progress = pack(body, Gtk.ProgressBar(fraction=1))
+        self.retry_layer.add_overlay(card)
+        self.retry_bar.hide()
+        self.retry_bar.set_no_show_all(True)
+        card.show_all()
+        self.retry_until = GLib.get_monotonic_time() + 10_000_000
+        self.retry_source = GLib.timeout_add(150, self.tick_retry)
+
+    def tick_retry(self):
+        left = self.retry_until - GLib.get_monotonic_time()
+        if (self.retry_bar and self.retry_card and self.retry_card.get_mapped() and self.retry_safe()
+                and self.retry_epoch == self.app.ws.lock_epoch):
+            if left > 0 and self.retry_tick and self.retry_progress:
+                self.retry_tick.set_text(f"Вход через {(left + 999_999) // 1_000_000} с")
+                self.retry_progress.set_fraction(left / 10_000_000)
+                return True
+            if -1_000_000 <= left <= 0 and self.retry_valid():
+                self.retry_source = None
+                self.cancel_countdown()
+                self.app.replace_ssh(self, automatic=True)
+                return False
+        self.retry_source = None
+        self.cancel_countdown()
+        return False
+
+    def cancel_countdown(self):
+        self.retry_epoch = None
+        if self.retry_source:
+            GLib.source_remove(self.retry_source)
+            self.retry_source = None
+        if self.retry_card:
+            self.retry_card.destroy()
+            self.retry_card = self.retry_cancel = self.retry_tick = self.retry_progress = None
+            if self.live and self.retry_bar:
+                self.retry_bar.set_no_show_all(False)
+                self.retry_bar.show_all()
 
     def finish_exit(self, status):
         if not self.live or self.app.closed or not self.app.ws.owner(self):
             return False
         if self.mux and status and not ssh_interrupted(status):
             alert(self.app.window, "Канал SSH закрыт. Проверьте сессию в списке.")
-        if not (self.endpoint and ssh_interrupted(status)):
+        if not (self.endpoint and (ssh_interrupted(status) or (self.automatic and not self.established))):
             return self.app.drop(self)
         retry = self.app.reconnect_policy.enabled()
         if not retry and not self.app.ws.owner(self).locked:
@@ -581,6 +860,8 @@ class Pane:
         )
         pack(bar, button("×", lambda: self.app.close_panes([self]), "Закрыть завершённый сеанс", 22))
         bar.show_all()
+        if self.retry_epoch is not None and self.retry_valid():
+            self.countdown()
         self.app.restyle()
         return False
 
@@ -596,6 +877,12 @@ class Pane:
 
     def dispose(self):
         self.live = False
+        if self.loss_watch is not None:
+            self.loss_watch.close()
+            self.loss_watch = None
+        self.stop_master_watch()
+        self.cancel_countdown()
+        self.stop_events()
         self.candidate = None
         self.dismiss_retry()
         if self.monitor:
@@ -624,10 +911,17 @@ def load_icon():
 
 
 class Desktop:
+    suggestions = False
     session_workers = 0
+    commands = None
+    toast = visible_page = None
 
     def __init__(self):
         init_style()
+        from vp_suggest import enabled
+
+        self.suggest_path = profile_file().with_name("suggestions")
+        self.suggestions = enabled(self.suggest_path)
         self.log_mode = log_mode(profile_file())
         self.ws = Workspace()
         self.spaces = self.sessions = self.search = None
@@ -712,6 +1006,55 @@ class Desktop:
         else:
             self.window.maximize()
 
+    def command_done(self, pane, finished, status):
+        page = self.ws.owner(pane)
+        if (self.closed or not page or page is self.ws.page or finished < page.inactive_since
+                or not pane.live or pane.ended or not pane.pid or pane.endpoint or pane.manual
+                or not 0 <= status < 255):
+            return
+        page.result = (pane, status)
+        self.restyle()
+        self.hide_command(self.toast)
+        toast = self.toast = Gtk.Box(spacing=4)
+        toast.pane = pane
+        style(toast, "command-toast")
+        style(toast, "failed", bool(status))
+        toast.set_halign(Gtk.Align.END)
+        toast.set_valign(Gtk.Align.START)
+        toast.set_margin_top(10)
+        toast.set_margin_end(10)
+        toast.set_size_request(255, 38)
+        go = pack(toast, Gtk.Button(), True)
+        go.set_can_focus(False)
+        go.connect("clicked", lambda _: self.visit_command(toast))
+        row = Gtk.Box(spacing=6)
+        go.add(row)
+        pack(row, style(Gtk.Label(label="!" if status else "✓"), "signal"))
+        pack(row, Gtk.Label(label="Ошибка команды" if status else "Команда завершена"), True)
+        pack(row, style(Gtk.Label(label="Перейти"), "signal"))
+        pack(toast, button("×", lambda: self.hide_command(toast), "Скрыть подсказку", 24))
+        self.overlay.add_overlay(toast)
+        toast.show_all()
+        toast.timer = GLib.timeout_add(5000, self.hide_command, toast, True)
+
+    def hide_command(self, toast, expired=False):
+        if toast and toast is self.toast:
+            self.toast = None
+            if not expired:
+                GLib.source_remove(toast.timer)
+            toast.destroy()
+        return False
+
+    def visit_command(self, toast):
+        if self.closed or toast is not self.toast:
+            return
+        pane = toast.pane
+        self.hide_command(toast)
+        page = self.ws.owner(pane)
+        if page and pane.live and not pane.ended and page.result and page.result[0] is pane:
+            page.current = pane
+            self.pick_tab(page)
+
     def resized(self, bar, allocation):
         capacity = max(1, (allocation.width - 256) // 153)
         if self.capacity != capacity and not self.closed:
@@ -735,7 +1078,9 @@ class Desktop:
         page.locked = locked
         self.ws.lock_epoch += 1
         for pane in page.panes:
-            pane.term.set_input_enabled(not locked and not pane.ended)
+            pane.cancel_countdown()
+            pane.term.set_input_enabled(not locked and not pane.ended
+                                        and (not pane.automatic or pane.established))
         if self.note:
             self.note.destroy()
             self.note = None
@@ -789,6 +1134,9 @@ class Desktop:
             symbol.set_size_request(19, -1)
             symbol.connect("draw", self.draw_lock, page)
             title = pack(line, label(""), True)
+            tab.mark = pack(line, style(Gtk.Label(), "command-mark"))
+            tab.mark.set_valign(Gtk.Align.CENTER)
+            tab.mark.set_no_show_all(True)
             pack(line, button("×", lambda p=page: self.close_page(p), "Закрыть вкладку", 24))
             self.buttons[page] = (tab, symbol, title)
         self.tabs.show_all()
@@ -810,7 +1158,14 @@ class Desktop:
             title.set_text(self.tab_title(page))
             symbol.queue_draw()
             tip = p.endpoint.label if p.endpoint else display
-            tab.set_tooltip_text(tip + (" · Только просмотр" if page.locked else ""))
+            tip += " · Только просмотр" if page.locked else ""
+            tab.mark.set_visible(bool(page.result))
+            if page.result:
+                failed = bool(page.result[1])
+                style(tab.mark, "failed", failed)
+                tab.mark.set_text("!" if failed else "✓")
+                tip += " · Ошибка команды" if failed else " · Команда завершена"
+            tab.set_tooltip_text(tip)
         if self.ws.page:
             page = self.ws.page
             for pane in page.panes:
@@ -911,6 +1266,14 @@ class Desktop:
         page = self.ws.page
         if page is None or self.closed:
             return
+        if self.visible_page is not page:
+            # A queued completion that predates leaving the tab was already seen.
+            if self.visible_page:
+                self.visible_page.inactive_since = GLib.get_real_time()
+            self.visible_page = page
+        page.result = None
+        if self.toast and self.toast.pane in page.panes:
+            self.hide_command(self.toast)
         # GtkStack focuses the first child synchronously when showing a new
         # split, before we get to grab the pane selected by the workspace.
         pane = page.current
@@ -920,7 +1283,9 @@ class Desktop:
             self.draw_tabs()
         self.restyle()
         target = pane.panel.tree if pane.panel else pane.term
-        if not (self.manager or self.editor or self.spaces or self.sessions or self.search):
+        if self.commands and self.commands.origin is not pane:
+            self.commands.close()
+        if not (self.manager or self.editor or self.spaces or self.sessions or self.search or self.commands):
             target.grab_focus()
 
     def new(self, endpoint=None, start=None, program=None, *, adjacent=False, mux=None, join=None):
@@ -1116,6 +1481,8 @@ class Desktop:
         page = self.ws.owner(pane)
         if self.closed or not page:
             return False
+        if self.commands and self.commands.origin is pane:
+            self.commands.close()
         if self.editor and self.editor.origin is pane:
             self.editor.close()
         if self.manager and self.manager.origin is pane:
@@ -1126,6 +1493,10 @@ class Desktop:
             self.sessions.close()
         self.detach_files(pane)
         pair = self.boxes[page]
+        if self.toast and self.toast.pane is pane:
+            self.hide_command(self.toast)
+        if page.result and page.result[0] is pane:
+            page.result = None
         self.ws.remove(pane)
         if self.search:
             self.search.forget(pane)
@@ -1169,6 +1540,9 @@ class Desktop:
         if self.closed:
             return
         self.closed = True
+        self.hide_command(self.toast)
+        if self.commands:
+            self.commands.close()
         if self.search:
             self.search.close()
         if self.sessions:
@@ -1213,6 +1587,7 @@ class Desktop:
                 for pane in page.panes:
                     pane.candidate = None
                     pane.dismiss_retry()
+                    pane.cancel_countdown()
             offline = [p for page in self.ws.pages for p in page.panes if p.retry_bar]
             for p in offline:
                 self.close_panes([p])
@@ -1265,6 +1640,7 @@ class Desktop:
     def retry_ssh(self, old, *, active=False):
         if not self.can_retry(old, active):
             return
+        old.cancel_countdown()
         page = self.ws.owner(old)
         epoch = self.ws.lock_epoch
         self.ws.page, page.current = page, old
@@ -1291,18 +1667,31 @@ class Desktop:
         ):
             alert(self.window, "Ключ недоступен. Проверьте путь и права в профиле.")
             return
+        self.replace_ssh(old, automatic=False)
+
+    def replace_ssh(self, old, *, automatic):
+        page = self.ws.owner(old)
+        focused = self.window.get_focus() is old.term
         pair = self.boxes[page]
         index = page.panes.index(old)
         pos = pair.get_position()
         fresh = Pane(self, old.endpoint, old.start, old.program)
+        fresh.automatic = automatic
         self.detach_files(old)
-        page.panes[index] = page.current = fresh
+        page.panes[index] = fresh
+        if page.current is old:
+            page.current = fresh
         old.dispose()
         (pair.pack1 if index == 0 else pair.pack2)(fresh.box, True, True)
         if len(page.panes) == 2:
             pair.set_position(pos)
         fresh.box.show_all()
-        self.activate()
+        if automatic:
+            self.restyle()
+            if focused:
+                fresh.term.grab_focus()
+        else:
+            self.activate()
         fresh.spawn()
 
     def update_hints(self):
@@ -1370,6 +1759,20 @@ class Desktop:
                 self.window, "Не удалось сохранить вид формы SSH", "Проверьте доступ к настройкам."
             )
 
+    def toggle_suggestions(self, item):
+        from vp_suggest import set_enabled
+
+        self.suggestions = False
+        for page in self.ws.pages:
+            for pane in page.panes:
+                if pane.suggest:
+                    pane.suggest.dismiss()
+        try:
+            set_enabled(self.suggest_path, item.get_active())
+            self.suggestions = item.get_active()
+        except (OSError, ValueError):
+            alert(self.window, "Не удалось сохранить настройку. Подсказки отключены в этом окне.")
+
     def menu(self, event=None):
         pane = self.ws.focus
         page = self.ws.page
@@ -1387,9 +1790,15 @@ class Desktop:
         switch = Gtk.CheckMenuItem.new_with_label("Ручное переподключение SSH")
         switch.set_active(allowed)
         switch.set_tooltip_text(
-            "Разрешить повторный вход вручную во время сеанса и после обрыва. Автоматических подключений нет."
+            "Разрешить повторный вход вручную во время сеанса и после обрыва.\n"
+            "Один автоповтор после обрыва возможен, только если он включён в профиле с SSH-ключом.\n"
+            "Если снять эту галочку, автоповтор тоже отключится."
         )
         switch.connect("toggled", self.toggle_reconnect)
+        suggestions = Gtk.CheckMenuItem.new_with_label("Подсказки команд")
+        suggestions.set_active(self.suggestions)
+        suggestions.set_tooltip_text(hint("Только локальный Bash. → принять, список:", "suggest"))
+        suggestions.connect("toggled", self.toggle_suggestions)
         items = [
             (hint("Новая вкладка", "new"), self.new),
             (self.tab_menu(), None),
@@ -1408,6 +1817,8 @@ class Desktop:
             (hint("Загрузить файлы…", "upload"), lambda: choose_upload(pane)),
             ("Загрузить папки…", lambda: choose_upload(pane, folder=True)),
             ("Передачи…", self.transfers.show),
+            (hint("Команды…", "commands"), lambda: self.run("commands")),
+            (suggestions, None),
             (hint("Поиск по выводу", "search"), lambda: self.run("search")),
             (self.themes_menu(), None),
             (hint("Горячие клавиши…", "keys"), self.edit_keys),
@@ -1419,6 +1830,17 @@ class Desktop:
             ("", None),
             (hint("Закрыть вкладку", "close_tab"), lambda: self.close_page(page)),
         ]
+        if self.suggestions and pane and pane.suggest:
+            mute = Gtk.CheckMenuItem.new_with_label("Без подсказок в этой области")
+            mute.set_active(pane.suggest.muted)
+
+            def change_mute():
+                if pane.suggest:
+                    pane.suggest.muted = mute.get_active()
+                    pane.suggest.dismiss()
+
+            mute.connect("toggled", guarded(change_mute))
+            items.insert(items.index((suggestions, None)) + 1, (mute, None))
         if page and len(page.panes) > 1:
             items.insert(-1, (hint("Закрыть область", "close_one"), lambda: self.close_one(pane)))
         if pane and pane.endpoint:
@@ -1535,18 +1957,12 @@ class Desktop:
         if not p or self.closed:
             return False
         state = event.state
-        if state & (
-            Gdk.ModifierType.SUPER_MASK | Gdk.ModifierType.MOD4_MASK | Gdk.ModifierType.MOD5_MASK
-        ):
+        key = shortcut_key(window, event)
+        if self.commands:
+            return self.commands.keyboard(window.get_focus(), event, key)
+        if key is None:
             return bool(self.editor and self.editor.recording)
         ctrl, shift, alt = bool(state & CTRL), bool(state & SHIFT), bool(state & ALT)
-        key = Gdk.keyval_name(event.keyval) or ""
-        # Use the unshifted symbol of the primary layout only for shortcuts.
-        if (ctrl or alt) and event.hardware_keycode:
-            keymap = Gdk.Keymap.get_for_display(window.get_display())
-            result = keymap.translate_keyboard_state(event.hardware_keycode, Gdk.ModifierType(0), 0)
-            if result[0]:
-                key = Gdk.keyval_name(result[1]) or key
         focus = window.get_focus()
         if self.search:
             return self.search.keyboard(focus, key, ctrl, shift, alt)
@@ -1593,6 +2009,13 @@ class Desktop:
         if command in ("copy", "paste", "history_up", "history_down") and focus != p.term:
             return False
         if not command:
+            # Without a Latin group VTE otherwise types Cyrillic for Ctrl+C,
+            # Ctrl+X, etc. Leave the event to VTE (including its input lock).
+            if (focus == p.term and ctrl and not (alt or shift) and len(key) == 1
+                    and "a" <= key <= "z" and event.keyval != ord(key)):
+                keymap = Gdk.Keymap.get_for_display(window.get_display())
+                if not keymap.get_entries_for_keyval(ord(key))[0]:
+                    event.keyval = ord(key)
             if p.panel and focus == p.term and key in ("Return", "KP_Enter", "Tab", "ISO_Left_Tab"):
                 p.panel.navigation()
             return False
@@ -1601,10 +2024,38 @@ class Desktop:
 
     def run(self, cmd):
         p = self.ws.focus
-        if not p or not self.ws.page or self.closed:
+        if not p or not self.ws.page or self.closed or self.commands:
+            return
+        if cmd == "suggest":
+            if p.suggest:
+                p.suggest.expand()
+            return
+        if p.suggest:
+            p.suggest.dismiss()
+        if cmd == "fix":
+            from vp_fix import request
+
+            request(p)
             return
         if self.quick:
             self.quick.close()
+        if cmd == "commands":
+            if self.search or self.manager or self.editor or self.sessions or self.spaces or self.file_editor:
+                return
+            target = p.command_target()
+            if not target:
+                notice(self, "Только просмотр" if self.ws.page.locked else "Нужна активная оболочка или SSH")
+                return
+            from vp_commands import Library
+            from vp_commands_ui import CommandPalette
+
+            try:
+                library = Library(profile_file().with_name("commands.v1"))
+            except (OSError, ValueError):
+                alert(self.window, "Не удалось прочитать commands.v1. Файл не изменён.")
+                return
+            self.commands = CommandPalette(self, library, target)
+            return
         if cmd == "search":
             from vp_search_ui import OutputSearch
 
@@ -1673,8 +2124,15 @@ def check_installation():
         from urllib.parse import unquote, urlsplit  # noqa: F401
 
         from vp_gtk import Gio  # noqa: F401
+        from vp_commands import Library  # noqa: F401
+        from vp_commands_ui import CommandPalette  # noqa: F401
         from vp_edit_ui import Editor  # noqa: F401
+        from vp_fix import binding, prepare  # noqa: F401
+        from vp_suggest import Suggestions, parse  # noqa: F401
+        from vp_import import Preview  # noqa: F401
+        from vp_import_ui import ImportPage  # noqa: F401
         from vp_manager import Manager  # noqa: F401
+        from vp_retry import allowed, consent  # noqa: F401
         from vp_logs import draw_logs  # noqa: F401
         from vp_search_ui import OutputSearch  # noqa: F401
         from vp_paths import visible_hint  # noqa: F401
@@ -1686,11 +2144,12 @@ def check_installation():
         from vp_sessions_ui import SessionPanel  # noqa: F401
 
         if os.name == "posix":
+            from termios import tcgetattr  # noqa: F401
             from fcntl import flock  # noqa: F401
     except (ImportError, OSError, SyntaxError, ValueError) as exc:
         sys.exit(f"Vulporyn: не удалось загрузить модуль: {exc}")
 
-    for name in ("jade.css", "jade.png"):
+    for name in ("jade.css", "jade.png", "suggestions.tsv"):
         path = HERE / name
         try:
             if not path.is_file() or not path.stat().st_size:
@@ -1698,6 +2157,8 @@ def check_installation():
             if name == "jade.css":
                 if Gtk.CssProvider().load_from_path(str(path)) is False:
                     raise ValueError("не удалось загрузить тему")
+            elif name == "suggestions.tsv":
+                parse(path.read_text("utf-8"))
             else:
                 load_icon()
         except (OSError, ValueError, GLib.Error) as exc:

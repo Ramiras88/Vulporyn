@@ -2,6 +2,7 @@
 #define UNICODE
 #define NOMINMAX
 #include "keys.h"
+#include "retry.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -25,15 +26,25 @@ void ssh_manager(HWND, int);
 bool ssh_filter(MSG *);
 Tab *ssh_new(const wchar_t *, int, const wchar_t *, int, int);
 Tab *duplicate_tab(const Tab *, int, int);
+bool vp_ssh_loss(const Tab *);
+Tab *vp_ssh_retry(const Tab *, int, int);
 bool tab_busy(const Tab *);
 void close_tab(Tab *);
 bool stopped(Tab *);
+int take_completion(const Tab *);
 const Cell *cells(Tab *, size_t *);
 void resized(Tab *, int, int);
 void wheel(Tab *, int);
 void mark(Tab *, int, int, bool);
 const wchar_t *selection(Tab *);
 void send_text(Tab *, const wchar_t *, size_t, bool);
+bool vp_suggest_enabled();
+void vp_suggest_enable(bool);
+void vp_suggest_reset(Tab *);
+void vp_suggest_typed(Tab *, unsigned);
+unsigned vp_suggest_count(Tab *);
+const wchar_t *vp_suggest_text(Tab *, unsigned index, unsigned field);
+bool vp_suggest_accept(Tab *, unsigned index);
 }
 struct Remote {
   std::wstring name, address;
@@ -41,6 +52,13 @@ struct Remote {
   int auth = 0;
   std::wstring profileId;
   std::wstring muxName; // only the live tab, never persisted or replayed
+  retry::State retrying;
+  bool hidden = false;
+  void freshLogin() {
+    retrying.bind(retrying.grant);
+    hidden = false;
+    muxName.clear();
+  }
   explicit operator bool() const { return !address.empty(); }
 };
 struct Page {
@@ -51,8 +69,10 @@ struct Page {
   float fraction = .5f;
   std::wstring name;
   Remote host[2];
-  bool viewOnly = false;
+  bool viewOnly = false, suggestionsOff = false;
   ULONGLONG lockNoticeUntil = 0;
+  int unread = 0;
+  bool toast = false, toastSecond = false;
   const Remote &remote() const { return host[second ? 1 : 0]; }
   const wchar_t *label() const {
     if (!name.empty())

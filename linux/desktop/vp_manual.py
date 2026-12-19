@@ -23,21 +23,80 @@ OPTIONS = [
 ]
 
 
-def shell_args(program, directory):
-    if (
-        Path(program).name != "bash"
-        or not Path(SSH).is_file()
-        or os.environ.get("VULPORYN_MANUAL_SSH") == "0"
-    ):
+class CommandEvents:
+    """One read/execute/prompt cycle; measure in Bash, not GTK dispatch time."""
+
+    def __init__(self):
+        self.prompt = None
+        self.partial = b""
+        self.started = None
+        self.editing = False
+
+    def feed(self, data):
+        lines = (self.partial + data).split(b"\n")
+        self.partial = lines.pop()
+        results = []
+        for line in lines:
+            ready = re.fullmatch(rb"R ([1-9][0-9]{6,17})", line)
+            self.prompt = int(ready[1]) if ready else None
+            self.editing = line == b"R" or ready is not None
+            start, self.started = self.started, None
+            event = re.fullmatch(rb"([SE]) (\d{1,12})[.,](\d{6})(?: (\d{1,3}))?", line)
+            if not event:
+                continue
+            kind, seconds, micros, status = event.groups()
+            stamp = int(seconds) * 1_000_000 + int(micros)
+            if kind == b"S" and status is None:
+                self.started = stamp
+            elif kind == b"E" and start is not None and stamp - start >= 10_000_000:
+                if status is not None and int(status) < 255:
+                    results.append((stamp, int(status)))
+        if self.partial:
+            self.prompt = None
+            self.editing = False
+        if len(self.partial) > 40:
+            self.started, self.partial = None, b"?"  # discard through the next newline
+        return results
+
+
+def command_hooks(directory):
+    from vp_fix import binding
+
+    # PS0 expands after a complete input, just before execution. Bash 5.1+
+    # accepts separate prompt commands, so no eval or reparsing user hooks.
+    # Open the FIFO read/write (Linux): even a disappearing reader can't
+    # strand the shell in open(). No descriptor is left open across commands.
+    return r'''if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )) &&
+   shopt -q promptvars && [[ -n ${EPOCHREALTIME-} && $- != *a* &&
+   ( ! -v PS0 || -z ${PS0@a} ) && ( ! -v PROMPT_COMMAND || ${PROMPT_COMMAND@a} != *[rAnx]* ) ]] &&
+   ! type -t __vp_emit >/dev/null; then
+    function __vp_emit {
+        if [[ -p @fifo@ ]]; then
+            builtin printf '%s\n' "$1" 2>/dev/null 1<>@fifo@ || :
+        fi
+    }
+    PS0='$( __vp_emit "S ${EPOCHREALTIME-}" )'"${PS0-}"
+    PROMPT_COMMAND=('__vp_emit "E ${EPOCHREALTIME-} $?"' "${PROMPT_COMMAND[@]}")
+@binding@
+fi
+'''.replace("@binding@", binding(directory)).replace("@fifo@", shlex.quote(str(Path(directory) / "events")))
+
+
+def shell_args(program, directory, *, events=False):
+    manual = Path(SSH).is_file() and os.environ.get("VULPORYN_MANUAL_SSH") != "0"
+    if Path(program).name != "bash" or not (manual or events):
         return [program]
     rc = Path(directory) / "bashrc"
     # Never export this function. Do not shadow aliases/functions or user ssh wrappers.
     helper = shlex.quote(str(Path(__file__).resolve()))
-    rc.write_text(
-        """if [[ -r ~/.bashrc ]]; then source ~/.bashrc; fi
-if [[ $(type -t ssh) == file && $(type -P ssh) -ef /usr/bin/ssh ]]; then
+    fifo = shlex.quote(str(Path(directory) / 'events'))
+    cancel = f'        if [[ -p {fifo} ]]; then builtin echo X 2>/dev/null 1<>{fifo} || :; fi\n'
+    wrapper = (
+        """if [[ $(type -t ssh) == file && $(type -P ssh) -ef /usr/bin/ssh ]]; then
     function ssh {
-        if [[ -t 0 && -t 1 && $BASHPID == $$ && $(type -P ssh) -ef /usr/bin/ssh ]]; then
+"""
+        + (cancel if events else "")
+        + """        if [[ -t 0 && -t 1 && $BASHPID == $$ && $(type -P ssh) -ef /usr/bin/ssh ]]; then
             local __vp_id __vp_rc=0
             builtin printf -v __vp_id '%04x%04x%04x%04x%04x%04x' "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"
             """
@@ -58,7 +117,12 @@ if [[ $(type -t ssh) == file && $(type -P ssh) -ef /usr/bin/ssh ]]; then
         fi
     }
 fi
-""",
+"""
+    )
+    rc.write_text(
+        "if [[ -r ~/.bashrc ]]; then source ~/.bashrc; fi\n"
+        + (command_hooks(directory) if events else "")
+        + (wrapper if manual else ""),
         encoding="utf-8",
     )
     return [program, "--rcfile", str(rc)]

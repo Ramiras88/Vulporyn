@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import vp_export
 from vp_core import (
     Endpoint,
     MarkSet,
@@ -157,6 +158,7 @@ class Job:
     state: Any = None
     resuming: bool = False
     baseline: int = 0
+    local_pin: Any = None
 
     def resolve(self, name, kind, pair=None):
         done = threading.Event()
@@ -225,11 +227,12 @@ class Job:
     def run(self):
         import vp_sftp as backend
 
-        if self.resuming:
+        if self.resuming or self.local_pin:
             from vp_sessions import identity
 
             if any(pin and identity(pin[0]) != pin[1] for pin in self.pins):
                 raise ConnectionError("Сеанс SSH изменился")
+        if self.resuming:
             return backend.resume_files(
                 self.state, self.src_argv, self.dst_argv, self.cancel, self.progress
             )
@@ -249,6 +252,7 @@ class Job:
             planned=self.planned,
             **({"resume": self.state} if self.state else {}),
             **({"source_dirs": self.source_dirs} if self.source_dirs else {}),
+            **({"local_pin": self.local_pin} if self.local_pin else {}),
         )
 
 
@@ -393,9 +397,38 @@ class Transfers:
         self.questions = deque(q for q in self.questions if q[0] is not job)
         self.prompt()
 
-    def submit(self, source, start, names, target, dest, edit_path=False, *, source_dirs=None):
+    def review_group(self, title, detail):
+        # All names must fit without pushing the default No button off screen.
+        dialog = Gtk.MessageDialog(
+            transient_for=self.app.window, modal=True, destroy_with_parent=True,
+            message_type=Gtk.MessageType.QUESTION, buttons=Gtk.ButtonsType.YES_NO, text=title,
+        )
+        dialog.set_default_response(Gtk.ResponseType.NO)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_size_request(360, 185)
+        review = Gtk.Label(xalign=0, yalign=0)
+        review.set_text(detail)
+        scroll.add(review)
+        dialog.get_message_area().add(scroll)
+        scroll.show_all()
+        try:
+            return dialog.run() == Gtk.ResponseType.YES
+        finally:
+            dialog.destroy()
+
+    def submit(self, source, start, names, target, dest, edit_path=False, *, source_dirs=None,
+               export=None):
         if not names or blocked(self.app, source, target):
             return
+        local_pin = None
+        if export is not None:
+            if target is not None or edit_path or not export(source, start):
+                return
+            try:
+                local_pin = vp_export.directory(dest)
+            except (OSError, ValueError):
+                notice(self.app, "Выберите доступную локальную папку без ссылок")
+                return
         epoch = self.app.ws.lock_epoch
         # Preserve the type snapshot for internal selections, including queued jobs.
         if not isinstance(names, tuple):
@@ -422,14 +455,17 @@ class Transfers:
                 return
         binding = [p.socket if p else None for p in (source, target)]
         heading = f"{location(source)} · {start}"
-        preview = names[:8]
+        preview = names if export is not None else names[:8]
         if source_dirs:
             heading = f"{location(source)} · Папок: {len(set(source_dirs))}"
             preview = [posixpath.join(d, n) for d, n in zip(source_dirs, preview)]
         detail = f"{heading}\n→ {location(target)} · {dest}\n\n" + "\n".join(preview)
-        if len(names) > 8:
+        if len(names) > len(preview):
             detail += f"\n… ещё {len(names) - 8}"
-        if edit_path:
+        if export is not None and (len(names) > 8 or len(detail) > 600):
+            if not self.review_group(f"Копировать: {len(names)}?", detail):
+                return
+        elif edit_path:
             dialog = Gtk.MessageDialog(
                 transient_for=self.app.window,
                 modal=True,
@@ -479,7 +515,15 @@ class Transfers:
             return
         if binding != [p.socket if p else None for p in (source, target)]:
             return
-        job = Job(source, start, names, target, dest, source_dirs=source_dirs)
+        if export is not None:
+            try:
+                if not export(source, start) or vp_export.directory(dest) != local_pin:
+                    return
+            except (OSError, ValueError):
+                return
+        job = Job(source, start, names, target, dest, source_dirs=source_dirs, local_pin=local_pin)
+        if export is not None and (not job.pins or not export(source, start, job)):
+            return
         self.pending.append(job)
         self.dispatch()
 
@@ -606,7 +650,7 @@ class Transfers:
             sides = (job.source, job.target)
             stale = any(p and (p.remote is not argv or not p.ready())
                         for p, argv in zip(sides, (job.src_argv, job.dst_argv)))
-            if job.resuming:
+            if job.resuming or job.local_pin:
                 try:
                     stale |= tuple(map(_binding, sides)) != tuple(zip(job.keys, job.pins))
                 except (ValueError, OSError):
@@ -1187,11 +1231,18 @@ class FilePanel(FileRows):
 
     def enable_drag(self):
         self.tree.connect("button-press-event", self.edit_popup)
+        targets = [internal_target()]
+        self.direct_save = None
+        if self.pane and self.pane.remote:
+            self.direct_save = vp_export.DirectSave.for_widget(self.tree)
+            if self.direct_save:
+                targets.append(Gtk.TargetEntry.new(vp_export.XDS, Gtk.TargetFlags.OTHER_APP, 3))
         self.tree.enable_model_drag_source(
-            Gdk.ModifierType.BUTTON1_MASK, [internal_target()], Gdk.DragAction.COPY
+            Gdk.ModifierType.BUTTON1_MASK, targets, Gdk.DragAction.COPY
         )
         self.tree.connect("drag-begin", self.drag_begin)
         self.tree.connect("drag-data-get", self.drag_get)
+        self.tree.connect("drag-failed", self.drag_failed)
         self.tree.connect("drag-end", self.drag_end)
         attach_drop(self.tree, self.pane, side=self)
 
@@ -1423,8 +1474,38 @@ class FilePanel(FileRows):
         if paths and self.pane.panel is self and self.pane.socket == token and self.pane.ready():
             self.app.transfers.submit(self.pane, start, names, None, paths[0])
 
+    def export_guard(self):
+        pane, listing, epoch = self.pane, self.cancel, self.app.ws.lock_epoch
+        if not pane or not pane.remote or not self.listed_pin:
+            return None
+        argv = pane.remote
+        try:
+            route, pin = _binding(pane)
+        except (OSError, ValueError):
+            return None
+        if not route or pin != self.listed_pin:
+            return None
+
+        def valid(source, start, job=None):
+            if (source is not pane or pane.remote is not argv or self.pane is not pane
+                    or blocked(self.app, pane, epoch=epoch) or not self.usable()
+                    or self.cancel is not listing or self.path != start
+                    or self.address.get_text() != start or self.listed_pin != pin):
+                return False
+            if job is not None:
+                return (job.keys[0], job.pins[0]) == (route, pin)
+            try:
+                return _binding(pane) == (route, pin)
+            except (OSError, ValueError):
+                return False
+
+        return valid
+
     def drag_begin(self, widget, context):
         self.app.drag = None
+        self.drag_context = context
+        self.export = self.export_dest = None
+        self.external_drop = False
         if blocked(self.app, self.pane):
             return
         names = self.selection()
@@ -1436,20 +1517,65 @@ class FilePanel(FileRows):
                 self.pane.socket if self.pane else None,
                 os.urandom(16),
             )
+            if self.direct_save and (guard := self.export_guard()):
+                self.direct_save.begin(context)
+                self.export = guard
+                context.connect("drop-performed", self.dropped)
+
+    def dropped(self, context, ts):
+        if self.drag_context == context:
+            window = context.get_dest_window()
+            self.external_drop = bool(window and window.get_window_type() == Gdk.WindowType.FOREIGN
+                                      and context.get_selected_action() == Gdk.DragAction.COPY)
 
     def drag_get(self, widget, context, data, info, ts):
         widget.stop_emission_by_name("drag-data-get")
         drag = self.app.drag
+        if self.drag_context != context:
+            return
+        if info == 3 and data.get_target().name() == vp_export.XDS:
+            # No direct write to the proposed leaf; never invite a fallback
+            # stream. Finish the gesture before displaying the queue's review.
+            data.set(data.get_target(), 8, b"E")
+            if self.export_dest is not None:
+                self.export_dest = False
+            elif self.direct_save and self.export and self.external_drop and drag:
+                try:
+                    self.export_dest = self.direct_save.read()
+                except (ValueError, OSError):
+                    self.export_dest = False
+            return
         if (
-            drag
+            info == 1 and data.get_target().name() == "application/x-vulporyn-files"
+            and (not self.direct_save or (context.get_dest_window()
+                 and context.get_dest_window().get_window_type() != Gdk.WindowType.FOREIGN))
+            and drag
             and drag[0] is self.pane
             and self.usable()
             and (not self.pane or self.pane.socket == drag[3])
         ):
+            self.export_dest = False  # Internal request always wins.
             data.set(data.get_target(), 8, drag[4])
 
-    def drag_end(self, *args):
+    def drag_failed(self, widget, context, reason):
+        if self.drag_context == context:
+            self.export_dest = False
+        return False
+
+    def drag_end(self, widget, context):
+        if self.drag_context != context:
+            return
+        drag, guard, dest = self.app.drag, self.export, self.export_dest
+        self.drag_context = self.export = self.export_dest = None
         self.app.drag = None
+        if guard and self.direct_save:
+            self.direct_save.clear()
+            if drag and dest:
+                def review():
+                    self.app.transfers.submit(*drag[:3], None, dest, export=guard)
+                    return False
+
+                GLib.idle_add(review)
 
 
 class CompactFiles:
@@ -1984,6 +2110,8 @@ def insert_paths(pane, paths):
         and pane.app.ws.page is page
         and not blocked(pane.app, pane, epoch=epoch)
     ):
+        if pane.suggest:
+            pane.suggest.reset()
         if hasattr(pane.term, "paste_text"):
             pane.term.paste_text(text)
         else:

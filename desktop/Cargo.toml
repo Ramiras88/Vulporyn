@@ -1,6 +1,6 @@
 [package]
 name = "vulporyn"
-version = "0.0.48"
+version = "0.0.56"
 edition = "2021"
 publish = false
 

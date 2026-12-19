@@ -293,6 +293,7 @@ static bool restore(HWND owner, Model& m, int index, Text& error) {
       if (auto ref = target(p)) {
         out = ssh_new(ref->address.c_str(), ref->auth, ref->key.c_str(), cols, rows);
         page.host[k] = {ref->name, ref->address, ref->color, ref->auth, ref->id};
+        if (ref->auth == 2) page.host[k].retrying.bind(retryToken(ref->id));
       } else if (p.id.empty()) {
         if (!p.directory.empty()) {
           out = workspace_local(t.cmd, cols, rows, p.directory.c_str(), p.directory.size());

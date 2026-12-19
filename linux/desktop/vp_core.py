@@ -1,5 +1,7 @@
 """Session identities and user actions. No GUI or network at import time."""
 
+from __future__ import annotations
+
 import ipaddress
 import json
 import math
@@ -13,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.0.48"
+VERSION = "0.0.56"
 AUTH = {"auto": "Автоматически", "password": "Пароль", "key": "SSH-ключ", "agent": "SSH-агент"}
 
 
@@ -45,6 +47,8 @@ class Page:
     axis: str = "horizontal"
     title: str = ""
     locked: bool = False
+    result: tuple | None = None  # latest unseen (pane, exit status), never persisted
+    inactive_since: int = 0
 
 
 class Workspace:
@@ -155,7 +159,7 @@ class Endpoint:
             + (f":{self.port}" if self.port != 22 else "")
         )
 
-    def commands(self, socket):
+    def commands(self, socket, *, strict=False):
         """Use a per-pane SSH master. No agent forwarding, config exec or password storage."""
         target = ((self.user + "@") if self.user else "") + self.host
         common = [
@@ -183,7 +187,8 @@ class Endpoint:
             "-o",
             "ServerAliveCountMax=3",
         ]
-        shell = common + ["-M", "-tt", "-o", "StrictHostKeyChecking=ask", "--", target]
+        checking = "StrictHostKeyChecking=yes" if strict else "StrictHostKeyChecking=ask"
+        shell = common + ["-M", "-tt", "-o", checking, "--", target]
         # If the master exits before mux attachment, even a new TCP connection is forbidden.
         files = common + [
             "-T",
@@ -264,8 +269,13 @@ class SSHProfile:
     key: str = ""
     favorite: bool = False
     color: str = ""
+    retry: str = ""
 
     def __post_init__(self):
+        if not isinstance(self.retry, str) or (
+            self.retry and (self.auth != "key" or not re.fullmatch("[0-9a-f]{96}", self.retry))
+        ):
+            raise ValueError("Проверьте разрешение на повторный вход.")
         if not isinstance(self.color, str) or (self.color and self.color not in PROFILE_COLORS):
             raise ValueError("Проверьте цвет профиля.")
         if (
@@ -294,11 +304,16 @@ class SSHProfile:
         # Always show the actual destination, not a nickname, for file operations.
         return self.endpoint.label
 
-    def commands(self, socket):
-        master, files = self.endpoint.commands(socket)
+    def commands(self, socket, *, batch=False):
+        if batch and self.auth != "key":
+            raise ValueError("Для автоповтора нужен SSH-ключ.")
+        master, files = self.endpoint.commands(socket, strict=batch)
         if self.auth == "auto":
             return master, files
         options = ["-o", "IdentityFile=none", "-o", "KbdInteractiveAuthentication=no"]
+        if batch:
+            options += ["-o", "BatchMode=yes", "-o", "ConnectionAttempts=1",
+                        "-o", "NumberOfPasswordPrompts=0", "-o", "AddKeysToAgent=no"]
         if self.auth == "password":
             options += [
                 "-o",
@@ -373,7 +388,7 @@ def ssh_details(target, *, ready, ended):
 
 
 def ssh_interrupted(status):
-    """Linux waitpid status from VTE: OpenSSH error (255) or signal, not shell logout."""
+    """Offer a manual action only: a remote shell can also deliberately exit 255."""
     signal = status & 0x7F
     return 0 < signal < 0x7F or status == (255 << 8)
 
@@ -511,7 +526,7 @@ class SSHBook:
             self.view = data["view"]
             self.items = []
             for row in data["items"]:
-                if not isinstance(row, dict) or set(row) - {"color"} != {
+                if not isinstance(row, dict) or set(row) - {"color", "retry"} != {
                     "address",
                     "name",
                     "group",
@@ -597,6 +612,7 @@ class SSHBook:
                 "key": p.key,
                 "favorite": p.favorite,
                 **({"color": p.color} if p.color else {}),
+                **({"retry": p.retry} if p.retry else {}),
             }
             for p in items
         ]
@@ -714,6 +730,9 @@ SHORTCUTS = {
     "paste2": ("Текст", "Вставить текст · 2", "Ctrl+Shift+V"),
     "paste3": ("Текст", "Вставить текст · 3", "Shift+Insert"),
     "search": ("Текст", "Поиск по выводу", "Ctrl+Shift+L"),
+    "commands": ("Текст", "Команды", "Ctrl+Shift+B"),
+    "fix": ("Текст", "Исправить ввод RU → EN", "Ctrl+Shift+Y"),
+    "suggest": ("Текст", "Подсказки команд", "Ctrl+Space"),
     "history_up": ("Текст", "История вверх", "Shift+PgUp"),
     "history_down": ("Текст", "История вниз", "Shift+PgDn"),
     "keys": ("Вкладки", "Горячие клавиши", "Ctrl+Shift+,"),
@@ -806,7 +825,7 @@ class Shortcuts:
                 ):
                     raise ValueError("Ошибка формата")
                 # Upgrades must not steal a previously assigned chord.
-                for cmd in ("quick_copy", "quick_paste", "compact", "search"):
+                for cmd in ("quick_copy", "quick_paste", "compact", "search", "commands", "fix", "suggest"):
                     if (
                         cmd not in data["overrides"]
                         and self.mapping[cmd] in data["overrides"].values()
