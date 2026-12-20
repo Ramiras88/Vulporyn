@@ -319,6 +319,11 @@
 !/branding/Vulporyn-themes.png
 !/branding/Vulporyn-hints-count.png
 !/branding/Vulporyn-hints-list.png
+!/branding/Vulporyn-diff.png
+!/branding/Vulporyn-terminal.png
+!/branding/Vulporyn-catalog.png
+!/branding/Vulporyn-sftp.png
+!/branding/Vulporyn-monitor.png
 
 # Never commit credentials, local configuration or diagnostic bundles.
 .env*
