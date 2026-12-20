@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn portable_managed_trust() {
+    let t = Target::parse("lab@127.0.0.1:2222", 0, "").unwrap();
+    let (a, vars) = t.config_mode(true).expect("isolated portable route");
+    assert_eq!(a, t.config_mode(true).unwrap().0);
+    assert_eq!(vars["SSH_ASKPASS_REQUIRE"], "never");
+    for opt in [
+        "StrictHostKeyChecking=ask",
+        "GlobalKnownHostsFile=none",
+        "HashKnownHosts=yes",
+        "PubkeyAuthentication=no",
+        "IdentityAgent=none",
+        "IdentityFile=none",
+        "GSSAPIAuthentication=no",
+        "HostbasedAuthentication=no",
+    ] {
+        assert!(a.iter().any(|s| s == opt), "{opt}");
+    }
+    let value = a
+        .iter()
+        .find_map(|s| s.strip_prefix("UserKnownHostsFile="))
+        .unwrap();
+    let file = PathBuf::from(value.trim_matches('"'));
+    let dir = file.parent().unwrap();
+    assert!(dir.starts_with(env::temp_dir()) && dir != env::temp_dir());
+    assert!(dir.is_dir() && !file.exists());
+    assert!(Target::parse("lab@127.0.0.1", 3, "")
+        .unwrap()
+        .config_mode(true)
+        .is_err());
+    std::fs::write(&file, b"fixture").unwrap();
+    clear_portable_trust();
+    assert!(!dir.exists());
+}
+
+#[test]
 fn retry_only_plain_managed_key_session() {
     let mut t = Target::parse("demo@127.0.0.1:2222", 0, "").unwrap();
     for auth in [0, 1, 3] {

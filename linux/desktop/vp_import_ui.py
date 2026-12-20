@@ -1,9 +1,9 @@
-"""OpenSSH preview inside the active SSH manager; no terminal actions."""
+"""SSH profile preview inside the active SSH manager; no terminal actions."""
 
 from pathlib import Path
 
 from vp_gtk import Gtk, Pango, label, pack, style
-from vp_import import Preview, read_config
+from vp_import import Preview, read_sources
 from vp_manager import VERTICAL, control, text
 
 STATUS = {
@@ -17,7 +17,7 @@ NOTICE = "Без переноса паролей и ключей. Подключ
 
 def choose_file(manager):
     dialog = Gtk.FileChooserDialog(
-        title="Выберите файл конфигурации OpenSSH", transient_for=manager.app.window,
+        title="Импорт SSH: OpenSSH, CSV, PuTTY, MobaXterm или Tabby", transient_for=manager.app.window,
         modal=True, destroy_with_parent=True, action=Gtk.FileChooserAction.OPEN,
     )
     dialog.set_local_only(True)
@@ -34,12 +34,14 @@ def choose_file(manager):
         if not path:
             return
         try:
-            model = Preview(manager.book, read_config(path))
+            format_name, rows = read_sources(path)
+            model = Preview(manager.book, rows, format_name)
         except ValueError as exc:
             manager.warn(str(exc))
             return
         if not model.rows:
-            manager.warn("Нет имён Host для импорта. Маски не создают профилей.")
+            manager.warn("Нет имён Host для импорта. Маски не создают профилей."
+                         if format_name == "OpenSSH" else f"Нет профилей для импорта из {format_name}.")
             return
         manager.preview = ImportPage(manager, model, Path(path).name)
         manager.layout()
@@ -55,10 +57,10 @@ def choose_file(manager):
 class ImportPage:
     def __init__(self, manager, model, filename):
         self.manager, self.model = manager, model
-        self.index, self.expanded = 0, False
+        self.index, self.expanded, self.narrow = 0, False, False
         manager.add.hide()
         manager.import_button.hide()
-        manager.title.set_text("Импорт из OpenSSH")
+        manager.title.set_text(f"Импорт из {model.format_name}")
         self.mode = manager.import_mode
         self.mode.show()
         self.box = style(Gtk.Box(orientation=VERTICAL, spacing=8), "import-page")
@@ -66,7 +68,7 @@ class ImportPage:
         source = pack(self.box, Gtk.Box(spacing=7))
         pack(source, Gtk.Image.new_from_icon_name("text-x-generic-symbolic", Gtk.IconSize.MENU))
         self.filename = pack(source, style(label(), "import-file"), True)
-        text(self.filename, filename if filename.isprintable() else "Файл OpenSSH")
+        text(self.filename, filename if filename.isprintable() else f"Файл {model.format_name}")
         pack(source, style(Gtk.Label(label="Группа"), "muted"))
         self.group = pack(source, Gtk.ComboBoxText())
         self.group.get_accessible().set_name("Группа для импорта")
@@ -74,7 +76,7 @@ class ImportPage:
             cell.set_property("ellipsize", Pango.EllipsizeMode.END)
             cell.set_property("max-width-chars", 16)
         self.group.set_size_request(118, -1)
-        for group in model.groups:
+        for group in model.group_labels:
             self.group.append_text(group)
         self.group.set_active(0)
         self.body = pack(self.box, Gtk.Box(spacing=8), True)
@@ -148,10 +150,11 @@ class ImportPage:
         panel.set_halign(Gtk.Align.CENTER)
         panel.set_valign(Gtk.Align.CENTER)
         panel.set_margin_top(0)
-        width = min(w - 12, 724 if self.expanded else 544)
+        width = min(w - 12, 710 if self.expanded else 528)
         height = min(h - 12, 190 + 39 * min(8, max(4, len(self.model.rows))))
         panel.set_size_request(width, height)
         narrow = width < 654 or h < 390
+        self.narrow = narrow
         self.mode.set_label("Компактно" if self.expanded else "Подробно")
         self.mode.set_tooltip_text(self.mode.get_label())
         self.details.set_visible(self.expanded)
@@ -189,15 +192,22 @@ class ImportPage:
         row = self.model.rows[self.index]
         text(self.name, row.name)
         text(self.address, row.endpoint.label if row.endpoint else "—")
-        text(self.destination, self.group.get_active_text())
+        allowed = self.index in self.model.allowed
+        choice = self.group.get_active()
+        destination = self.model.destination(row, choice) if choice >= 0 else ""
+        text(self.caption, "Группа" if allowed else "Импорт")
+        text(self.destination, (destination or "Без группы") if allowed else "Не добавляется")
         text(self.reason, row.reason or "Будет создан новый профиль SSH.")
-        text(self.message, NOTICE if self.expanded or not row.reason else row.reason)
+        note = NOTICE if self.expanded or not row.reason else row.reason
+        if self.expanded and self.narrow and allowed:
+            note = "Группа: " + self.destination.get_text()
+        text(self.message, note)
         style(self.message, "warning", not self.expanded and row.status in ("skip", "key"))
         style(self.reason, "warning", row.status in ("skip", "key"))
         count = len(self.model.selected)
         self.bulk.set_label("Снять все" if count else "Выбрать все")
         self.bulk.set_sensitive(bool(count or self.model.defaults))
-        self.save.set_sensitive(bool(count))
+        self.save.set_sensitive(bool(count) and choice >= 0)
         self.save.set_label(f"Добавить ({count})")
 
     def commit(self):
@@ -205,7 +215,7 @@ class ImportPage:
         if m.app.manager is not m or m.preview is not self or m.app.closed:
             return
         try:
-            saved = self.model.save(self.group.get_active_text())
+            saved = self.model.save(self.group.get_active())
         except ValueError as exc:
             m.warn(str(exc))
         except OSError:

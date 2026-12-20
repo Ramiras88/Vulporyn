@@ -48,7 +48,8 @@ extern "C" int credential_dialog(const wchar_t *endpoint,
   BOOL save = FALSE;
   DWORD flags = CREDUI_FLAGS_GENERIC_CREDENTIALS | CREDUI_FLAGS_ALWAYS_SHOW_UI |
                 CREDUI_FLAGS_KEEP_USERNAME | CREDUI_FLAGS_DO_NOT_PERSIST;
-  if (!passphrase && !GetEnvironmentVariableW(L"VULPORYN_TEST_DIR", nullptr, 0)) {
+  if (!passphrase && !GetEnvironmentVariableW(L"VULPORYN_TEST_DIR", nullptr, 0) &&
+      !GetEnvironmentVariableW(L"VULPORYN_NO_CREDENTIAL_STORE", nullptr, 0)) {
     flags |= CREDUI_FLAGS_SHOW_SAVE_CHECK_BOX;
     PCREDENTIALW record = nullptr;
     if (CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &record)) {

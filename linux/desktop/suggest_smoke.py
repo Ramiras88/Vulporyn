@@ -103,6 +103,8 @@ def toggle_menu(title):
     term.disconnect(handler)
     wait(lambda: app.popup and app.popup.get_mapped(), 'menu')
     toggle = next(item for item in app.popup.get_children() if item.get_label() == title)
+    if title == 'Подсказки команд':
+        toggle = next(item for item in toggle.get_submenu().get_children() if item.get_label() == 'Включить подсказки')
     toggle.activate()
     app.popup.popdown()
     pump(.35)
@@ -159,6 +161,10 @@ def denied(a):
     wait(lambda: b.foreground()[0], 'manual SSH master')
     pump(.5)
     raw_reader(b, 'manual-ssh')
+    # Managed SSH now has its own explicit draft when enabled (hints_smoke).
+    # The disabled binding must still not leak NUL to its raw reader.
+    toggle_menu('Подсказки команд')
+    assert not app.suggestions
     app.new(Endpoint.parse('lab@127.0.0.1:22102'))
     c = app.ws.focus
     wait(lambda: c.ready() and c.term.has_focus(), 'managed SSH')

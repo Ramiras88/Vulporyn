@@ -122,7 +122,8 @@ static void sync(HWND h, bool timer) {
       clear(h);
     } else if (timer && !state.left(now)) {
       const auto grant = spaces::retryToken(host.profileId);
-      const bool attempt = state.take(GetTickCount64(),available(h,page,slot) && vp_ssh_loss(slot),grant);
+      const bool approved = host.refreshPolicy() && !host.guard;
+      const bool attempt = state.take(GetTickCount64(),approved && available(h,page,slot) && vp_ssh_loss(slot),grant);
       clear(h);
       if (attempt) {
         highSurrogate = 0;

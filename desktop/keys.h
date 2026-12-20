@@ -6,6 +6,9 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <commctrl.h>
+#ifdef VP_PORTABLE
+#include "portable.h"
+#endif
 namespace keys {
 using S = std::wstring;
 enum Id {
@@ -114,6 +117,10 @@ constexpr Item items[] = {{L"Область слева", A + VK_LEFT},
                           {L"Список подсказок команд", C + VK_SPACE}};
 static_assert(std::size(items) == Count);
 using Map = std::array<int, Count>;
+#ifdef VP_PORTABLE
+Map loadPortable();
+bool savePortable(const Map &);
+#endif
 inline Map defaults() {
   Map v{};
   for (int i = 0; i < Count; i++)
@@ -165,14 +172,14 @@ inline S label(int n) {
     return s + wchar_t(k);
   }
 }
-inline bool valid(int id, int n) {
+inline bool valid(int id, int n, bool portableRules = false) {
   if (!n)
     return true;
   if (n < 0 || n > 2047)
     return false;
   int k = n & 255;
   bool f = k >= VK_F1 && k <= VK_F12;
-  if ((n & A) && (n & C) && id != QuickCopy && id != QuickPaste)
+  if ((n & A) && (n & C) && (portableRules ? f : id != QuickCopy && id != QuickPaste))
     return false;
   if ((n & A) && (k == VK_F4 || k == VK_TAB || k == VK_SPACE || k == VK_ESCAPE))
     return false;
@@ -211,6 +218,9 @@ inline void menuItem(HMENU m, int cmd, const wchar_t *title, int i) {
   AppendMenuW(m, MF_STRING, cmd, (S(title) + hint(i)).c_str());
 }
 inline std::filesystem::path path() {
+#ifdef VP_PORTABLE
+  if (portable::active()) return {};
+#endif
   wchar_t b[32768];
   auto n = GetEnvironmentVariableW(L"VULPORYN_TEST_DIR", b, 32768);
   bool test = n != 0;
@@ -225,16 +235,19 @@ inline std::filesystem::path path() {
     p /= L"Vulporyn";
   return p / L"keys-v1.bin";
 }
-inline void load() {
+inline bool readLocal(Map &out) {
   auto p = path();
+  if (p.empty())
+    return false;
   HANDLE f =
       CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
                   nullptr, OPEN_EXISTING, 0, nullptr);
   if (f == INVALID_HANDLE_VALUE)
-    return;
+    return GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND;
   DWORD bytes = 0;
   Map v = defaults();
-  const DWORD size = GetFileSize(f, nullptr);
+  LARGE_INTEGER length{};
+  const DWORD size = GetFileSizeEx(f, &length) && !length.HighPart ? length.LowPart : 0;
   const DWORD legacy = Upload * sizeof(int);
   bool ok = (size == sizeof v || size == legacy || size == Browser * sizeof(int) ||
              size == Dual * sizeof(int) || size == OutputSearch * sizeof(int) ||
@@ -243,7 +256,7 @@ inline void load() {
             ReadFile(f, v.data(), size, &bytes, nullptr) && bytes == size;
   CloseHandle(f);
   if (!ok)
-    return;
+    return false;
   if (size < sizeof v)
     for (int i = int(size / sizeof(int)); i < Count; i++)
       if (std::find(v.begin(), v.begin() + i, v[i]) != v.begin() + i)
@@ -251,10 +264,27 @@ inline void load() {
   for (int i = 0; i < Count; i++)
     if (!valid(i, v[i]) ||
         (v[i] && std::find(v.begin(), v.begin() + i, v[i]) != v.begin() + i))
-      return;
-  current = v;
+      return false;
+  out = v;
+  return true;
+}
+inline void load() {
+#ifdef VP_PORTABLE
+  if (portable::active()) {
+    current = loadPortable();
+    return;
+  }
+#endif
+  readLocal(current);
 }
 inline bool store(Map v) {
+#ifdef VP_PORTABLE
+  if (portable::active()) {
+    if (!savePortable(v)) return false;
+    current = v;
+    return true;
+  }
+#endif
   auto p = path();
   if (p.empty())
     return false;
@@ -290,7 +320,11 @@ inline void change(int n) {
     note = S(L"Занято: ") + items[other].name;
     return;
   }
-  if (!valid(row, n)) {
+  bool portableRules = false;
+#ifdef VP_PORTABLE
+  portableRules = portable::active();
+#endif
+  if (!valid(row, n, portableRules)) {
     note = L"Нужно Ctrl или Alt с клавишей либо F1–F12";
     return;
   }

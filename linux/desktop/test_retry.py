@@ -226,7 +226,7 @@ class GuardTest(unittest.TestCase):
         app.ws.page.locked = app.closed = False
         app.transfers.paused = []
         app.jobs = app.file_editor = app.editor = app.manager = app.sessions = app.session_workers = None
-        app.search = app.commands = app.spaces = app.compact = app.quick = app.drag = None
+        app.search = app.commands = app.spaces = app.compact = app.quick = app.drag = app.diff = None
         self.assertTrue(p.retry_safe())
 
     def test_reconnect_tooltip_mentions_profile_opt_in(self):
@@ -251,7 +251,8 @@ class GuardTest(unittest.TestCase):
         for obj, attr, value in ((p, 'live', False), (p, 'pid', 1), (p, 'ended', False), (p, 'automatic', True),
                                  (p, 'established', False), (p, 'retry_bar', None),
                                  (p, 'mux', True), (p, 'tmux', True), (p, 'manual', True), (app, 'closed', True),
-                                 (app, 'file_editor', True), (app, 'jobs', [1]), (app.transfers, 'paused', [1]),
+                                 (app, 'file_editor', True), (app, 'diff', True),
+                                 (app, 'jobs', [1]), (app.transfers, 'paused', [1]),
                                  (app, 'manager', True), (app.ws.page, 'locked', True), (app.ws, 'lock_epoch', 2),
                                  (app.ws, 'page', None), (app.reconnect_policy.enabled, 'return_value', False)):
             with self.subTest(attr=attr), patch.object(obj, attr, value):

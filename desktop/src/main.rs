@@ -12,7 +12,7 @@ struct Tab {
     copy: Vec<u16>,
 }
 extern "C" {
-    fn window_main(cmd: bool) -> i32;
+    fn window_main(cmd: bool, portable: bool) -> i32;
     fn notify_window();
 }
 #[cfg(test)]
@@ -77,16 +77,30 @@ unsafe extern "C" fn workspace_local(
         None => ptr::null_mut(),
     }
 }
-fn local_tab(cmd: bool, x: i32, y: i32, cwd: Option<PathBuf>) -> *mut Tab {
-    let sys = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
-    let pw =
-        PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join(r"PowerShell\7\pwsh.exe");
-    let path = if cmd {
-        sys.join("cmd.exe")
-    } else if pw.is_file() && !std::env::args_os().any(|a| a == "--windows-powershell") {
-        pw
+fn powershell7() -> Option<PathBuf> {
+    let base = PathBuf::from(std::env::var_os("ProgramFiles")?);
+    if !base.is_absolute() {
+        return None;
+    }
+    let exe = base.join(r"PowerShell\7\pwsh.exe");
+    exe.is_file().then_some(exe)
+}
+fn local_shell(cmd: bool) -> Option<PathBuf> {
+    if !cmd && !std::env::args_os().any(|a| a == "--windows-powershell") {
+        if let Some(exe) = powershell7() {
+            return Some(exe);
+        }
+    }
+    let sys = PathBuf::from(std::env::var_os("SystemRoot")?).join("System32");
+    Some(sys.join(if cmd {
+        "cmd.exe"
     } else {
-        sys.join(r"WindowsPowerShell\v1.0\powershell.exe")
+        r"WindowsPowerShell\v1.0\powershell.exe"
+    }))
+}
+fn local_tab(cmd: bool, x: i32, y: i32, cwd: Option<PathBuf>) -> *mut Tab {
+    let Some(path) = local_shell(cmd) else {
+        return ptr::null_mut();
     };
     make_tab(Session::start(
         &path.to_string_lossy(),
@@ -100,6 +114,10 @@ fn local_tab(cmd: bool, x: i32, y: i32, cwd: Option<PathBuf>) -> *mut Tab {
 #[no_mangle]
 extern "C" fn duplicate_tab(source: &Tab, x: i32, y: i32) -> *mut Tab {
     make_tab(source.pty.duplicate(x as usize, y as usize, notify))
+}
+#[no_mangle]
+extern "C" fn vp_take_clean_login(source: &Tab) -> bool {
+    source.pty.take_clean_login()
 }
 #[no_mangle]
 extern "C" fn vp_ssh_loss(source: &Tab) -> bool {
@@ -211,5 +229,10 @@ fn main() {
     if let Some(home) = std::env::var_os("USERPROFILE") {
         let _ = std::env::set_current_dir(home);
     }
-    std::process::exit(unsafe { window_main(cmd) })
+    let portable = std::env::args_os().skip(1).any(|a| a == "--portable-open");
+    let result = unsafe { window_main(cmd, portable) };
+    if portable {
+        ssh::clear_portable_trust();
+    }
+    std::process::exit(result)
 }

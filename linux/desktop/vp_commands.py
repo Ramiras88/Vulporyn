@@ -87,9 +87,10 @@ def decode(data):
 
 
 class Library:
-    def __init__(self, path):
+    def __init__(self, path, *, session=None):
+        self.session = session
         self.path = path
-        self.original = _read_book(path, LIMIT)
+        self.original = session.temporary('commands') if session is not None else _read_book(path, LIMIT)
         self.items = EXAMPLES if self.original is None else decode(self.original)
 
     def save(self, items):
@@ -101,9 +102,12 @@ class Library:
         ).encode('utf-8')
         if len(data) > LIMIT or decode(data) != items:
             raise ValueError('Проверьте размер и формат команд')
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with _lock_directory(self.path.parent):
-            if _read_book(self.path, LIMIT) != self.original:
-                raise ValueError('Файл изменился. Откройте команды заново')
-            _atomic_setting(self.path, data)
+        if self.session is not None:
+            self.session.remember('commands', self.original, data)
+        else:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with _lock_directory(self.path.parent):
+                if _read_book(self.path, LIMIT) != self.original:
+                    raise ValueError('Файл изменился. Откройте команды заново')
+                _atomic_setting(self.path, data)
         self.original, self.items = data, items

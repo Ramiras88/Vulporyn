@@ -40,7 +40,8 @@ def allowed(profile, path):
     if not current(profile):
         return False
     try:
-        return profile in SSHBook(path).items
+        return any(p.endpoint == profile.endpoint and p.for_session() == profile.for_session()
+                   for p in SSHBook(path).items)
     except (OSError, ValueError):
         return False
 

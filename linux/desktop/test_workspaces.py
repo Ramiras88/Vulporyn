@@ -116,7 +116,9 @@ class SavedSpaces(unittest.TestCase):
         self.first.current.panel = SimpleNamespace(path="/folder", loading=False)
         with self.assertRaises(ValueError):
             self.capture(profiles=[wrong])
-        item = self.capture(profiles=[p])
+        from dataclasses import replace
+        item = self.capture(profiles=[replace(p, last_seen=987654321, note="PRIVATE")])
+        self.assertNotIn("987654321", json.dumps(item))
         a = work.Spaces(self.path)
         a.save(item)
         for value in ("PRIVATE", "alice", "test.invalid", "agent", "Прод"):

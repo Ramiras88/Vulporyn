@@ -24,6 +24,28 @@ fn check_line(s: &Snapshot, row: u32, text: &str) {
 }
 
 #[test]
+fn synchronized_output_is_atomic_across_read_boundaries() {
+    let mut t = grid(50, 5, "ready");
+    let mut parser: Processor = Default::default();
+    for suffix in ["first", "second"] {
+        parser.advance(&mut t, b"\x1b[?2026h");
+        // A synchronized frame larger than a single PTY read, without
+        // filling the scrollback. No partial frame should reach search.
+        for _ in 0..5 {
+            parser.advance(&mut t, &[0; 65536]);
+        }
+        parser.advance(&mut t, b"\r\n");
+        parser.advance(&mut t, suffix.as_bytes());
+        assert!(parser.sync_bytes_count() > 256 * 1024);
+        assert_eq!(find(&mut capture(&t, 5, 0), suffix, 0, 4), 0);
+        parser.advance(&mut t, b"\x1b[?202");
+        parser.advance(&mut t, b"6l");
+        assert_eq!(parser.sync_bytes_count(), 0);
+        assert_eq!(find(&mut capture(&t, 5, 0), suffix, 0, 4), 1);
+    }
+}
+
+#[test]
 fn last_logical_rows_ignore_viewport_and_preserve_selection() {
     let mut t = grid(6, 2, "old\r\nabcdef12\r\n\r\nlast");
     t.scroll_display(Scroll::Top);

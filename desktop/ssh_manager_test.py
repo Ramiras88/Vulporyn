@@ -234,10 +234,159 @@ def layout_preferences(exe,tmp):
     finally:a.close()
 
 
+def catalog(exe,tmp):
+    root=Path(tmp)
+    store=root/'ssh-profiles.v1'
+    pref=root/'ssh-catalog-layout'
+    def field(s):return chr(len(s))+s
+    legacy='VSH1\1'+''.join('\0\3\1'+''.join(map(field,(f'web-{i:03}',f'ops@node{i}.example','Студия',''))) for i in range(500))
+    store.write_bytes(legacy.encode('utf-16le'))
+    def ctl(i):return g.GetDlgItem(h,i)
+    def send(i,msg,w=0,l=0):return g.SendMessage(ctl(i),msg,w,l)
+    def click(i):send(i,wc.BM_CLICK)
+    def select(i,n):
+        assert send(i,wc.CB_SETCURSEL,n)==n
+        g.SendMessage(h,wc.WM_COMMAND,i|(wc.CBN_SELCHANGE<<16),ctl(i))
+    def rect(i):return g.GetWindowRect(ctl(i))
+    def count():return send(104,wc.LB_GETCOUNT)
+    def size(width,height=760):
+        g.ShowWindow(a.h,wc.SW_RESTORE)
+        dpi=ctypes.windll.user32.GetDpiForWindow(a.h)
+        g.SetWindowPos(a.h,0,0,0,round(width*dpi/96),round(height*dpi/96),wc.SWP_NOZORDER|wc.SWP_NOACTIVATE)
+    def side():return rect(109)[2]<=rect(104)[0]
+    def top():return rect(109)[3]<=rect(104)[1]
+    a=App(exe,tmp)
+    try:
+        size(1100);h=a.manager(2)
+        assert count()==500 and top() and not pref.exists()
+        for i in range(2):
+            send(104,wc.LB_SETCURSEL,i);click(106)
+            ids={g.GetDlgCtrlID(w) for w in children(h)}
+            assert {212,213}<=ids,'missing tags and environment in the profile editor'
+            check_editor(h,editing=True)
+            select(213,1)
+            if i==0:
+                send(212,wc.WM_SETTEXT,0,'x'*33);click(208)
+                assert store.read_bytes()==legacy.encode('utf-16le') and g.IsWindowVisible(ctl(212))
+            send(212,wc.WM_SETTEXT,0,'#nginx, Релиз, NGINX');click(208)
+            assert count()==500 and send(104,wc.LB_GETCURSEL)==i
+        snapshot=store.read_bytes();assert snapshot.decode('utf-16le').startswith('VSH3\1')
+        send(101,wc.WM_SETTEXT,0,'web #NGINX #релиз');assert count()==2
+        select(109,1);select(116,1);select(117,1);click(108);assert count()==2
+        send(104,wc.LB_SETCURSEL,1);g.SendMessage(h,wc.WM_COMMAND,104|(wc.LBN_SELCHANGE<<16),ctl(104))
+        capture(h,'catalog-a');click(119)
+        assert side() and pref.read_bytes()==b'left\n' and send(104,wc.LB_GETCURSEL)==1
+        assert count()==2 and send(109,wc.CB_GETCURSEL)==1 and send(117,wc.CB_GETCURSEL)==1
+        capture(h,'catalog-b');click(122);assert count()==0
+        click(121);assert count()==2
+        click(118);assert count()==0;click(118);assert count()==2
+        send(104,wc.LB_SETCURSEL,1);size(680);wait(top,'narrow fallback')
+        assert pref.read_bytes()==b'left\n' and send(104,wc.LB_GETCURSEL)==1
+        capture(h,'catalog-narrow');size(1100,480);wait(side,'restore left filters')
+        assert rect(118)[3]<=rect(104)[3], 'left filter overlaps the selected server summary'
+        capture(h,'catalog-short')
+        click(119);assert top() and send(116,wc.CB_GETCURSEL)==1 and send(104,wc.LB_GETCURSEL)==1
+        click(119);assert store.read_bytes()==snapshot
+        send(101,wc.WM_SETTEXT,0,'ops@node4.example');assert count()==0,'quick entry bypassed filter'
+        send(101,wc.WM_SETTEXT,0,'ops@node');assert count()==0,'explicit host selected a longer address under filters'
+        send(101,wc.WM_SETTEXT,0,'ops@node1.example');assert count()==1
+        send(101,wc.WM_SETTEXT,0,'ops@NODE1.example:22');assert count()==1
+        send(101,wc.WM_SETTEXT,0,'OPS@node1.example');assert count()==0
+        send(101,wc.WM_SETTEXT,0,'ops@node1.example:2222');assert count()==0
+        print('PASS filtered route: exact host, case-sensitive login, default and alternate port')
+        click(107);assert count()==500
+        send(101,wc.WM_SETTEXT,0,'#ngin');assert count()==0
+        assert not any(c.name().lower()=='ssh.exe' for c in psutil.Process(a.p.pid).children(recursive=True))
+        print('PASS 500 legacy profiles, validation, exact multi-tag AND, filters, A/B selection, resize, no SSH')
+    finally:a.close()
+    a=App(exe,tmp)
+    try:
+        size(1100);h=a.manager(-1);assert g.GetClientRect(h)[2]<500,'drawer preference lost'
+        click(112);assert side();send(101,wc.WM_SETTEXT,0,'#релиз #nginx node1.example');assert count()==1
+        click(106);assert send(213,wc.CB_GETCURSEL)==1
+        assert send(212,wc.WM_GETTEXTLENGTH)==len('nginx релиз')
+        capture(h,'catalog-editor')
+        click(208);assert store.read_bytes()==snapshot
+        print('PASS restart, tagged round trip, independent SSH view and filter layout')
+    finally:a.close()
+
+
+def notes(exe,tmp):
+    """Private desktop only. Seed confirmed times; never start an SSH client."""
+    store=Path(tmp)/'ssh-profiles.v1'
+    def field(s):return chr(len(s.encode('utf-16le'))//2)+s
+    def profile(i):
+        return ('\0\3\1'+''.join(map(field,(f'node-{i}',f'ops@node{i}.invalid','Lab','','')))
+                +chr(4 if i==0 else 1)+field('web')+field(f'Note {i}')+'\0'+field(str(i)))
+    initial=('VSH4\2'+''.join(profile(i) for i in range(40))).encode('utf-16le')
+    store.write_bytes(initial)
+    a=App(exe,tmp)
+    def ctl(i):return g.GetDlgItem(h,i)
+    def send(i,msg,w=0,l=0):return g.SendMessage(ctl(i),msg,w,l)
+    def click(i):send(i,wc.BM_CLICK)
+    def select(i,n):
+        assert send(i,wc.CB_SETCURSEL,n)==n
+        g.SendMessage(h,wc.WM_COMMAND,i|(wc.CBN_SELCHANGE<<16),ctl(i))
+    def text(i):
+        out=ctypes.create_unicode_buffer(1100)
+        send(i,wc.WM_GETTEXT,len(out),ctypes.addressof(out));return out.value
+    def select_row(n):
+        assert send(104,wc.LB_SETCURSEL,n)==n
+        g.SendMessage(h,wc.WM_COMMAND,104|(wc.LBN_SELCHANGE<<16),ctl(104))
+    def size(width):
+        dpi=ctypes.windll.user32.GetDpiForWindow(a.h)
+        g.ShowWindow(a.h,wc.SW_RESTORE)
+        g.SetWindowPos(a.h,0,0,0,round(width*dpi/96),round(720*dpi/96),wc.SWP_NOZORDER|wc.SWP_NOACTIVATE)
+    def below():return g.GetWindowRect(ctl(133))[1]>=g.GetWindowRect(ctl(104))[3]
+    def state():
+        return (ctl(104),send(104,wc.LB_GETCURSEL),send(104,wc.LB_GETTOPINDEX),text(101),text(133),
+                [send(i,wc.CB_GETCURSEL) for i in (109,116,117)],send(104,wc.LB_GETCOUNT))
+    try:
+        size(1100);h=a.manager(2)
+        assert below() and text(133)=='Note 0' and not g.IsWindowVisible(ctl(131))
+        select(116,5);assert send(104,wc.LB_GETCOUNT)==1;click(107)
+        click(130);assert send(104,wc.LB_GETCOUNT)==39 and text(133)=='Note 39'
+        select(109,1);select(116,1);select(117,1);click(108);send(101,wc.WM_SETTEXT,0,'node #web')
+        select_row(12);send(104,wc.LB_SETTOPINDEX,10)
+        before=state();assert before[4]=='Note 27' and before[-1]==39
+        capture(h,'notes-compact')
+        click(132);assert state()==before and g.GetWindowRect(ctl(133))[0]>=g.GetWindowRect(ctl(104))[2]
+        capture(h,'notes-detail')
+        size(680);wait(below,'narrow note');assert state()==before
+        click(132);assert state()==before and store.read_bytes()==initial
+        g.PostMessage(ctl(101),wc.WM_KEYDOWN,wc.VK_F2,1)
+        wait(lambda:any(g.GetDlgCtrlID(c)==214 for c in children(h)),'note editor')
+        assert text(214)=='Note 27' and g.IsWindowVisible(ctl(215)) and not send(215,wc.BM_GETCHECK)
+        capture(h,'notes-editor')
+        g.PostMessage(ctl(214),wc.WM_KEYDOWN,wc.VK_RETURN,1)
+        wait(lambda:'\r\n' in text(214),'Enter inserts line break')
+        for bad in ('x'*513,'bad\u202e'):
+            send(214,wc.WM_SETTEXT,0,bad);click(208);assert store.read_bytes()==initial
+        value='  & echo $HOME\r\n🌍  '
+        send(214,wc.WM_SETTEXT,0,value);click(215);click(208)
+        assert text(133)==value and value.replace('\r','') in store.read_bytes().decode('utf-16le')
+        after=state();assert after[1:4]==before[1:4] and after[5:]==before[5:]
+        click(106);assert send(215,wc.BM_GETCHECK) and text(214)==value
+        select(213,4);assert not g.IsWindowVisible(ctl(215))
+        select(213,1);assert not send(215,wc.BM_GETCHECK)
+        send(214,wc.WM_SETTEXT,0,'');click(208)
+        assert value.replace('\r','') not in store.read_bytes().decode('utf-16le')
+        click(107);click(130);click(131);assert send(104,wc.LB_GETCOUNT)==0
+        click(107);assert send(104,wc.LB_GETCOUNT)==40
+        assert not any(c.name().lower()=='ssh.exe' for c in psutil.Process(a.p.pid).children(recursive=True))
+        print('PASS notes, HOME, guard reset, recent order and clear, compact/details state and narrow layout')
+    finally:a.close()
+
+
 if __name__=='__main__':
     ctypes.windll.user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
     with tempfile.TemporaryDirectory(dir='D:/AI/Hermes/cache/scratch') as t:
         exe=str(Path(sys.argv[1]).resolve())
-        smoke(exe,t)
-        editors(exe,t)
-        layout_preferences(exe,t)
+        if sys.argv[2:]==['catalog']:
+            catalog(exe,t)
+        elif sys.argv[2:]==['notes']:
+            notes(exe,t)
+        else:
+            smoke(exe,t)
+            editors(exe,t)
+            layout_preferences(exe,t)

@@ -3,6 +3,8 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr},
     path::PathBuf,
 };
+#[path = "monitor.rs"]
+mod monitor;
 #[path = "mux.rs"]
 mod mux;
 #[cfg(test)]
@@ -72,6 +74,68 @@ fn askpass_path() -> Option<String> {
     }
     Some(name.to_owned())
 }
+// Managed portable routes share trust only within this window. Never use
+// LOCALAPPDATA, files from the removable volume, or the user's SSH identities.
+struct WindowTrust {
+    dir: PathBuf,
+    _pin: std::fs::File,
+}
+static TRUST: std::sync::Mutex<Option<WindowTrust>> = std::sync::Mutex::new(None);
+
+fn portable_root() -> Result<PathBuf, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(alg: *mut std::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
+    }
+    let mut slot = TRUST.lock().map_err(|_| "trust lock")?;
+    if let Some(active) = &*slot {
+        return Ok(active.dir.clone());
+    }
+    let mut id = [0u8; 16];
+    if unsafe { BCryptGenRandom(std::ptr::null_mut(), id.as_mut_ptr(), 16, 2) } < 0 {
+        return Err("trust nonce".into());
+    }
+    let dir = env::temp_dir().join(format!("vp-{:032x}", u128::from_le_bytes(id)));
+    if !matches!(dir.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+        || !dir.is_absolute()
+        || dir
+            .to_str()
+            .ok_or("trust path")?
+            .contains(['%', '$', '\r', '\n', '"'])
+    {
+        return Err("trust path".into());
+    }
+    std::fs::create_dir(&dir).map_err(|_| "trust directory")?;
+    // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, shared read/write but not delete.
+    let pin = std::fs::OpenOptions::new()
+        .read(true)
+        .access_mode(0x81)
+        .share_mode(3)
+        .custom_flags(0x02200000)
+        .open(&dir)
+        .map_err(|_| "trust pin")?;
+    let info = pin.metadata().map_err(|_| "trust metadata")?;
+    if !info.is_dir() || info.file_attributes() & 0x400 != 0 {
+        return Err("trust link".into());
+    }
+    *slot = Some(WindowTrust {
+        dir: dir.clone(),
+        _pin: pin,
+    });
+    Ok(dir)
+}
+
+pub fn clear_portable_trust() {
+    if let Ok(mut slot) = TRUST.lock() {
+        if let Some(active) = slot.take() {
+            let _ = std::fs::remove_file(active.dir.join("known_hosts"));
+            drop(active._pin);
+            let _ = std::fs::remove_dir(active.dir);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Target {
     user: String,
@@ -251,6 +315,12 @@ impl Target {
     pub fn config(
         &self,
     ) -> Result<(Vec<String>, std::collections::HashMap<String, String>), String> {
+        self.config_mode(env::args_os().skip(1).any(|s| s == "--portable-open"))
+    }
+    fn config_mode(
+        &self,
+        portable: bool,
+    ) -> Result<(Vec<String>, std::collections::HashMap<String, String>), String> {
         let mut args = self.arguments();
         let mut vars = std::collections::HashMap::new();
         if !self.manual_options.is_empty() {
@@ -258,7 +328,30 @@ impl Target {
             vars.insert("SSH_ASKPASS_REQUIRE".into(), "never".into());
             return Ok((args, vars));
         }
-        let root = if let Some(tmp) = env::var_os("VULPORYN_TEST_DIR") {
+        let root = if portable {
+            if self.auth != 0
+                || (env::var_os("VULPORYN_TEST_DIR").is_some() && self.host != "127.0.0.1")
+            {
+                return Err("portable interactive login only".into());
+            }
+            let options = [
+                "IdentityAgent=none",
+                "IdentityFile=none",
+                "PubkeyAuthentication=no",
+                "GSSAPIAuthentication=no",
+                "HostbasedAuthentication=no",
+                "GlobalKnownHostsFile=none",
+                "HashKnownHosts=yes",
+                "VerifyHostKeyDNS=no",
+            ];
+            args.splice(
+                0..0,
+                options
+                    .into_iter()
+                    .flat_map(|o| ["-o".into(), o.to_owned()]),
+            );
+            portable_root()?
+        } else if let Some(tmp) = env::var_os("VULPORYN_TEST_DIR") {
             if self.host != "127.0.0.1" || self.auth == 0 || self.auth == 3 {
                 return Err("loopback fixture only".into());
             }
@@ -269,7 +362,9 @@ impl Target {
         if !root.is_absolute() || root.to_string_lossy().contains(['%', '$', '\r', '\n', '"']) {
             return Err("Invalid storage path".into());
         }
-        std::fs::create_dir_all(&root).map_err(|_| "storage")?;
+        if !portable {
+            std::fs::create_dir_all(&root).map_err(|_| "storage")?;
+        }
 
         let path = root
             .join("known_hosts")

@@ -38,6 +38,27 @@ fn suggest_prefix_order_and_boundaries() {
     assert_eq!(p.prefix(), "git s");
 }
 #[test]
+fn hints_local_policy_does_not_revive_stale_edits() {
+    vp_suggest_enable(true);
+    let input = |text| Prefix {
+        mode: MODE.load(Ordering::Relaxed),
+        ..prefix(text)
+    };
+    let old = input("git s");
+    assert!(old.valid());
+    vp_hint_policy(true, 4);
+    assert!(!input("git").valid());
+    assert!(input("git s").valid());
+    vp_hint_policy(false, 2);
+    assert!(vp_suggest_enabled());
+    assert!(!input("git s").valid());
+    vp_hint_policy(true, 2);
+    assert!(!old.valid());
+    assert!(input("gi").valid());
+    vp_suggest_enable(false);
+}
+
+#[test]
 fn suggest_only_safe_unique_commands() {
     let cmds = commands();
     assert_eq!(cmds.split('|').count(), DATA.lines().count());

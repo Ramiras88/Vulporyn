@@ -49,6 +49,147 @@ class LockTests(unittest.TestCase):
         self.app.set_locked(self.page, True)
         self.assertTrue(self.page.locked)
 
+    def test_dispose_retires_draft_even_before_replacement_activation(self):
+        p = self.b
+        p.box = Mock()
+        p.monitor = p.guard = p.cancellable = None
+        p.stop_events = p.release_transport = Mock()
+        self.app.history = h = Mock(origin=p)
+        p.dispose()
+        h.close.assert_called_once_with(False)
+
+    def test_return_held_across_history_dismissal_never_reaches_vte(self):
+        app = self.app
+        app.history = Mock()
+        app.history.keyboard.return_value = True
+        event = Mock(keyval=13, hardware_keycode=36, state=0)
+        with patch.object(self.ui.Gdk, 'keyval_name', return_value='Return'):
+            self.assertTrue(app.key(app.window, event))
+            self.assertIsNotNone(getattr(app, 'history_enter', None))
+            app.history = None
+            self.assertTrue(app.key(app.window, event))
+            release = app.window.connect.call_args.args[1]
+            release(app.window, event)
+            self.assertIsNone(app.history_enter)
+
+    def test_history_menu_requires_exact_origin_and_retires_on_lock_or_switch(self):
+        from vp_core import Endpoint, SSHProfile
+        app, p = self.app, self.b
+        app.keys = app.reconnect_policy = Mock()
+        app.chevron, app.tab_menu, app.themes_menu = Mock(), Mock(), Mock()
+        app.search = None
+        app.transfers.show = Mock()
+        target = SSHProfile(Endpoint.parse('lab@127.0.0.1:22101'), 'nickname')
+        p.endpoint, p.socket, p.tmux = target, '/socket', False
+        app.reconnect_policy.enabled.return_value = False
+        panel = Mock()
+        with patch.object(self.ui, 'menu_for') as menu, patch('pathlib.Path.is_socket', return_value=True), \
+                patch.object(os, 'tcgetpgrp', return_value=11, create=True), \
+                patch('vp_sessions.identity', return_value=(1, 2, 3)) as pin, \
+                patch.object(self.ui.Pane, 'monitor_interactive', return_value=True), \
+                patch.dict(sys.modules, vp_history_ui=panel):
+            app.menu()
+            actions = dict(menu.call_args.args[0])
+            self.assertIn('История Bash…', actions)
+            open_history = actions['История Bash…']
+            pin.return_value = (1, 2, 4)
+            open_history()
+            pin.return_value = (1, 2, 3)
+            for wrong in ('lab@127.0.0.1:22102', 'other@127.0.0.1:22101', 'lab@host:22101'):
+                p.endpoint = Endpoint.parse(wrong)
+                open_history()
+            p.endpoint = target
+            p.term.get_mapped.return_value = False
+            open_history()
+            p.term.get_mapped.return_value = True
+            panel.BashHistory.assert_not_called()
+            open_history()
+            panel.BashHistory.assert_called_once_with(p, p.monitor_route())
+            self.assertIs(app.history, panel.BashHistory.return_value)
+            app.history.origin = p
+            app.select(self.a)
+            app.history.close.assert_called_once()
+            app.history = None
+            app.select(p)
+            app.menu()
+            dict(menu.call_args.args[0])['История Bash…']()
+            app.history.close.reset_mock()
+            app.set_locked(self.page, True)
+            app.history.close.assert_called_once()
+            app.history = None
+            app.set_locked(self.page, False)
+            open_history()
+            self.assertIsNone(app.history)
+            p.endpoint = None  # Manual aliases/config cannot attest remote user or host key policy.
+            p.foreground = lambda: ('/socket', target.endpoint)
+            app.menu()
+            self.assertNotIn('История Bash…', dict(menu.call_args.args[0]))
+            p.term.feed_child.assert_not_called()
+
+    def test_monitor_menu_binds_manual_master_even_without_file_cache(self):
+        from vp_core import Endpoint
+        app, p = self.app, self.b
+        app.keys = app.reconnect_policy = Mock()
+        app.chevron, app.tab_menu, app.themes_menu = Mock(), Mock(), Mock()
+        app.transfers.show = Mock()
+        target = Endpoint.parse('lab-one')
+        p.mux, p.tmux = None, False
+        p.foreground = lambda: ('/socket', target)
+        panel = Mock()
+        with patch.object(self.ui, 'menu_for') as menu, patch('pathlib.Path.is_socket', return_value=True), \
+                patch.object(os, 'tcgetpgrp', return_value=33, create=True) as group, \
+                patch('vp_sessions.identity', return_value=(1, 2, 3)) as pin, \
+                patch.object(self.ui.Pane, 'monitor_interactive', return_value=True) as interactive, \
+                patch.dict(sys.modules, vp_monitor_ui=panel):
+            app.menu()
+            actions = dict(menu.call_args.args[0])
+            self.assertIn('Мониторинг SSH', actions)
+            toggle = actions['Мониторинг SSH']
+            panel.Monitor.assert_not_called()
+            pin.return_value = (1, 2, 4)
+            toggle()
+            pin.return_value = (1, 2, 3)
+            group.return_value = 44
+            toggle()
+            group.return_value = 33
+            p.foreground = lambda: (None, None)
+            toggle()
+            panel.Monitor.assert_not_called()
+            p.foreground = lambda: ('/socket', target)
+            interactive.return_value = False
+            toggle()
+            panel.Monitor.assert_not_called()
+            interactive.return_value = True
+            toggle()
+            panel.Monitor.assert_called_once()
+            self.assertIsNone(p.socket)
+            app.set_locked(self.page, True)
+            panel.Monitor.return_value.close.assert_called_once()
+
+    def test_monitor_locked_master_stops_borrower_only(self):
+        from vp_core import Endpoint
+        target = Endpoint.parse('lab-one')
+        p, borrower = self.b, self.other
+        p.mux = None
+        p.foreground = lambda: ('/socket', target)
+        borrower.endpoint, borrower.socket = target, '/socket'
+        borrower.mux = ('/socket', (1, 2, 3))
+        borrower.pid = 14
+        with patch.object(os, 'tcgetpgrp', side_effect=lambda fd: fd, create=True), \
+                patch.object(self.ui.Pane, 'monitor_interactive', return_value=True) as interactive, \
+                patch('vp_sessions.identity', return_value=(1, 2, 3)):
+            p.term.get_pty().get_fd.return_value = 33
+            borrower.term.get_pty().get_fd.return_value = 14
+            self.assertTrue(hasattr(borrower, 'monitor_route'))
+            self.assertEqual(borrower.monitor_route()[:3], ('/socket', (1, 2, 3), 33))
+            interactive.side_effect = lambda fd: fd != 33
+            self.assertIsNone(borrower.monitor_route())
+            interactive.side_effect = None
+            borrower.metrics = Mock()
+            self.app.set_locked(self.page, True)
+            borrower.metrics.close.assert_called_once()
+            self.assertIsNone(borrower.monitor_route())
+
     def test_locked_tab_refuses_stale_unlock_menu(self):
         app = self.app
         app.keys = app.reconnect_policy = Mock()
@@ -71,6 +212,144 @@ class LockTests(unittest.TestCase):
         self.b.pid = None
         self.app.set_locked(self.page, True)
         self.assertFalse(self.page.locked)
+
+    def test_prod_guard_before_spawn_both_panes_and_explicit_unlock(self):
+        from vp_core import Endpoint, SSHProfile
+        from dataclasses import replace
+
+        app, p = self.app, self.b
+        p.endpoint = SSHProfile(Endpoint.parse('ops@host'), 'box', environment='prod')
+        p.pid = None
+        self.assertTrue(hasattr(app, 'guard_start'))
+        self.assertTrue(app.guard_start(p))
+        self.assertFalse(self.page.locked)
+        self.assertIn('PROD', app.tab_title(self.page))
+        p.endpoint = replace(p.endpoint, guard=True)
+        app.transfers.pending.append(object())
+        self.assertFalse(app.guard_start(p))
+        self.assertFalse(self.page.locked)
+        app.transfers.pending.clear()
+        self.assertTrue(app.guard_start(p))
+        self.assertTrue(self.page.locked)
+        self.assertFalse(self.second.locked)
+        for pane in (p, self.a):
+            pane.term.set_input_enabled.assert_called_with(False)
+        p.pid = 12
+        app.set_locked(self.page, False)
+        for pane in (p, self.a):
+            pane.term.set_input_enabled.assert_called_with(True)
+        self.assertFalse(self.page.locked)
+
+    def test_login_time_only_after_private_master_is_ready(self):
+        from vp_core import Endpoint, SSHProfile, SSHBook
+        import tempfile
+        from pathlib import Path
+
+        app, p = self.app, self.b
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / 'hosts'
+            book = SSHBook(path)
+            saved = SSHProfile(Endpoint.parse('ops@host'), 'box', environment='prod', note='private', guard=True)
+            book.save(saved)
+            p.endpoint, p.start, p.tmux = saved.for_session(), home, False
+            app.runtime = lambda: home
+            p.ready = Mock(return_value=False)
+            app.manager = Mock()
+            with patch.object(self.ui, 'profile_file', return_value=path):
+                p.spawn()
+                p.started(p.term, 123, None)
+                self.assertIsNotNone(p.master_watch)
+                self.assertTrue(p.observe_master())
+                self.assertEqual(book.path.read_bytes(), book.snapshot)
+                p.ready.return_value = True
+                self.assertFalse(p.observe_master())
+                fresh = SSHBook(path)
+                self.assertGreater(fresh.items[0].last_seen, 0)
+                self.assertEqual(fresh.items[0].note, 'private')
+                app.manager.login_recorded.assert_called_once()
+                p.established = False
+                p.mux = ('fixture', 'id')
+                p.started(p.term, 124, None)
+                self.assertIsNone(p.master_watch)
+
+    def test_guarded_spawn_keeps_auth_separate_from_locked_pty(self):
+        from vp_core import Endpoint, SSHProfile, SSHBook
+        from pathlib import Path
+        import tempfile
+
+        app, p = self.app, self.b
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / 'hosts'
+            book = SSHBook(path)
+            p.endpoint = SSHProfile(Endpoint.parse('ops@host'), 'box', environment='prod',
+                                    auth='password', guard=True, note='private')
+            book.save(p.endpoint)
+            p.start, p.tmux = home, False
+            app.runtime = lambda: home
+            with patch.object(self.ui, 'profile_file', return_value=path):
+                p.spawn()
+            self.assertTrue(self.page.locked)
+            args = p.term.spawn_async.call_args.args
+            self.assertIn('SSH_ASKPASS_REQUIRE=force', args[3])
+            self.assertNotIn('private', repr(args))
+            self.assertIn('PreferredAuthentications=password', args[2])
+            self.assertFalse(p.endpoint.note)
+            p.term.set_input_enabled.assert_called_with(False)
+
+    def test_guard_does_not_downgrade_on_stale_launch(self):
+        import tempfile
+        from pathlib import Path
+        from dataclasses import replace
+        from vp_core import Endpoint, SSHProfile, SSHBook
+
+        app, p = self.app, self.b
+        with tempfile.TemporaryDirectory() as home:
+            path = Path(home) / 'hosts'
+            p.endpoint = SSHProfile(Endpoint.parse('ops@host'), environment='prod', guard=True)
+            SSHBook(path).save(replace(p.endpoint, guard=False))
+            app.runtime, app.drop = lambda: home, Mock(return_value=False)
+            p.start, p.tmux = home, False
+            with patch.object(self.ui, 'profile_file', return_value=path):
+                p.spawn()
+            app.drop.assert_called_once_with(p)
+            p.term.spawn_async.assert_not_called()
+
+    def test_prod_prompt_only_writes_a_confirmed_response_to_ssh(self):
+        ui = self.ui
+        self.assertTrue(hasattr(ui, 'prod_prompt'))
+        dlg = ui.Gtk.Dialog.return_value
+        entry = ui.Gtk.Entry.return_value
+        entry.get_text.return_value = 'synthetic'
+        dlg.run.return_value = ui.Gtk.ResponseType.CANCEL
+        with patch.object(ui.os, 'write') as write, patch.object(ui, 'Desktop', side_effect=AssertionError):
+            ui.prod_prompt('ops@host', 'Prompt', '')
+            write.assert_not_called()
+            dlg.run.return_value = ui.Gtk.ResponseType.OK
+            ui.prod_prompt('ops@host', 'Prompt', '')
+            write.assert_called_once_with(1, b'synthetic\n')
+            self.assertFalse(ui.Gtk.Entry.call_args.kwargs['visibility'])
+            write.reset_mock()
+            ui.prod_prompt('ops@host', 'Host key?', 'confirm')
+            write.assert_called_once_with(1, b'yes\n')
+
+    def test_portable_login_cannot_reach_local_storage(self):
+        import tempfile
+        from pathlib import Path
+        from vp_core import Endpoint, SSHProfile
+        from vp_portable import State, create, attach
+
+        app, p = self.app, self.b
+        with tempfile.TemporaryDirectory() as home, patch.object(self.ui, 'profile_file', side_effect=AssertionError):
+            path = Path(home).resolve() / 'drive'
+            p.endpoint = SSHProfile(Endpoint.parse('ops@host'), color='jade', environment='prod', guard=True)
+            create(path, State((p.endpoint,)), None)
+            app.portable = attach(path, None)
+            p.start, p.tmux = home, False
+            app.runtime = lambda: home
+            p.spawn()
+            p.started(p.term, 123, None)
+            self.assertFalse(p.observe_master())
+            self.assertGreater(attach(path, None).state.items[0].last_seen, 0)
 
     def test_locked_session_actions_cannot_restart_or_modify_split(self):
         app, p = self.app, self.b
@@ -180,14 +459,16 @@ class LockTests(unittest.TestCase):
         self.ui, self.files = vulporyn, vp_files
         self.notice = self.stack.enter_context(patch.object(vp_files, 'notice'))
         self.stack.enter_context(patch.object(vulporyn, 'notice', self.notice))
+        self.stack.enter_context(patch('vp_drop.notice', self.notice))
         self.app = app = vulporyn.Desktop.__new__(vulporyn.Desktop)
         app.ws, app.window, app.restyle = Workspace(), Mock(), Mock()
         app.closed = False
         app.compact = None
         app.quick = app.note = app.drag = app.clip = app.sessions = app.file_editor = None
         app.manager = app.editor = app.spaces = None
-        app.transfers = queue = vp_files.Transfers.__new__(vp_files.Transfers)
-        queue.app, queue.pending, queue.paused, queue.dispatch = app, [], [], Mock()
+        app._transfers = queue = vp_files.Transfers.__new__(vp_files.Transfers)
+        app.jobs = []
+        queue.app, queue.pending, queue.paused, queue.dispatch = app, app.jobs, [], Mock()
         self.a, self.b, self.other = [self.pane() for _ in range(3)]
         self.second = app.ws.add(self.other)
         self.page = app.ws.add(self.a)
@@ -198,7 +479,7 @@ class LockTests(unittest.TestCase):
         p.app, p.pid, p.term, p.live, p.ended = self.app, 11, Mock(), True, False
         p.title = 'shell'
         p.lost_bar = p.retry_bar = p.retry_button = None
-        p.endpoint = p.manual = p.remote = p.socket = p.panel = None
+        p.endpoint = p.manual = p.remote = p.socket = p.panel = p.mux = None
         p.foreground, p.ready = lambda: (p.socket, p.endpoint), lambda: True
         return p
 

@@ -1,7 +1,7 @@
 """Prepare a project-local Cargo path override, never edit the shared registry.
 
-Only the locked release archive is accepted. No network, package installation or
-runtime Python. Keep this patch small until upstream owns these four handles.
+Only locked release archives are accepted. No network, package installation or
+runtime Python. Keep local changes limited to the Win32 terminal hot path.
 """
 import hashlib
 import io
@@ -13,6 +13,8 @@ import tempfile
 
 CRATE = 'alacritty_terminal-0.26.0'
 SHA = 'bda177466b9524d59f1b12f0dd30b68696788e9992a7e959021c4a0ed96fcf59'
+VTE = 'vte-0.15.0'
+VTE_SHA = 'a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd'
 
 
 def change(path, edits):
@@ -27,7 +29,23 @@ def change(path, edits):
 def prepare(root):
     # Do not silently ship the original leak if the Cargo override is missing.
     with (root.parent / 'mod.rs').open('a', encoding='utf-8', newline='\n') as module:
-        module.write('\n#[cfg(windows)]\npub const VULPORYN_OWNED_HANDLES: () = ();\n')
+        module.write('\n#[cfg(windows)]\npub const VULPORYN_PTY_V2: () = vte::ansi::VULPORYN_LAZY_SYNC;\n')
+    # On Windows piper arms the next read wake only when polled empty. If
+    # parsing yields at the lock budget, continue on a fresh IOCP turn. This
+    # releases the terminal lock and lets queued input/shutdown run first.
+    change(root.parents[1] / 'event_loop.rs', [
+        # Also sizes both ConPTY staging pipes. This is a per-read chunk,
+        # not a limit on the stream, scrollback or synchronized updates.
+        ('pub(crate) const READ_BUFFER_SIZE: usize = 0x10_0000;', '''pub(crate) const READ_BUFFER_SIZE: usize = if cfg!(windows) { 256 * 1024 } else { 0x10_0000 };'''),
+        ('            if processed >= MAX_LOCKED_READ {\n                break;', '''            if processed >= MAX_LOCKED_READ {
+                #[cfg(windows)]
+                {
+                    use polling::os::iocp::{CompletionPacket, PollerIocpExt};
+                    let read = PollingEvent::readable(tty::PTY_READ_WRITE_TOKEN);
+                    self.poll.post(CompletionPacket::new(read))?;
+                }
+                break;'''),
+    ])
     # Hold the child-side pipe ends until startup completes, then drop them.
     # The process handle outlives the registered wait, not just CreateProcess.
     change(root / 'conpty.rs', [
@@ -76,24 +94,40 @@ def prepare(root):
     ])
 
 
+def unpack(cache, staging, crate, digest):
+    archive = next((data for p in cache.glob(f'*/{crate}.crate')
+                    if hashlib.sha256(data := p.read_bytes()).hexdigest() == digest), None)
+    if archive is None:
+        raise SystemExit(f'Missing verified {crate}; run cargo fetch --locked first.')
+    with tarfile.open(fileobj=io.BytesIO(archive), mode='r:gz') as package:
+        for f in package:
+            if not f.isfile() and not f.isdir():
+                raise ValueError('unexpected archive member')
+            package.extract(f, staging, filter='data')
+
+
 def main():
     cargo = Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo'))
     cache = cargo / 'registry' / 'cache'
-    archive = next((data for p in cache.glob(f'*/{CRATE}.crate')
-                    if hashlib.sha256(data := p.read_bytes()).hexdigest() == SHA), None)
-    if archive is None:
-        raise SystemExit('Missing verified terminal crate; run cargo fetch --locked first.')
     out = Path('target') / 'pty'
     out.mkdir(parents=True, exist_ok=True)
     key = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
     local = out / key
     with tempfile.TemporaryDirectory(dir=out) as name:
         staging = Path(name)
-        with tarfile.open(fileobj=io.BytesIO(archive), mode='r:gz') as package:
-            for f in package:
-                if not f.isfile() and not f.isdir():
-                    raise ValueError('unexpected archive member')
-                package.extract(f, staging, filter='data')
+        unpack(cache, staging, CRATE, SHA)
+        unpack(cache, staging, VTE, VTE_SHA)
+        # Reserve the original 2 MiB only on the first synchronized update.
+        # Do not change protocol limits, parser state or timeout handling.
+        change(staging / VTE / 'src/ansi.rs', [
+            ('buffer: Vec::with_capacity(SYNC_BUFFER_SIZE)', 'buffer: Vec::new()'),
+            ('            self.state.sync_state.buffer.extend(bytes);', '''            if self.state.sync_state.buffer.capacity() == 0 {
+                self.state.sync_state.buffer.reserve_exact(SYNC_BUFFER_SIZE);
+            }
+            self.state.sync_state.buffer.extend(bytes);'''),
+        ])
+        with (staging / VTE / 'src/ansi.rs').open('a', encoding='utf-8', newline='\n') as module:
+            module.write('\n#[doc(hidden)]\npub const VULPORYN_LAZY_SYNC: () = ();\n')
         prepare(staging / CRATE / 'src/tty/windows')
         if not local.exists():
             staging.rename(local)
@@ -104,7 +138,8 @@ def main():
             if manifest(local) != manifest(staging):
                 raise ValueError('Modified local override; rebuild in a clean target directory')
     config = out / 'override.toml'
-    config.write_text('paths = [' + json.dumps((local / CRATE).resolve().as_posix()) + ']\n', encoding='utf-8')
+    paths = [(local / crate).resolve().as_posix() for crate in (CRATE, VTE)]
+    config.write_text('paths = ' + json.dumps(paths) + '\n', encoding='utf-8')
 
 
 if __name__ == '__main__':

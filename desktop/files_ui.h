@@ -4,6 +4,19 @@
 #include <vector>
 
 struct Tab;
+namespace diffdock {
+// UI-thread only, one viewer for the source page, including both split panes.
+inline const Tab* anchor = nullptr;
+inline bool reading = false;
+inline float height(float h) {
+    float want = reading ? h * .58f : 153.f;
+    if (want > 520.f) want = 520.f;
+    if (want < 150.f) want = 150.f;
+    float room = h - 96.f;
+    if (room < 150.f) room = h - 30.f;
+    return room <= 0 ? 0 : (want < room ? want : room);
+}
+}
 // Window thread only. The lock owner must check both terminals of a split.
 bool tabInputLocked(const Tab* terminal);
 bool tabLockBusy(const Tab* terminal);

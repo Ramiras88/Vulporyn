@@ -238,7 +238,7 @@ class Retry(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((shell.received, shell.unexpected), (len(shell.expected), 0),
                                  f'probe mismatch or replay on transport {peer.number}')
 
-    async def connect(self, enabled=True, *, beside=False):
+    async def connect(self, enabled=True, *, beside=False, guarded=False):
         m = self.ui.manager(2)  # catalog, WM_COMMAND 303
         self.assertEqual(g.GetWindow(self.owned(m), wc.GW_OWNER), self.main)
         self.click(m, 102)
@@ -250,6 +250,12 @@ class Retry(unittest.IsolatedAsyncioTestCase):
             buf = c.create_unicode_buffer(value)
             self.assertTrue(self.send(self.control(m, number), wc.WM_SETTEXT, 0, c.addressof(buf)))
         self.assertEqual(self.send(self.control(m, CHECK), wc.BM_GETCHECK), 0, 'not opt-in')
+        if guarded:
+            environment = self.control(m, 213)
+            self.assertEqual(self.send(environment, wc.CB_SETCURSEL, 1), 1)
+            self.send(m, wc.WM_COMMAND, (wc.CBN_SELCHANGE << 16) | 213, environment)
+            self.click(m, 215)
+            self.assertEqual(self.send(self.control(m, 215), wc.BM_GETCHECK), 1)
         if enabled:
             self.click(m, CHECK)
         self.assertEqual(self.send(self.control(m, CHECK), wc.BM_GETCHECK), int(enabled))
@@ -369,6 +375,146 @@ class Retry(unittest.IsolatedAsyncioTestCase):
         self.send(self.main, wc.WM_NULL)  # a hung window is not a successful negative case
         self.assertTrue(all(p.closed for p in self.peers))
         print(f'no retry for {monotonic() - start:.2f}s; transports/auth/shells={self.counts()}')
+
+    async def test_catalog_open(self):
+        peer = await self.connect(enabled=True)
+        m = self.ui.manager(2)
+        self.click(m, 106)
+        tags = c.create_unicode_buffer('nginx, фронт')
+        self.send(self.control(m, 212), wc.WM_SETTEXT, 0, c.addressof(tags))
+        self.click(m, 208)
+        self.click(m, 106)
+        self.assertEqual(self.send(self.control(m, CHECK), wc.BM_GETCHECK), 1)
+        self.click(m, 209)
+        # Same destination, different saved profile: it must not appear open.
+        self.click(m, 102)
+        for number, value in ((201, 'Different'), (202, self.address)):
+            buf = c.create_unicode_buffer(value)
+            self.send(self.control(m, number), wc.WM_SETTEXT, 0, c.addressof(buf))
+        self.click(m, 208)
+        rows = self.control(m, 104)
+        self.assertEqual(self.send(rows, wc.LB_GETCOUNT), 2)
+        self.click(m, 118)
+        self.assertEqual(self.send(rows, wc.LB_GETCOUNT), 1)
+        query = c.create_unicode_buffer('#фронт')
+        self.send(self.control(m, 101), wc.WM_SETTEXT, 0, c.addressof(query))
+        self.assertEqual(self.send(rows, wc.LB_GETCOUNT), 1)
+        peer.shells[0].channel.exit(0)
+        await self.exited(peer, 0)
+        await self.until(lambda: self.send(rows, wc.LB_GETCOUNT) == 0, 'stale open profile')
+        self.click(m, 118)
+        self.assertEqual(self.send(rows, wc.LB_GETCOUNT), 1)
+        self.click(m, 103)
+        self.verify(1, 1)
+        print('PASS catalog: exact live profile, retry preserved, removed on exit, no extra SSH or input')
+
+    async def test_prod_unfiltered_address(self):
+        # The named examples only exercise selection. Enter is sent solely to
+        # the disposable loopback endpoint, using a fresh key and host pin.
+        def field(value):
+            return chr(len(value.encode('utf-16le')) // 2) + value
+
+        def row(name, address, guard):
+            fields = ''.join(map(field, (name, address, 'Lab', self.key, '')))
+            return ('\2\0' + chr(not guard) + fields + '\1' + field('')
+                    + field(name) + chr(guard) + field('0'))
+
+        padded = self.address.replace(':', ':0')
+        book = ('VSH4\2' + row('Protected', 'ops@node.example', True)
+                + row('Other port', 'ops@node.example:2222', False)
+                + row('Explicit', 'ops@other.example:022', True)
+                + row('IPv6', 'ops@[2001:db8::1]', True)
+                + row('Writable favorite', padded, False)
+                + row('Protected loopback', self.address, True))
+        (self.app / 'ssh-profiles.v1').write_bytes(book.encode('utf-16le'))
+        m = self.ui.manager(2)
+        search = self.control(m, 101)
+        rows = self.control(m, 104)
+
+        def query(value, note):
+            buf = c.create_unicode_buffer(value)
+            self.assertTrue(self.send(search, wc.WM_SETTEXT, 0, c.addressof(buf)))
+            self.assertEqual(self.send(rows, wc.LB_GETCURSEL), 0)
+            self.assertEqual(bool(self.visible(m, 106)), bool(note), 'quick vs saved profile')
+            if note:
+                self.assertEqual(self.text(self.control(m, 133)), note)
+
+        try:
+            query('ops@NODE.example:22', 'Protected')
+            query('ops@node.example:0022', 'Protected')
+            query('ops@OTHER.example', 'Explicit')
+            query('ops@node.example:02222', 'Other port')
+            query('ops@[2001:DB8::1]:022', 'IPv6')
+            query('ops@[2001:db8:0:0:0:0:0:1]', 'IPv6')
+            query('OPS@node.example', None)
+            query('ops@node.example:222', None)
+            query(padded, 'Protected loopback')
+            self.assertEqual(self.send(rows, wc.LB_GETCOUNT), 2)
+            self.verify(0, 0)
+            print('PASS unfiltered saved route, case-sensitive user, host, IPv6, numeric port and guarded duplicate')
+            g.PostMessage(search, wc.WM_KEYDOWN, wc.VK_RETURN, 1)
+            await self.until(lambda: not g.IsWindow(m), 'Enter did not open the saved profile')
+        finally:
+            if g.IsWindow(m):
+                self.click(m, 103)
+        peer = await self.transport(1)
+        self.type_probe(b'blocked')
+        await asyncio.sleep(.5)
+        self.verify(1, 1)
+        self.send(self.main, wc.WM_COMMAND, 50024)
+        await self.finish(peer, normal=True)
+        print('PASS equivalent address Enter: no input before unlock, fresh input only after unlock')
+
+    async def test_prod_guard(self):
+        peer = await self.connect(enabled=False, guarded=True)
+        self.type_probe(b'blocked')
+        await asyncio.sleep(.5)
+        self.assertEqual((peer.shells[0].received, peer.shells[0].unexpected), (0, 0))
+        self.send(self.main, wc.WM_COMMAND, 50024)
+        await self.finish(peer, normal=True)
+        await self.until(lambda: self.visible(self.main, MANUAL), 'session exit not seen')
+        self.recent_count(1)
+        print('PASS PROD: blocked until unlock; clean exit in recent profiles')
+
+    async def test_prod_guard_split(self):
+        peer = await self.connect(enabled=False, beside=True, guarded=True)
+        self.type_probe(b'blocked')
+        self.send(self.main, wc.WM_COMMAND, 204)
+        self.type_probe(b'echo locked>split-guard.txt')
+        self.send(self.main, wc.WM_CHAR, wc.VK_RETURN, 1)
+        await asyncio.sleep(.45)
+        marker = self.app / 'split-guard.txt'
+        self.assertFalse(marker.exists())
+        self.assertEqual((peer.shells[0].received, peer.shells[0].unexpected), (0, 0))
+        self.send(self.main, wc.WM_COMMAND, 50024)
+        self.type_probe(b'echo unlocked>split-guard.txt')
+        self.send(self.main, wc.WM_CHAR, wc.VK_RETURN, 1)
+        await self.until(lambda: marker.exists() and marker.stat().st_size, 'left CMD did not unlock')
+        self.assertEqual(marker.read_bytes().strip(), b'unlocked')
+        self.send(self.main, wc.WM_COMMAND, 204)
+        await self.finish(peer, normal=True)
+        print('PASS PROD: both CMD and SSH locked, fresh input after unlock')
+
+    def recent_count(self, wanted):
+        m = self.ui.manager(2)
+        rows = self.control(m, 104)
+        self.assertEqual(self.send(rows, wc.LB_GETCOUNT), 1)
+        self.click(m, 130)
+        # Empty results hide the list behind the empty-state label.
+        self.assertEqual(get_item(wt.HWND(self.owned(m)), 104), rows)
+        self.assertEqual(self.send(rows, wc.LB_GETCOUNT), wanted)
+        self.assertEqual(bool(g.IsWindowVisible(rows)), bool(wanted))
+        self.click(m, 130)
+        self.assertEqual(self.send(self.control(m, 104), wc.LB_GETCOUNT), 1)
+        self.click(m, 103)
+
+    async def test_refused_not_recent(self):
+        self.deny = 1
+        await self.connect(enabled=False)
+        await self.until(lambda: self.visible(self.main, MANUAL), 'missing manual fallback')
+        self.recent_count(0)
+        self.verify(1, 0)
+        print('PASS failed login not recorded')
 
     async def test_once(self):
         dropped = await self.countdown()

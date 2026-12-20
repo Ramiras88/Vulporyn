@@ -1,6 +1,12 @@
-//! Restricted, data-only OpenSSH import. Never run ssh -G: even that can run Match exec.
+//! Data-only SSH import. Never run ssh -G: even that can run Match exec.
 use crate::ssh::Target;
 use std::collections::{HashMap, HashSet};
+
+#[path = "ssh_sources.rs"]
+mod sources;
+#[path = "ssh_tabby.rs"]
+mod tabby;
+use sources::parse_sources;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 #[repr(u32)]
@@ -12,11 +18,41 @@ enum Status {
     Duplicate,
     ManualKey,
     Proxy,
+    Protocol,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+enum Format {
+    OpenSSH,
+    Csv,
+    Putty,
+    Moba,
+    Tabby,
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        Self::Ready
+    }
+}
+
+#[derive(Default, Debug)]
+struct SourceRow {
+    name: String,
+    host: String,
+    user: String,
+    port: String,
+    group: String,
+    status: Status,
+}
+
+#[derive(Debug)]
 struct Row {
     name: String,
     address: String,
     status: Status,
+    group: String,
+    format: Format,
 }
 #[derive(Debug, PartialEq)]
 #[repr(u32)]
@@ -25,6 +61,9 @@ enum Error {
     Complex,
     Bounds,
     Empty,
+    Format,
+    Encrypted,
+    Csv,
 }
 #[derive(Default)]
 struct Settings {
@@ -161,16 +200,21 @@ impl Settings {
         self.blocked = self.blocked.or(other.blocked);
     }
     fn row(self, name: String) -> Row {
+        let valid = !name.starts_with(['-', '.'])
+            && !name.contains("..")
+            && name.len() <= 96
+            && (!name.contains(':') || name.parse::<std::net::Ipv6Addr>().is_ok());
+        self.validated(name, valid)
+    }
+    fn validated(self, name: String, valid: bool) -> Row {
         let mut row = Row {
             name,
             address: String::new(),
             status: Status::Invalid,
+            group: String::new(),
+            format: Format::OpenSSH,
         };
-        if row.name.starts_with(['-', '.'])
-            || row.name.contains("..")
-            || row.name.len() > 96
-            || (row.name.contains(':') && row.name.parse::<std::net::Ipv6Addr>().is_err())
-        {
+        if !valid {
             return row;
         }
         let Some(user) = self.user else {
@@ -234,6 +278,22 @@ impl Settings {
 struct Existing {
     names: HashSet<String>,
     endpoints: HashSet<String>,
+}
+
+impl Existing {
+    fn check(&mut self, row: &mut Row) -> Result<(), Error> {
+        if matches!(row.status, Status::Ready | Status::ManualKey) {
+            let key = endpoint(&row.address).ok_or(Error::Syntax)?;
+            let name = row.name.to_lowercase();
+            if self.names.contains(&name) || self.endpoints.contains(&key) {
+                row.status = Status::Duplicate;
+            } else {
+                self.names.insert(name);
+                self.endpoints.insert(key);
+            }
+        }
+        Ok(())
+    }
 }
 
 // Canonicalize host, IPv6 and port, but not the case-sensitive login.
@@ -370,16 +430,7 @@ fn parse_config(bytes: &[u8], mut existing: Existing) -> Result<Vec<Row>, Error>
             continue;
         }
         let mut row = s.row(n);
-        if matches!(row.status, Status::Ready | Status::ManualKey) {
-            let key = endpoint(&row.address).ok_or(Error::Syntax)?;
-            let name = row.name.to_ascii_lowercase();
-            if existing.names.contains(&name) || existing.endpoints.contains(&key) {
-                row.status = Status::Duplicate;
-            } else {
-                existing.names.insert(name);
-                existing.endpoints.insert(key);
-            }
-        }
+        existing.check(&mut row)?;
         rows.push(row);
     }
     if rows.is_empty() {
@@ -405,7 +456,14 @@ unsafe extern "C" fn vp_ssh_import(
     saved: *const Saved,
     count: usize,
     context: *mut std::ffi::c_void,
-    emit: extern "C" fn(*mut std::ffi::c_void, *const u16, *const u16, u32) -> bool,
+    emit: extern "C" fn(
+        *mut std::ffi::c_void,
+        *const u16,
+        *const u16,
+        u32,
+        *const u16,
+        u32,
+    ) -> bool,
 ) -> u32 {
     if data.is_null() || size > 1024 * 1024 || count > 4096 || (count > 0 && saved.is_null()) {
         return Error::Bounds as u32;
@@ -418,19 +476,27 @@ unsafe extern "C" fn vp_ssh_import(
         }
         let name = String::from_utf16_lossy(std::slice::from_raw_parts(p.name, p.name_len));
         let addr = String::from_utf16_lossy(std::slice::from_raw_parts(p.address, p.address_len));
-        seen.names.insert(name.to_ascii_lowercase());
+        seen.names.insert(name.to_lowercase());
         if let Some(key) = endpoint(&addr) {
             seen.endpoints.insert(key);
         }
     }
-    let rows = match parse_config(std::slice::from_raw_parts(data, size), seen) {
+    let rows = match parse_sources(std::slice::from_raw_parts(data, size), seen) {
         Ok(rows) => rows,
         Err(e) => return e as u32,
     };
     for r in rows {
         let name: Vec<_> = r.name.encode_utf16().chain([0]).collect();
         let addr: Vec<_> = r.address.encode_utf16().chain([0]).collect();
-        if !emit(context, name.as_ptr(), addr.as_ptr(), r.status as u32) {
+        let group: Vec<_> = r.group.encode_utf16().chain([0]).collect();
+        if !emit(
+            context,
+            name.as_ptr(),
+            addr.as_ptr(),
+            r.status as u32,
+            group.as_ptr(),
+            r.format as u32,
+        ) {
             return Error::Bounds as u32;
         }
     }

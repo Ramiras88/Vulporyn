@@ -11,11 +11,11 @@ import shlex
 import stat
 import tempfile
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-VERSION = "0.0.56"
+VERSION = "0.1.0"
 AUTH = {"auto": "Автоматически", "password": "Пароль", "key": "SSH-ключ", "agent": "SSH-агент"}
 
 
@@ -49,6 +49,7 @@ class Page:
     locked: bool = False
     result: tuple | None = None  # latest unseen (pane, exit status), never persisted
     inactive_since: int = 0
+    hints_muted: bool = False  # Tab lifetime, shared across both panes.
 
 
 class Workspace:
@@ -260,6 +261,21 @@ PROFILE_COLORS = {
 }
 
 
+ENVIRONMENTS = {"": "Не задано", "prod": "Рабочее", "test": "Тестовое", "dev": "Разработка",
+                "home": "Дом · HOME"}
+NOTE_FORBIDDEN = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f\ud800-\udfff\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
+
+
+def parse_tags(text):
+    """Editor's comma/space list; preserve the first spelling of each tag."""
+    tags = {}
+    for token in re.split(r"[, ]+", text):
+        if token:
+            name = token.removeprefix("#")
+            tags.setdefault(name.casefold(), name)
+    return tuple(tags.values())
+
+
 @dataclass(frozen=True)
 class SSHProfile:
     endpoint: Endpoint
@@ -270,8 +286,27 @@ class SSHProfile:
     favorite: bool = False
     color: str = ""
     retry: str = ""
+    tags: tuple[str, ...] = ()
+    environment: str = ""
+    note: str = field(default="", repr=False)
+    guard: bool = False
+    last_seen: int = field(default=0, repr=False)
 
     def __post_init__(self):
+        if (not isinstance(self.note, str) or len(self.note) > 512 or NOTE_FORBIDDEN.search(self.note)
+                or len(self.note.encode("utf-16-le")) > 1024):
+            raise ValueError("Заметка: до 512 единиц UTF-16, без управляющих символов, кроме перевода строки.")
+        if type(self.guard) is not bool or (self.guard and self.environment != "prod"):
+            raise ValueError("Запуск в режиме «Только просмотр» доступен только для PROD.")
+        if type(self.last_seen) is not int or not 0 <= self.last_seen <= 9999999999:
+            raise ValueError("Проверьте время входа в профиль.")
+        if not isinstance(self.environment, str) or self.environment not in ENVIRONMENTS:
+            raise ValueError("Проверьте окружение профиля.")
+        if (not isinstance(self.tags, tuple) or len(self.tags) > 12
+                or any(not isinstance(t, str) or not 1 <= len(t) <= 32 or not t.isprintable()
+                       or re.search(r"[,\s#]", t) for t in self.tags)
+                or len({t.casefold() for t in self.tags}) != len(self.tags)):
+            raise ValueError("До 12 разных тегов по 32 символа. Разделитель — запятая или пробел.")
         if not isinstance(self.retry, str) or (
             self.retry and (self.auth != "key" or not re.fullmatch("[0-9a-f]{96}", self.retry))
         ):
@@ -303,6 +338,10 @@ class SSHProfile:
     def label(self):
         # Always show the actual destination, not a nickname, for file operations.
         return self.endpoint.label
+
+    def for_session(self):
+        """Private catalog text and login times are not connection parameters."""
+        return replace(self, note="", last_seen=0) if self.note or self.last_seen else self
 
     def commands(self, socket, *, batch=False):
         if batch and self.auth != "key":
@@ -462,6 +501,24 @@ def set_editor_layout(path, layout):
         _atomic_setting(setting, (layout + "\n").encode("ascii"))
 
 
+def filter_layout(path):
+    try:
+        raw = _read_book(path.with_name("ssh-filter-layout"), 16)
+    except (OSError, ValueError):
+        raw = None
+    return "left" if raw == b"left\n" else "row"
+
+
+def set_filter_layout(path, layout):
+    if layout not in ("row", "left"):
+        raise ValueError("Неизвестное расположение фильтров SSH.")
+    setting = path.with_name("ssh-filter-layout")
+    setting.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _lock_directory(setting.parent):
+        _read_book(setting, 16)
+        _atomic_setting(setting, (layout + "\n").encode("ascii"))
+
+
 class ReconnectPolicy:
     """Opt-out, independent of the address book. Never persist a reconnect target."""
 
@@ -513,11 +570,17 @@ class SSHBook:
             self.items = [SSHProfile(e) for e in endpoints.values()]
             return
         try:
-            data = json.loads(self.snapshot.decode("utf-8"))
+            def unique_fields(pairs):
+                fields = dict(pairs)
+                if len(fields) != len(pairs):
+                    raise ValueError
+                return fields
+
+            data = json.loads(self.snapshot.decode("utf-8"), object_pairs_hook=unique_fields)
             if (
                 not isinstance(data, dict)
                 or set(data) != {"version", "view", "items"}
-                or data["version"] != 1
+                or type(data["version"]) is not int or data["version"] != 1
                 or data["view"] not in self.views
                 or not isinstance(data["items"], list)
                 or len(data["items"]) > self.max_profiles
@@ -526,7 +589,8 @@ class SSHBook:
             self.view = data["view"]
             self.items = []
             for row in data["items"]:
-                if not isinstance(row, dict) or set(row) - {"color", "retry"} != {
+                optional = {"color", "retry", "tags", "environment", "note", "guard", "last_seen"}
+                if not isinstance(row, dict) or set(row) - optional != {
                     "address",
                     "name",
                     "group",
@@ -535,6 +599,10 @@ class SSHBook:
                     "favorite",
                 }:
                     raise ValueError
+                if "tags" in row:
+                    if not isinstance(row["tags"], list) or len(row["tags"]) > 12:
+                        raise ValueError
+                    row["tags"] = tuple(row["tags"])
                 self.items.append(SSHProfile(Endpoint.parse(row.pop("address")), **row))
             if len({p.endpoint.identity for p in self.items}) != len(self.items):
                 raise ValueError
@@ -545,38 +613,60 @@ class SSHBook:
         names = {p.group for p in self.items if p.group}
         return sorted(names, key=lambda name: (name.casefold(), name))
 
-    def find(self, query="", favorites=False, group=""):
-        text = query.strip().casefold()
-        return sorted(
-            (
-                p
-                for p in self.items
-                if (not favorites or p.favorite)
-                and (not group or group == p.group)
-                and (
-                    not text or any(text in part.casefold() for part in (p.name, p.group, p.label))
-                )
-            ),
-            key=lambda p: not p.favorite,
-        )
+    def tags(self):
+        names = {}
+        for profile in self.items:
+            for tag in profile.tags:
+                names.setdefault(tag.casefold(), tag)
+        return sorted(names.values(), key=str.casefold)
 
-    def choices(self, query="", favorites=False, group=""):
+    def find(self, query="", favorites=False, group="", *, tag="", environment=None,
+             opened=None, recent=False):
+        words = query.casefold().split()
+        required = {word[1:] for word in words if word.startswith("#")}
+        if tag:
+            required.add(tag.casefold())
+        plain = [word for word in words if not word.startswith("#")]
+        rows = []
+        for profile in self.items:
+            if ((recent and not profile.last_seen) or (favorites and not profile.favorite) or (group and group != profile.group)
+                    or (environment is not None and environment != profile.environment)
+                    or (opened is not None and profile.endpoint.identity not in opened)):
+                continue
+            if required and not required.issubset(t.casefold() for t in profile.tags):
+                continue
+            if plain:
+                text = " ".join((profile.name, profile.group, profile.label, *profile.tags)).casefold()
+                if not all(word in text for word in plain):
+                    continue
+            rows.append(profile)
+        if recent:
+            return sorted(rows, key=lambda p: p.last_seen, reverse=True)
+        return sorted(rows, key=lambda p: not p.favorite)
+
+    def choices(self, query="", favorites=False, group="", *, tag="", environment=None,
+                opened=None, recent=False):
         query = query.strip()
-        rows = self.find(query, favorites, group)
-        if not query:
-            return rows
-        try:
-            target = Endpoint.parse(query)
-        except ValueError:
+        filtered = recent or favorites or group or tag or environment is not None or opened is not None
+        target = None
+        if query and "#" not in query:
+            try:
+                target = Endpoint.parse(query)
+            except ValueError:
+                pass
+        # Match the canonical spelling (including implicit :22) before applying filters.
+        rows = self.find(target.label if target else query, favorites, group,
+                         tag=tag, environment=environment, opened=opened, recent=recent)
+        if not target:
             return rows
         # An explicit address must never silently select a different port or login.
         saved = next((p for p in self.items if p.endpoint.identity == target.identity), None)
         if saved:
-            if (favorites and not saved.favorite) or (group and saved.group != group):
-                return []
-            return [saved] + [p for p in rows if p != saved]
+            if recent:
+                return [saved] if saved in rows else []
+            return [saved] + [p for p in rows if p != saved] if saved in rows else []
         explicit = "@" in query or ":" in query
-        if favorites or group:
+        if filtered:
             return [] if explicit else rows
         if explicit or (not rows and not query.isdecimal()):
             rows.insert(0, SSHProfile(target))
@@ -589,8 +679,25 @@ class SSHBook:
         if old is None:
             rows.insert(0, profile)
         else:
+            if old.endpoint.identity != profile.endpoint.identity:
+                profile = replace(profile, last_seen=0)
             rows[rows.index(old)] = profile
         self._write(rows, self.view)
+
+    def record_login(self, target, when):
+        # Do not overwrite any metadata edited while authentication was pending.
+        for profile in self.items:
+            if (profile.endpoint, profile.name, profile.auth, profile.key) == (
+                    target.endpoint, target.name, target.auth, target.key):
+                if profile.last_seen == when:
+                    return False
+                self.save(replace(profile, last_seen=when), profile)
+                return True
+        return False
+
+    def clear_recent(self):
+        if any(p.last_seen for p in self.items):
+            self._write([replace(p, last_seen=0) for p in self.items], self.view)
 
     def remove(self, profile):
         rows = self.items.copy()
@@ -613,6 +720,11 @@ class SSHBook:
                 "favorite": p.favorite,
                 **({"color": p.color} if p.color else {}),
                 **({"retry": p.retry} if p.retry else {}),
+                **({"tags": p.tags} if p.tags else {}),
+                **({"environment": p.environment} if p.environment else {}),
+                **({"note": p.note} if p.note else {}),
+                **({"guard": True} if p.guard else {}),
+                **({"last_seen": p.last_seen} if p.last_seen else {}),
             }
             for p in items
         ]

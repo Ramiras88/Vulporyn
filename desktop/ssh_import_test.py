@@ -143,12 +143,14 @@ def exercise(exe, folder):
             send(button, wc.BM_CLICK)
         assert g.IsWindowEnabled(ctrl(panel, APPLY))
 
-    def refused(label, config):
+    def refused(label, config, reason=None):
         source.write_text(config, encoding='utf-8')
         before = snapshot()
         panel = preview()
         assert not g.IsWindowEnabled(ctrl(panel, APPLY)), label
         assert text(ctrl(panel, STATUS)).strip(), 'missing refusal status'
+        if reason:
+            assert reason in text(ctrl(panel, STATUS)), label
         for h in [panel, *children(panel)]:
             assert CANARY not in text(h), 'sensitive source text exposed in preview'
         listing = ctrl(panel, LIST)
@@ -275,6 +277,143 @@ def exercise(exe, folder):
                 if mode:
                     assert send(controls[2], wc.CB_GETCOUNT) == 3
             print('PASS repeated Apply and preserved profiles, mode', mode)
+
+        # Always reuse import-fixture.conf: neither extension nor file name identifies the format.
+        def review(fmt, data, count, marked):
+            source.write_bytes(data if isinstance(data, bytes) else data.encode('utf-8'))
+            before = snapshot()
+            panel = preview()
+            assert text(panel) == 'Импорт из ' + fmt, fmt
+            default = 'Из файла' if fmt in ('CSV', 'MobaXterm', 'Tabby') else fmt
+            assert text(ctrl(panel, GROUP)) == default, fmt
+            assert send(ctrl(panel, LIST), wc.LB_GETCOUNT) == count, fmt
+            select_all(panel)
+            assert text(ctrl(panel, APPLY)) == f'Добавить ({marked})', fmt
+            if fmt == 'MobaXterm':
+                capture(owned(panel), 'sources-compact')
+            unchanged(before)
+            return panel
+
+        def destination(panel, index, label):
+            combo = ctrl(panel, GROUP)
+            assert send(combo, wc.CB_SETCURSEL, index) == index and text(combo) == label
+            send(panel, wc.WM_COMMAND, GROUP | (wc.CBN_SELCHANGE << 16), combo)
+
+        def inspect(panel, index, reason):
+            listing = ctrl(panel, LIST)
+            assert send(listing, wc.LB_SETCURSEL, index) == index
+            send(panel, wc.WM_COMMAND, LIST | (wc.LBN_SELCHANGE << 16), listing)
+            note = text(ctrl(panel, STATUS))
+            assert reason in note and CANARY not in note
+            marked = text(ctrl(panel, APPLY))
+            choice = send(ctrl(panel, GROUP), wc.CB_GETCURSEL)
+            for label in ('Компактно', 'Подробно'):
+                send(ctrl(panel, EXPAND), wc.BM_CLICK)
+                assert text(ctrl(panel, EXPAND)) == label
+                assert send(listing, wc.LB_GETCURSEL) == index
+                assert send(ctrl(panel, GROUP), wc.CB_GETCURSEL) == choice
+                assert text(ctrl(panel, STATUS)) == note and text(ctrl(panel, APPLY)) == marked
+                if reason == 'вручную' and label == 'Компактно':
+                    capture(owned(panel), 'sources-detail')
+
+        def save(panel, *entries):
+            dismiss(panel, APPLY)
+            expected.extend((0, name, addr, group, '') for name, addr, group in entries)
+            assert profiles(book) == expected, 'wrong imported fields or altered existing profile'
+            assert manager_controls() == controls and send(controls[1], wc.LB_GETCOUNT) == len(expected)
+            assert send(controls[2], wc.CB_GETCOUNT) == 1 + len({r[3] for r in expected if r[3]})
+            assert CANARY.encode('utf-16le') not in book.read_bytes()
+            assert not list(folder.glob('ssh-profiles.v1.*'))
+
+        csv = ('\ufeffname,host,user,port,group\r\n'
+               '"Веб, 1",web.invalid,ops,,Офис\r\n'
+               'ВЕБ,other.invalid,ops,2222,\r\n'
+               'copy,WEB.invalid,ops,22,Пропуск\r\n'
+               'ALPHA,third.invalid,dev,22,Пропуск\r\n'
+               'bad,bad.invalid,ops,65536,Пропуск\r\n'
+               'other port,web.invalid,ops,2222,Без группы\r\n')
+        panel = review('CSV', csv, 6, 3)
+        inspect(panel, 4, 'порт')
+        before = snapshot()
+        dismiss(panel)
+        unchanged(before)
+        panel = review('CSV', csv, 6, 3)
+        inspect(panel, 2, 'Уже есть')
+        save(panel, ('Веб, 1', 'ops@web.invalid', 'Офис'), ('ВЕБ', 'ops@other.invalid:2222', ''),
+             ('other port', 'ops@web.invalid:2222', 'Без группы'))
+        # Literal manager groups may be spelled just like the special choices.
+        line = 'name,host,user,port,group\n{0},{0}.invalid,ops,,Офис\n'
+        panel = review('CSV', line.format('literal'), 1, 1)
+        index = 2 + sorted({r[3] for r in expected if r[3]}).index('Без группы')
+        destination(panel, index, 'Без группы')
+        inspect(panel, 0, 'Подключения')
+        save(panel, ('literal', 'ops@literal.invalid', 'Без группы'))
+        panel = review('CSV', line.format('clear'), 1, 1)
+        destination(panel, 1, 'Без группы')
+        save(panel, ('clear', 'ops@clear.invalid', ''))
+        panel = review('CSV', line.format('override'), 1, 1)
+        before = snapshot()
+        for invalid in (' group', 'g' * 65, 'bad\u2060group'):
+            assert send(ctrl(panel, GROUP), wc.WM_SETTEXT, 0, invalid)
+            send(panel, wc.WM_COMMAND, GROUP | (wc.CBN_EDITCHANGE << 16), ctrl(panel, GROUP))
+            send(ctrl(panel, APPLY), wc.BM_CLICK)
+            assert 'Проверьте группу' in text(ctrl(panel, STATUS))
+            unchanged(before)
+        index = 2 + sorted({r[3] for r in expected if r[3]}).index(CUSTOM)
+        destination(panel, index, CUSTOM)
+        inspect(panel, 0, 'Подключения')
+        save(panel, ('override', 'ops@override.invalid', CUSTOM))
+        refused('CSV shape', f'name,host,user,port,group,{CANARY}\nb,b.invalid,u,22,,x\n', 'CSV')
+        refused('CSV bidi', 'name,host,user,port,group\nb,b.invalid,u,22,abc\u202e\n')
+        refused('CSV missing user', 'name,host,user,port,group\nb,b.invalid,,22,\n')
+
+        base = r'HKEY_CURRENT_USER\Software\SimonTatham\PuTTY\Sessions'
+        def session(name, protocol='ssh', extra=''):
+            return (f'[{base}\\{name}]\r\n"Protocol"="{protocol}"\r\n"HostName"="putty.invalid"\r\n'
+                    f'"UserName"="ops"\r\n"PortNumber"=dword:00000016\r\n{extra}\r\n')
+        reg = ('Windows Registry Editor Version 5.00\r\n\r\n' + session('Night%20shift') +
+               session('Console', 'telnet') + session('Route', extra='"ProxyMethod"=dword:00000001\r\n'))
+        panel = review('PuTTY', b'\xff\xfe' + reg.encode('utf-16le'), 3, 1)
+        inspect(panel, 1, 'протокол')
+        inspect(panel, 2, 'прокси')
+        save(panel, ('Night shift', 'ops@putty.invalid', 'PuTTY'))
+
+        def bookmark(name, **changes):
+            fields = f'0%{name}.invalid%22%lab%%-1%-1%%%%%0%0%0%%%-1%0%0%0%%1080%%0%0%1'.split('%')
+            for key, value in changes.items():
+                fields[{'command': 7, 'gateway': 8, 'key': 14}[key]] = value
+            return name + '=#109#' + '%'.join(fields) + '#Font#0\n'
+        moba = ('[Bookmarks_1]\nSubRep=Work\\Build\nImgNum=42\n' + bookmark('build', command=CANARY) +
+                bookmark('manual', key=CANARY) + bookmark('via', gateway='jump.invalid'))
+        panel = review('MobaXterm', moba, 3, 1)
+        inspect(panel, 2, 'шлюз')
+        inspect(panel, 1, 'вручную')
+        space(panel, 1)
+        wait(lambda: text(ctrl(panel, APPLY)) == 'Добавить (2)', 'manual key consent')
+        save(panel, ('build', 'lab@build.invalid', r'Work\Build'), ('manual', 'lab@manual.invalid', r'Work\Build'))
+
+        tabby = ('groups:\n  - id: main\n    name: Архив\nprofiles:\n  - type: ssh\n    name: backup\n'
+                 '    group: main\n    options:\n      host: backup.invalid\n      user: sync\n      port: 2222\n'
+                 f'      password: {CANARY}\n      scripts:\n        - send: {CANARY}\n')
+        panel = review('Tabby', tabby, 1, 1)
+        inspect(panel, 0, 'Подключения')
+        save(panel, ('backup', 'sync@backup.invalid:2222', 'Архив'))
+        refused('encrypted Tabby', f'encrypted: true\ncontent: {CANARY}\n', 'зашифрован')
+        termius = '# Termius export\nHost edge-west\n  HostName edge.invalid\n  User ops\n'
+        panel = review('OpenSSH', termius, 1, 1)
+        save(panel, ('edge-west', 'ops@edge.invalid', 'OpenSSH'))
+
+        # Simulate another manager changing the preferred view after preview.
+        panel = review('CSV', line.format('stale'), 1, 1)
+        other = bytearray(book.read_bytes())
+        struct.pack_into('<H', other, 8, 1)
+        book.write_bytes(other)
+        before = snapshot()
+        send(ctrl(panel, APPLY), wc.BM_CLICK)
+        assert 'Не сохранено' in text(ctrl(panel, STATUS))
+        dismiss(panel)
+        unchanged(before)
+        assert manager_controls() == controls and send(controls[1], wc.LB_GETCOUNT) == len(expected)
     finally:
         if p.poll() is None:
             clients = app.children(recursive=True)
@@ -294,3 +433,4 @@ if __name__ == '__main__':
         exercise(Path(sys.argv[1]).resolve(strict=True), Path(tmp))
     assert not Path(tmp).exists()
     print('PASS disposable import source and profiles removed')
+    print('VP_SOURCES_PASS')

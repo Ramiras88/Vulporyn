@@ -107,7 +107,9 @@ def capture(name, ws, position, profiles, compact=None):
             indices[id(pane)] = len(indices)
             target = pane.endpoint
             if target:
-                if not isinstance(target, SSHProfile) or target not in profiles:
+                if not isinstance(target, SSHProfile) or not any(
+                        p.endpoint == target.endpoint and p.for_session() == target.for_session()
+                        for p in profiles):
                     raise ValueError("Профиль SSH не сохранён или изменился. Проверьте вкладки.")
                 spec = {"profile": reference(target), "color": target.color}
             else:
@@ -220,9 +222,10 @@ def prepare(item, profiles):
 class Spaces:
     limit = 8 * 1024 * 1024
 
-    def __init__(self, path):
-        self.path = path.with_name("workspaces.v1")
-        self.snapshot = _read_book(self.path, self.limit)
+    def __init__(self, path, *, session=None):
+        self.session = session
+        self.path = None if session is not None else path.with_name("workspaces.v1")
+        self.snapshot = self._read()
         self.view, self.items = "list", []
         if self.snapshot is not None:
             try:
@@ -243,8 +246,13 @@ class Spaces:
         items.remove(item)
         self._commit(items, self.view)
 
+    def _read(self):
+        if self.session is not None:
+            return self.session.temporary('spaces')
+        return _read_book(self.path, self.limit)
+
     def check_current(self):
-        if self.snapshot != _read_book(self.path, self.limit):
+        if self.snapshot != self._read():
             raise ValueError("Список изменился в другом окне. Откройте его заново.")
 
     def _commit(self, items, view):
@@ -253,9 +261,14 @@ class Spaces:
         data = json.dumps(document, ensure_ascii=False).encode("utf8")
         if len(data) > self.limit:
             raise ValueError("Слишком большой файл рабочих пространств.")
-        folder = self.path.parent
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with _lock_directory(folder):
-            self.check_current()
-            _atomic_setting(self.path, data)
+        if self.session is not None:
+            self.session.remember('spaces', self.snapshot, data)
+        else:
+            if self.path is None:
+                raise ValueError("Не выбрано хранилище рабочих пространств.")
+            folder = self.path.parent
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with _lock_directory(folder):
+                self.check_current()
+                _atomic_setting(self.path, data)
         self.items, self.view, self.snapshot = items, view, data

@@ -4,6 +4,7 @@ window.vulp, .vulp stack, .vulp paned, vte-terminal {background:#101421;color:#d
 #tabbar button, .files button, button.tiny {background:none;border:none;box-shadow:none;text-shadow:none;color:#98abc0;min-width:0;min-height:0;padding:0 4px;margin:0;border-radius:0;}
 #tabbar button {font:17px Sans;padding:0;}
 #tabbar button:hover,.files button:hover,button.tiny:hover {background:#29364b;color:#e9f1fb;}
+#tabbar button.portable-active {color:#79e7c2;background:#203d40;}
 #tabbar .close:hover {background:#b53f57;color:white;}
 #tabbar .tab {background:#171d2c;box-shadow:inset 0 -2px transparent;}
 #tabbar .tab:hover {background:#1c2535;}
@@ -72,6 +73,24 @@ dialog entry, dialog list {color:#e9f1fb;background:#101421;} dialog row:selecte
 .vulp .ssh-manager stack,.ssh-manager viewport,.ssh-manager list,.ssh-manager scrolledwindow {background:#1a2030;border:none;}
 .ssh-manager scrolledwindow {box-shadow:none;}
 .ssh-manager .muted {color:#afbed1;font:12px Sans;}
+.hint-card {background:#1b2435;color:#e5edf8;border:1px solid #415470;border-radius:5px;padding:4px;font:12px Sans;}
+.hint-card entry,.hint-card .hint-ghost,.hint-card .hint-command {font:14px Monospace;}
+.hint-card entry {background:#101421;color:#f4f8ff;caret-color:#5cdeb2;border:1px solid #397e70;border-radius:3px;box-shadow:none;padding:0 5px;min-height:26px;min-width:0;}
+.hint-card .hint-ghost {color:#91a2bc;}
+.hint-card button {font:12px Sans;min-width:0;min-height:26px;padding:0 5px;margin:0;background:transparent;color:#dae6f5;border:1px solid transparent;box-shadow:none;text-shadow:none;border-radius:3px;}
+.hint-card button:hover,.hint-card button.chosen {background:#263e50;color:#9cf4d7;}
+.hint-card button.jade {color:#79e7c2;}
+.hint-card button.hint-count {min-height:19px;background:#1e3041;border-color:#375067;color:#adf1dd;}
+.ssh-manager .env-prod {color:#ffca81;font-weight:600;}
+.ssh-manager .env-test {color:#9bcaff;font-weight:600;}
+.ssh-manager .env-dev {color:#c0aff8;font-weight:600;}
+.ssh-manager .env-home {color:#5cdeb2;font-weight:600;}
+.ssh-manager textview,.ssh-manager textview text {background:#101421;color:#e5edf8;caret-color:#5cdeb2;}
+.ssh-manager textview text selection {background:#355774;color:white;}
+.ssh-manager .ssh-details textview,.ssh-manager .ssh-details textview text {background:#1a2030;}
+.ssh-manager .session-open {color:#5cdeb2;font:12px Sans;}
+.ssh-manager .short-catalog button {min-height:22px;padding:0 4px;}
+.ssh-manager .short-catalog .ssh-details {padding:0 6px;border-left:none;}
 .ssh-manager button,.ssh-manager entry {background:#222d40;color:#dce3f2;box-shadow:none;text-shadow:none;border:1px solid transparent;min-width:0;min-height:26px;padding:0 6px;border-radius:4px;}
 .ssh-manager entry {background:#101421;min-height:30px;border-color:#354258;caret-color:#5cdeb2;}
 .ssh-manager button {font:12px Sans;}
@@ -88,6 +107,17 @@ dialog entry, dialog list {color:#e9f1fb;background:#101421;} dialog row:selecte
 .ssh-manager .inline-actions {border-top:1px solid #354258;padding-top:10px;}
 .ssh-manager .inline-actions button:not(.primary) {font-weight:normal;}
 .ssh-manager .warning,.ssh-manager button.danger {color:#ffb5a6;}
+.ssh-manager.portable {background:#1a2233;border-color:#404e66;padding:10px 14px;}
+.ssh-manager.portable viewport,.ssh-manager.portable scrolledwindow {background:#1a2233;}
+.ssh-manager.portable button {min-height:29px;font-size:13px;}
+.ssh-manager.portable .summary {color:#dce7f5;}
+.ssh-manager.portable .warning {color:#ffca81;}
+.ssh-manager.portable .data-list {border-top:1px solid #354258;border-bottom:1px solid #354258;padding:4px 0;}
+.ssh-manager.portable checkbutton {min-height:23px;padding:1px 0;}
+.ssh-manager.portable check {background:#202a3b;border:1px solid #71849c;border-radius:2px;}
+.ssh-manager.portable check:checked {background:#5cdeb2;color:#182936;border-color:#5cdeb2;}
+.ssh-manager.portable button.link-action {background:transparent;color:#9bcaff;padding:0;min-height:21px;}
+.ssh-manager.portable button.link-action:hover {color:#dce7f5;}
 .ssh-manager.key-editor.drawer {border-width:0 0 0 1px;}
 .import-page treeview.view {background:#131a2a;color:#e5edf8;border:none;outline:none;}
 .import-page treeview.view:selected {background:#213d41;color:#f0fffa;}
@@ -189,3 +219,36 @@ dialog entry, dialog list {color:#e9f1fb;background:#101421;} dialog row:selecte
 .remote-edit button.primary {background:#7be4c1;color:#0f1b28;}
 .remote-edit button:hover,.remote-edit button:focus {border-color:#97f4d6;box-shadow:inset 0 0 0 1px #315d5d;}
 .remote-edit button:disabled {background:#233044;color:#8596aa;}
+.monitor,.monitor viewport {background:#181f2f;color:#dce3f2;font:13px Sans;}
+.monitor {border-top:1px solid #354258;}
+.monitor.rail {border-top:none;border-left:1px solid #354258;}
+.monitor-head {padding:4px 7px 4px 13px;min-height:28px;}
+.monitor.rail .monitor-head {border-bottom:1px solid #354258;}
+.monitor button {min-width:0;min-height:24px;padding:0 4px;color:#b2c4dc;background:none;border:none;box-shadow:none;text-shadow:none;font:13px Sans;}
+.monitor button.monitor-action {color:#5cdeb2;}
+.monitor button:hover,.monitor button:focus {background:#29364b;color:white;}
+.monitor-body {padding:11px 14px;}
+.monitor-title {font-weight:600;color:#edf4ff;}
+.monitor-note {font:12px Sans;color:#b9cae0;}
+.monitor-section {border-top:1px solid #303d52;margin-top:3px;padding-top:7px;}
+.monitor progressbar trough,.monitor progressbar progress {min-height:5px;min-width:0;padding:0;border:none;border-radius:1px;background:#354258;}
+.monitor progressbar progress {background:#5cdeb2;}
+.monitor progressbar.ram progress {background:#83bffd;}
+.monitor-footer {padding:5px 12px;border-top:1px solid #354258;color:#c0d0e7;font:12px Sans;}
+.monitor combobox button {border:1px solid #405470;border-radius:3px;padding:0 6px;}
+
+/* Temporary SFTP comparison; rows are painted in a shared viewport. */
+.diff {background:#171d2c;color:#dce3f2;font:13px Sans;}
+.diff-head {background:#1c2535;padding:7px 10px;border-bottom:1px solid #354258;}
+.diff-title {font-weight:600;}
+.diff button {min-width:0;min-height:26px;padding:0 7px;margin:0;color:#dbe7fb;font:13px Sans;background:none;border:1px solid transparent;border-radius:3px;box-shadow:none;text-shadow:none;}
+.diff button.chosen {color:#8cf0cf;background:#1a3b36;border-color:#388467;}
+.diff button:hover,.diff button:focus {border-color:#83bffd;background:#253349;}
+.diff button:disabled {color:#8999b0;}
+.diff-paths {border-bottom:1px solid #354258;}
+.diff-paths > box {padding:8px 12px;}
+.diff-paths > box + box {border-left:1px solid #354258;}
+.diff-path {font:12px Monospace;}
+.diff-plus {color:#74e9c3;}
+.diff-minus {color:#ffcb86;}
+.diff-foot {padding:7px 12px;border-top:1px solid #354258;color:#bacce4;font:12px Sans;}

@@ -3,7 +3,7 @@
 import threading
 import time
 
-from vp_core import _atomic_setting, _lock_directory, _read_book, profile_file
+from vp_core import _atomic_setting, _lock_directory, _read_book
 from vp_gtk import GLib, Gtk, label, pack, style
 from vp_manager import control, field
 from vp_sessions import UNKNOWN, creation, identity, request
@@ -21,7 +21,7 @@ def clients(item):
 class SessionPanel:
     def __init__(self, app, pane, target, mux):
         self.app, self.origin, self.target, self.mux = app, pane, target, mux
-        self.setting = profile_file().with_name('session-view')
+        self.setting = app.flags_path.with_name('session-view')
         try:
             self.wide = _read_book(self.setting, 16) == b'drawer'
         except (OSError, ValueError):

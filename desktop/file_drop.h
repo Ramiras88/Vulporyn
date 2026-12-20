@@ -25,6 +25,9 @@ static Tab *target(POINT pt, bool path) {
   if (y < barHeight || x < 0 || x >= W || y >= H || onDivider(p, x, y))
     return nullptr;
   bool second = paneAt(p, x, y);
+  auto area = rawArea(p, second);
+  if (x >= area.x + area.w || y >= area.y + area.h)
+    return nullptr; // monitoring is not a terminal or a paste destination
   auto tab = second ? p.other : p.p;
   return tab && !tabInputLocked(tab) && (path || p.host[second] || detected(tab)) && !stopped(tab) ? tab : nullptr;
 }

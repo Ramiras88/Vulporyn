@@ -1,8 +1,10 @@
 """Local Bash suggestions. Never keep typed text, only catalogue indices and length."""
+from __future__ import annotations
 
 import os
 import re
 import shlex
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 
@@ -92,8 +94,93 @@ def set_enabled(path, value):
         _atomic_setting(path, b'on\n' if value else b'off\n')
 
 
+def profile_id(pane):
+    if pane and pane.catalog_saved:
+        from vp_workspaces import reference
+        return reference(pane.endpoint)
+    return None
+
+
+@dataclass(frozen=True)
+class Options:
+    """Preferences only. No command, endpoint, draft or read authorization."""
+    popular: bool = True
+    history: bool = False
+    count: bool = False
+    history_first: bool = True
+    minimum: int = 2
+    muted: frozenset = frozenset()
+    snapshot: bytes | None = field(default=None, compare=False, repr=False)
+
+    def encode(self):
+        flags = self.popular, self.history, self.count, self.history_first
+        if (not all(type(flag) is bool for flag in flags) or type(self.minimum) is not int
+                or self.minimum not in (2, 3, 4) or len(self.muted) > 4096
+                or not all(re.fullmatch('[a-f0-9]{64}', key) for key in self.muted)):
+            raise ValueError
+        header = ''.join(str(int(flag)) for flag in flags) + str(self.minimum)
+        return ('\n'.join([header, *sorted(self.muted)]) + '\n').encode('ascii')
+
+    @classmethod
+    def load(cls, path):
+        from vp_core import _read_book
+
+        if path is None:
+            return cls()
+        raw = None
+        try:
+            raw = _read_book(path.with_name('hints.v1'), 270000)
+            header, *keys = (raw or b'').decode('ascii').splitlines()
+            if re.fullmatch('[01]{4}[234]', header):
+                result = cls(*(flag == '1' for flag in header[:4]), int(header[4]), frozenset(keys), raw)
+                if result.encode() == raw:
+                    return result
+        except (ValueError, OSError):
+            pass
+        return cls(snapshot=raw)
+
+    def save(self, path):
+        from vp_core import _atomic_setting, _lock_directory, _read_book
+
+        if path is None:  # Portable: deliberately memory-only.
+            return self
+        target = path.with_name('hints.v1')
+        data = self.encode()
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with _lock_directory(target.parent):
+            if _read_book(target, 270000) != self.snapshot:
+                raise ValueError
+            _atomic_setting(target, data)
+        return replace(self, snapshot=data)
+
+    def rows(self, commands):
+        history = tuple((cmd, 'История') for cmd in commands) if self.history else ()
+        common = CATALOGUE if self.popular else ()
+        rows = {}
+        for cmd, description in (history + common if self.history_first else common + history):
+            rows.setdefault(cmd, description)
+        return tuple(rows.items())
+
+    def matches(self, rows, text, *, details=False):
+        if details:
+            query = text.casefold().strip()
+            return tuple(row for row in rows if query in row[0].casefold())
+        if len(text) < self.minimum:
+            return ()
+        return tuple(row for row in rows if row[0].startswith(text) and row[0] != text)
+
+
+def allowed(pane, *, local=False):
+    app = pane.app
+    tab = app.ws.page
+    return bool(app.suggestions and tab and app.ws.focus is pane and not tab.locked and not tab.hints_muted
+                and (app.hints.popular or (not local and app.hints.history))
+                and (local or profile_id(pane) not in app.hints.muted))
+
+
 class Prefix:
-    def __init__(self):
+    def __init__(self, minimum=2):
+        self.minimum = minimum
         self.ids = tuple(range(len(CATALOGUE)))
         self.length = 0
 
@@ -104,7 +191,7 @@ class Prefix:
 
     @property
     def matches(self):
-        if self.length < 2:
+        if self.length < self.minimum:
             return ()
         return tuple(i for i in self.ids if len(CATALOGUE[i][0]) > self.length)
 
@@ -135,7 +222,7 @@ class Suggestions:
         self.fd = os.open(self.path, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
         self.muted = False
         self.visible = self.expanded = self.clean = False
-        self.prefix = self.box = self.origin = None
+        self.prefix = self.box = self.origin = self.badge_box = None
         self.index = 0
         pane.term.connect_after('draw', self.draw)
         pane.term.connect('focus-out-event', self.dismiss)
@@ -157,7 +244,7 @@ class Suggestions:
             self.pane.term.queue_draw()
         self.clean = clean
         self.visible = self.expanded = False
-        self.prefix = self.origin = self.box = None
+        self.prefix = self.origin = self.box = self.badge_box = None
         self.index = 0
 
     def dismiss(self, *_):
@@ -173,7 +260,7 @@ class Suggestions:
         from vp_fix import local_prompt
 
         p = self.pane
-        return (self.fd is not None and not self.muted and p.app.suggestions
+        return (self.fd is not None and not self.muted and allowed(p, local=True)
                 and p.events.prompt and local_prompt(p) and not p.term.get_has_selection()
                 and not (p.app.commands or p.app.search or p.app.manager or p.app.editor
                          or p.app.sessions or p.app.spaces or p.app.file_editor))
@@ -222,7 +309,22 @@ class Suggestions:
         self.index = (self.index + delta) % len(self.prefix.matches)
         self.pane.term.queue_draw()
 
+    def badge(self):
+        if not self.pane.app.hints.count or self.expanded or not self.visible:
+            return None
+        anchor = self.anchor()
+        if anchor:
+            x, y, w, h = anchor
+            x += w * len(self.suffix) + 7
+            if x + 46 <= self.pane.term.get_allocated_width() and h >= 14:
+                return x, y, 46, h
+        return None
+
     def hit(self, event):
+        if self.badge_box and self.badge_box == self.badge():
+            x, y, w, h = self.badge_box
+            if x <= event.x < x + w and y <= event.y < y + h:
+                return 'list'
         if self.visible and self.expanded and self.box and self.anchor():
             left, top, size, rows, first = self.box
             row = int((event.y - top - 4) // ROW)
@@ -260,7 +362,7 @@ class Suggestions:
         t = self.pane.term
         if self.clean:
             self.clean = False
-            self.prefix = Prefix()
+            self.prefix = Prefix(self.pane.app.hints.minimum)
             self.origin = (*t.get_cursor_position(), t.get_column_count())
         self.prefix.advance(chr(key))
         self.visible = False
@@ -295,6 +397,7 @@ class Suggestions:
             pass
 
     def draw(self, term, cr):
+        self.badge_box = None
         if not self.prefix:
             return False
         anchor = self.anchor()
@@ -334,6 +437,19 @@ class Suggestions:
                 PangoCairo.show_layout(cr, layout)
                 x += w
             self.visible = True
+            self.badge_box = self.badge()
+            if self.badge_box:
+                from vp_gtk import Pango
+                x, y, width, h = self.badge_box
+                cr.set_source_rgb(.13, .22, .29)
+                cr.rectangle(x, y, width, h)
+                cr.fill()
+                layout.set_font_description(Pango.FontDescription.from_string('Sans 9'))
+                layout.set_text(f'{len(self.prefix.matches)} ⌄', -1)
+                cw, ch = layout.get_pixel_size()
+                cr.set_source_rgb(.66, .95, .86)
+                cr.move_to(x + (width - cw) // 2, y + (h - ch) // 2)
+                PangoCairo.show_layout(cr, layout)
         finally:
             cr.restore()
         return False

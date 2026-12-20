@@ -8,6 +8,20 @@ use std::sync::{
 };
 
 static MODE: AtomicU64 = AtomicU64::new(0);
+// Zero disables the local catalog without disabling SSH history drafts.
+static MINIMUM: AtomicU64 = AtomicU64::new(2);
+
+#[no_mangle]
+pub extern "C" fn vp_hint_policy(popular: bool, minimum: i32) {
+    let next = if popular {
+        minimum.clamp(2, 4) as u64
+    } else {
+        0
+    };
+    if MINIMUM.swap(next, Ordering::Relaxed) != next {
+        MODE.fetch_add(2, Ordering::Relaxed);
+    }
+}
 const DATA: &str = include_str!("../../linux/desktop/suggestions.tsv");
 
 fn rows() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -52,6 +66,11 @@ fn catalog() -> &'static [Entry] {
     })
 }
 
+pub(crate) fn popular_commands() -> &'static [&'static [u16]] {
+    static WIDE: OnceLock<Vec<&[u16]>> = OnceLock::new();
+    WIDE.get_or_init(|| catalog().iter().map(|e| e.full.as_slice()).collect())
+}
+
 #[derive(Default)]
 pub(super) struct Prefix {
     mode: u64,
@@ -72,7 +91,11 @@ impl Prefix {
                 ..Self::default()
             };
         }
-        if self.mode != mode || mode & 1 == 0 || !matches!(data, [8 | 32..=126]) {
+        if self.mode != mode
+            || mode & 1 == 0
+            || MINIMUM.load(Ordering::Relaxed) == 0
+            || !matches!(data, [8 | 32..=126])
+        {
             *self = Self::default();
         }
     }
@@ -116,11 +139,13 @@ impl Prefix {
             .filter(move |(_, e)| e.command.len() > prefix.len() && e.command.starts_with(prefix))
     }
     fn valid(&self) -> bool {
+        let minimum = MINIMUM.load(Ordering::Relaxed) as usize;
         self.mode & 1 == 1
             && self.mode == MODE.load(Ordering::Relaxed)
             && !self.blocked
             && self.extra == 0
-            && self.used >= 2
+            && minimum != 0
+            && self.used >= minimum
     }
 }
 impl Session {
@@ -183,7 +208,7 @@ pub extern "C" fn vp_suggest_reset(p: &mut Tab) {
 #[no_mangle]
 pub extern "C" fn vp_suggest_typed(p: &mut Tab, key: u32) {
     let mode = MODE.load(Ordering::Relaxed);
-    if mode & 1 == 1 && p.pty.suggestion_ready() {
+    if mode & 1 == 1 && MINIMUM.load(Ordering::Relaxed) != 0 && p.pty.suggestion_ready() {
         p.pty.prefix.step(key, mode)
     } else {
         vp_suggest_reset(p)

@@ -130,7 +130,13 @@ static Text encode(const Model& m) {
   }
   return s;
 }
+#ifdef VP_PORTABLE
+static Text sessionOnly;
+#endif
 static bool readDisk(const Text& file, Text& bytes) {
+#ifdef VP_PORTABLE
+  if(portable::active()){bytes=sessionOnly;return true;}
+#endif
   if (file.empty()) return false;
   HANDLE f = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
                          nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -164,6 +170,14 @@ static bool commit(Model& m, const Model& edit, Text& error) {
   next.snapshot = encode(edit);
   if (next.snapshot.size() > 1048576 || !decode(next.snapshot, next))
     return failWith(error, L"Проверьте длину имён и параметры вкладок.");
+#ifdef VP_PORTABLE
+  if(portable::active()) {
+    if(sessionOnly!=m.snapshot) return failWith(error,L"Список изменился. Откройте его заново.");
+    sessionOnly=next.snapshot;
+    m=std::move(next);
+    return true;
+  }
+#endif
   Text file = path(true), previous;
   if (file.empty()) return failWith(error, L"Нет доступа к папке настроек.");
   Text lock = file + L".lock";
@@ -291,9 +305,12 @@ static bool restore(HWND owner, Model& m, int index, Text& error) {
       const auto& p = t.panes[k];
       Tab*& out = k ? page.other : page.p;
       if (auto ref = target(p)) {
-        out = ssh_new(ref->address.c_str(), ref->auth, ref->key.c_str(), cols, rows);
         page.host[k] = {ref->name, ref->address, ref->color, ref->auth, ref->id};
-        if (ref->auth == 2) page.host[k].retrying.bind(retryToken(ref->id));
+        page.host[k].catalogKey = ref->key;
+        if (!page.host[k].refreshPolicy()) break;
+        page.viewOnly |= page.host[k].guard;
+        out = ssh_new(ref->address.c_str(), ref->auth, ref->key.c_str(), cols, rows);
+        if (ref->auth == 2 && !page.host[k].guard) page.host[k].retrying.bind(retryToken(ref->id));
       } else if (p.id.empty()) {
         if (!p.directory.empty()) {
           out = workspace_local(t.cmd, cols, rows, p.directory.c_str(), p.directory.size());

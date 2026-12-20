@@ -1,6 +1,7 @@
 // Included after workspaces_ui.inl. An owned, transient popup using the main
 // message loop. Only the in-flight job has a timer; it never starts a request.
 #include "sessions_api.h"
+#include <map>
 static bool muxAddTab(HWND owner,Tab* source,void* context,int index);
 
 namespace sessions_ui {
@@ -25,7 +26,13 @@ static wstring preference(bool create,const wchar_t* name) {
   auto slash=file.find_last_of(L"\\/");
   return slash==file.npos?wstring{}:file.substr(0,slash+1)+name;
 }
+#ifdef VP_PORTABLE
+static std::map<wstring,char> temporaryFlags;
+#endif
 static char readFlag(const wchar_t* name) {
+#ifdef VP_PORTABLE
+  if(portable::active())return temporaryFlags[name];
+#endif
   auto file=preference(false,name);
   if(file.empty()) return false;
   HANDLE f=CreateFileW(file.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,
@@ -37,6 +44,9 @@ static char readFlag(const wchar_t* name) {
   return ok?value[0]:0;
 }
 static bool writeFlag(const wchar_t* name,char value) {
+#ifdef VP_PORTABLE
+  if(portable::active()){temporaryFlags[name]=value;return true;}
+#endif
   auto file=preference(true,name);
   if(file.empty()) return false;
   auto tmp=file+L"."+std::to_wstring(GetCurrentProcessId())+L".tmp";

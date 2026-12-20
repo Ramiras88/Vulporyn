@@ -10,6 +10,26 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 
+class Startup(unittest.TestCase):
+    def test_shell_before_file_ui(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, vp_gtk=Mock(CTRL=4, ALT=8, SHIFT=1)):
+            for name in ('vulporyn', 'vp_drop', 'vp_files', 'vp_export'):
+                sys.modules.pop(name, None)
+            import vulporyn as ui
+            with patch.object(ui, 'profile_file', return_value=Path(tmp) / 'hosts'), \
+                    patch.object(ui.Desktop, 'new'), patch.object(ui.Desktop, 'activate'):
+                app = ui.Desktop()
+            self.assertFalse(app.jobs)
+            self.assertFalse({'vp_files', 'vp_export'} & sys.modules.keys())
+            job = object()
+            app.jobs.append(job)  # A workspace may queue a job before showing transfers.
+            with patch('vp_files.profile_file', return_value=Path(tmp) / 'hosts'):
+                first = app.transfers
+                self.assertIs(first, app.transfers)
+                self.assertIs(first.pending, app.jobs)
+                self.assertEqual(first.pending, [job])
+
+
 class DesktopLogic(unittest.TestCase):
     """Exercise the shipping handlers with no display, PTY or system clipboard."""
 
@@ -226,10 +246,75 @@ class DesktopLogic(unittest.TestCase):
             unlink.assert_not_called()
         self.assertIsNone(p.socket)
 
+    def test_portable_menu_and_child_launch(self):
+        import vp_portable_ui as ui
+        app = self.ui.Desktop.__new__(self.ui.Desktop)
+        app.closed = False
+        app.editor = app.manager = app.spaces = app.sessions = app.quick = app.search = None
+        app.window = Mock()
+        with patch.object(ui, 'CopyPanel') as panel:
+            app.portable_menu()
+            panel.assert_called_once_with(app)
+        with patch.object(ui, 'sys', SimpleNamespace(executable='/usr/bin/python3', flags=SimpleNamespace(no_site=False))):
+            ui.spawn(app.window)
+            args = self.adapter.Gio.Subprocess.new.call_args.args[0]
+            self.assertEqual(args, ['/usr/bin/python3', '-IB', str(self.ui.HERE / 'vulporyn.py'), '--portable-open'])
+
+    def test_cancel_portable_open_never_uses_local_desktop(self):
+        cli = SimpleNamespace(platform='linux', argv=['vulporyn', '--portable-open'], exit=sys.exit)
+        picker = Mock()
+        picker.open_folder.return_value = None
+        with patch.object(self.ui, 'sys', cli), patch.object(self.ui, 'Desktop') as desktop, \
+                patch.dict(sys.modules, vp_portable_ui=picker), \
+                patch.object(self.ui, 'profile_file', side_effect=AssertionError):
+            self.ui.main()
+            desktop.assert_not_called()
+            picker.open_folder.assert_called_once()
+            self.adapter.Gtk.main.assert_not_called()
+
+    def test_portable_settings_handlers_are_isolated(self):
+        import vp_portable as p
+        with tempfile.TemporaryDirectory() as home, \
+                patch.object(self.ui, 'profile_file', side_effect=AssertionError), \
+                patch.object(self.files, 'profile_file', side_effect=AssertionError), \
+                patch.object(self.ui.Desktop, 'new'):
+            folder = Path(home).resolve() / 'drive'
+            p.create(folder, p.State(editor='wide', log='accent', overrides=(('new', 'F9'),)), None)
+            with patch.object(self.ui.Desktop, 'runtime', return_value=home):
+                app = self.ui.Desktop(p.attach(folder, None))
+            self.assertEqual(app.log_mode, 'accent')
+            self.assertEqual(app.keys.lookup('F9'), 'new')
+            app.choose_log_mode(Mock(), 'off')
+            app.choose_editor_layout(Mock(), 'inline')
+            app.transfers.toggle_compare(Mock(get_active=lambda: True))
+            with patch('vp_shortcuts.KeyEditor'):
+                app.edit_keys()
+                app.keys.assign('new', 'F7')
+                app.editor = None
+            with patch('vp_manager.Manager') as manager, patch.object(os, 'access', return_value=True):
+                app.ssh()
+                manager.call_args.args[1].set_view('catalog')
+                app.manager = None
+            app.ws.add(Mock(suggest=None))
+            app.overlay.get_allocated_width.return_value = 900
+            # Portable commands and workspaces are window-only, not disabled.
+            with patch('vp_commands_ui.CommandPalette') as palette, patch('vp_spaces_ui.SpacePanel') as spaces:
+                app.run('commands')
+                app.commands = None
+                app.open_spaces()
+                for panel in (palette, spaces):
+                    store = panel.call_args.args[1]
+                    self.assertIsNone(store.path)
+                    self.assertIs(store.session, app.portable)
+            self.assertEqual(p.attach(folder, None).state,
+                             p.State(view='catalog', log='off', overrides=(('new', 'F7'),)))
+
     def test_check_requires_deferred_imports(self):
         for name in ("vp_manager", "vp_shortcuts", "vp_paths", "vp_sftp", "vp_workspaces", "vp_spaces_ui",
                      "vp_sessions", "vp_sessions_ui", "vp_logs", "vp_commands", "vp_commands_ui",
-                     "vp_import", "vp_import_ui", "vp_suggest", "vp_retry"):
+                     "vp_files", "vp_export", "vp_history", "vp_history_probe", "vp_history_ui",
+                     "vp_import", "vp_import_ui", "vp_tabby", "vp_suggest", "vp_retry", "vp_diff", "vp_diff_ui",
+                     "vp_portable", "vp_portable_crypto", "vp_portable_ui"):
             with self.subTest(name=name), patch.dict(sys.modules, {name: None}):
                 with self.assertRaisesRegex(SystemExit, name):
                     self.check()
@@ -256,7 +341,7 @@ class DesktopLogic(unittest.TestCase):
     def test_check_loads_theme_and_icon_without_ssh_or_profiles(self):
         with patch.object(self.ui, "profile_file", side_effect=AssertionError):
             output = self.check()
-        self.assertIn("0.0.56", output)
+        self.assertIn("0.1.0", output)
         self.assertIn("VTE", output)
         self.assertIs(output[output.index("SSH") + 1], False)
         css = self.adapter.Gtk.CssProvider.return_value
@@ -428,6 +513,269 @@ class DesktopLogic(unittest.TestCase):
         del p.term.paste_text
         p.paste()
         p.term.feed_child.assert_called_once_with("текст".encode())
+
+
+class CatalogTags(unittest.TestCase):
+    def setUp(self):
+        import vp_core as v
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = v.profile_file(tmp.name)
+        self.book = v.SSHBook(self.path)
+        self.profile = v.SSHProfile(v.Endpoint.parse("ops@web.example"), "Веб", "QA", favorite=True)
+
+    def test_metadata_round_trip(self):
+        import json
+        from dataclasses import replace
+        import vp_core as v
+
+        self.book.save(self.profile)
+        before = self.book.snapshot
+        loaded = v.SSHBook(self.path).items[0]
+        self.assertEqual(getattr(loaded, "tags", None), ())
+        self.assertEqual(loaded.environment, "")
+        tags = v.parse_tags(" #Nginx,  бэкап,NGINX   #БЭКАП web-1 ")
+        self.assertEqual(tags, ("Nginx", "бэкап", "web-1"))
+        edited = replace(loaded, tags=tags, environment="prod")
+        self.assertEqual(edited.commands("fixture"), loaded.commands("fixture"))
+        self.book.save(edited, loaded)
+        self.assertEqual(v.SSHBook(self.path).items, [edited])
+        self.assertEqual(json.loads(self.book.snapshot)["items"][0]["tags"], list(tags))
+        self.book.save(loaded, edited)
+        self.assertEqual(before, self.book.snapshot)
+
+
+    def test_strict_book(self):
+        import json
+        import vp_core as v
+
+        self.book.save(self.profile)
+        data = json.loads(self.book.snapshot)
+        row = data["items"][0]
+        for extra in ([{"environment": value} for value in ("stage", None, 1, [], "Prod")]
+                      + [{"tags": value} for value in (None, {}, "dev", [1], [""], ["a b"],
+                         ["x,y"], ["#x"], ["a\nb"], ["a" * 33], ["x", "X"],
+                         [str(n) for n in range(13)])] + [{"tag": "typo"}]):
+            data["items"] = [dict(row, **extra)]
+            bad = json.dumps(data).encode()
+            self.book.path.write_bytes(bad)
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                v.SSHBook(self.path)
+            self.assertEqual(self.book.path.read_bytes(), bad)
+        for bad in (self.book.snapshot.replace(b'"version": 1', b'"version": true'),
+                    self.book.snapshot.replace(b'"auth":', b'"tags": [], "tags": ["x"], "auth":')):
+            self.book.path.write_bytes(bad)
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                v.SSHBook(self.path)
+
+
+    def test_exact_and_free_text(self):
+        from dataclasses import replace
+        import vp_core as v
+
+        a = replace(self.profile, tags=("Nginx", "Бэкап"), environment="prod")
+        b = v.SSHProfile(v.Endpoint.parse("qa@web.example"), "Веб", tags=("nginx-main", "бэкап"))
+        self.book.items = [b, a]
+        self.assertEqual(self.book.choices("#NGINX QA web #бЭКап"), [a])
+        self.assertEqual(self.book.choices("#бэкап nginx"), [a, b])
+        self.assertEqual(self.book.choices("#ng"), [])
+        self.assertEqual(self.book.choices("#"), [])
+        self.assertEqual(self.book.choices("ops@web.example #missing"), [])
+        self.assertEqual(self.book.choices("#Бэкап", True, "QA", tag="nginx", environment="prod",
+                                           opened={a.endpoint.identity}), [a])
+        self.assertEqual(self.book.choices(environment=""), [b])
+        self.assertEqual(self.book.choices("ops@WEB.example:22", environment="test"), [])
+        self.assertEqual(self.book.choices("ops@web.example", opened=set()), [])
+        self.assertEqual(self.book.choices("other@web.example", tag="Nginx"), [])
+        self.assertEqual(self.book.choices("other@web.example")[0].label, "other@web.example")
+        self.assertEqual(self.book.tags(), ["Nginx", "nginx-main", "бэкап"])
+
+
+    def test_filter_layout_is_local_and_independent(self):
+        import vp_core as v
+
+        self.assertTrue(hasattr(v, "filter_layout"))
+        self.assertEqual(v.filter_layout(self.path), "row")
+        self.assertFalse(self.path.parent.exists())
+        self.book.set_view("drawer")
+        before = self.book.snapshot
+        v.set_filter_layout(self.path, "left")
+        self.assertEqual(v.filter_layout(self.path), "left")
+        self.assertEqual(v.filter_layout(self.path.parent / "other" / "hosts"), "row")
+        self.assertEqual(v.SSHBook(self.path).snapshot, before)
+        with self.assertRaises(ValueError):
+            v.set_filter_layout(self.path, "top")
+        self.assertEqual(v.filter_layout(self.path), "left")
+        self.path.with_name("ssh-filter-layout").write_bytes(b"left\nextra")
+        self.assertEqual(v.filter_layout(self.path), "row")
+        v.set_filter_layout(self.path, "row")
+        self.assertEqual(v.filter_layout(self.path), "row")
+
+
+    def manager_module(self):
+        import runpy
+
+        adapter = SimpleNamespace(Gtk=SimpleNamespace(Orientation=SimpleNamespace(VERTICAL=1)),
+                                  GLib=None, Pango=None, alert=None, label=None, pack=None, style=None)
+        with patch.dict("sys.modules", vp_gtk=adapter):
+            return runpy.run_path(str(Path(__file__).with_name("vp_manager.py")))
+
+    def test_only_live_managed_sessions(self):
+        from dataclasses import replace
+        import vp_core as v
+
+        module = self.manager_module()
+        self.assertIn("open_profiles", module.keys())
+        active = SimpleNamespace(live=True, ended=False, pid=11, socket="fixture",
+                                 endpoint=replace(self.profile, name="Old"), ready=lambda: True)
+        ignored = Mock(side_effect=AssertionError("must not inspect this pane"))
+        panes = [active]
+        for i, change in enumerate(({"ended": True}, {"live": False}, {"pid": None},
+                                    {"endpoint": None}, {"endpoint": SimpleNamespace(label="manual")},
+                                    {"ready": lambda: False})):
+            pane = SimpleNamespace(**vars(active))
+            pane.endpoint = v.SSHProfile(v.Endpoint.parse(f"test{i}"))
+            pane.ready = ignored
+            vars(pane).update(change)
+            panes.append(pane)
+        ws = SimpleNamespace(pages=[SimpleNamespace(panes=panes[1:]), SimpleNamespace(panes=[active])])
+        self.assertEqual(module["open_profiles"](ws), {self.profile.endpoint.identity})
+        active.ended = True
+        self.assertEqual(module["open_profiles"](ws), set())
+
+    def test_catalog_layout_fallback(self):
+        module = self.manager_module()
+        self.assertIn("catalog_layout", module.keys())
+        layout = module["catalog_layout"]
+        self.assertEqual(layout("row", 900), (False, False))
+        self.assertEqual(layout("left", 900), (True, False))
+        self.assertEqual(layout("left", 440), (False, True))
+        self.assertEqual(layout("row", 440), (False, True))
+        self.assertEqual(layout("left", 900), (True, False))
+
+
+    def test_catalog_active_controls_and_no_quick_address(self):
+        from dataclasses import replace
+
+        cls = self.manager_module()["Manager"]
+        manager = cls.__new__(cls)
+        manager.book = self.book
+        self.book.items = [replace(self.profile, tags=("Web",), environment="prod")]
+        manager.app = SimpleNamespace(ws=SimpleNamespace(pages=[]))
+        manager.view = "catalog"
+        manager.error = manager.empty = manager.render_rows = manager.update_details = Mock()
+        manager.query = Mock(get_text=lambda: "")
+        manager.groups = Mock(get_active=lambda: 1, get_active_text=lambda: "QA")
+        manager.stars = Mock(get_active=lambda: True)
+        manager.env_filter = Mock(get_active=lambda: 2)
+        manager.tag_filter = Mock(get_active=lambda: 1, get_active_text=lambda: "web")
+        manager.only_open = Mock(get_active=lambda: True)
+        manager.recent = Mock(get_active=lambda: False)
+        manager.forget = Mock()
+        manager.refresh()
+        self.assertEqual(manager.matches, [])
+        manager.only_open.get_active = lambda: False
+        manager.refresh()
+        self.assertEqual(manager.matches, self.book.items)
+        manager.recent.get_active = lambda: True
+        manager.refresh()
+        self.assertEqual(manager.matches, [])
+        manager.recent.get_active = lambda: False
+        manager.env_filter.get_active = lambda: 1
+        manager.refresh()
+        self.assertEqual(manager.matches, [])
+        manager.view = "palette"
+        manager.query.get_text = lambda: "#web"
+        manager.refresh()
+        self.assertEqual(manager.matches, self.book.items)
+
+    def test_editor_save_and_retry_snapshot(self):
+        from dataclasses import replace
+        import vp_core as v
+        import vp_retry
+
+        fixture = self.path.parent.parent / "fixture"
+        fixture.write_bytes(b"not a key")
+        profile = vp_retry.consent(replace(self.profile, auth="key", key=str(fixture)))
+        self.book.save(profile)
+        cls = self.manager_module()["Manager"]
+        manager = cls.__new__(cls)
+        manager.book = self.book
+        manager.original = manager.retry_original = profile
+        manager.editing = True
+        manager.finish, manager.warn, manager.error = Mock(), Mock(), Mock()
+        manager.colors = {"": Mock(get_active=lambda: True)}
+        manager.auth = Mock(get_active_id=lambda: "key")
+        manager.retry = manager.favorite = Mock(get_active=lambda: True)
+        manager.name = Mock(get_text=lambda: profile.name)
+        manager.group = Mock(get_text=lambda: profile.group)
+        manager.address = Mock(get_text=lambda: profile.label)
+        manager.keyfile = Mock(get_text=lambda: profile.key)
+        manager.tags = Mock(get_text=lambda: "db, #SQL db")
+        manager.environment = Mock(get_active=lambda: 1)
+        manager.guard = Mock(get_active=lambda: True)
+        manager.note = Mock()
+        buffer = manager.note.get_buffer()
+        buffer.get_char_count.return_value = 20
+        buffer.get_bounds.return_value = (0, 20)
+        buffer.get_text.return_value = "a\r\n<b>текст</b>"
+        manager.previous = profile
+        manager.preview = manager.chooser = None
+        self.assertTrue(hasattr(manager, 'login_recorded'))
+        fresh = v.SSHBook(self.path)
+        before = fresh.snapshot
+        fresh.record_login(profile, 42)
+        manager.login_recorded(fresh, before)
+        manager.store()
+        edited = replace(profile, tags=("db", "SQL"), environment="prod", guard=True,
+                         note="a\n<b>текст</b>", last_seen=42)
+        self.assertEqual(v.SSHBook(self.path).items, [edited])
+        self.assertTrue(vp_retry.allowed(edited, self.path))
+        self.assertFalse(vp_retry.allowed(profile, self.path))
+        manager.original = edited
+        manager.tags.get_text = lambda: "x" * 33
+        manager.store()
+        self.assertEqual(v.SSHBook(self.path).items, [edited])
+        manager.warn.assert_called_once()
+        manager.tags.get_text = lambda: "db"
+        manager.environment.get_active = lambda: 4
+        buffer.get_text.return_value = ""
+        manager.address.get_text = lambda: "dev@new.example"
+        manager.store()
+        cleared = v.SSHBook(self.path).items[0]
+        self.assertEqual((cleared.note, cleared.guard, cleared.environment, cleared.last_seen),
+                         ("", False, "home", 0))
+
+    def test_note_only_edits_retain_filter_state(self):
+        from dataclasses import replace
+
+        cls = self.manager_module()["Manager"]
+        manager = cls.__new__(cls)
+        manager.portable, manager.editing, manager.view = None, True, 'catalog'
+        manager.original = self.profile
+        manager.rebuild_groups, manager.clear_filters, manager.switch = Mock(), Mock(), Mock()
+        selected = replace(self.profile, note='Только текст')
+        manager.finish(selected)
+        manager.clear_filters.assert_not_called()
+        manager.switch.assert_called_once_with('catalog', selected)
+
+    def test_details_is_a_non_mutating_layout_switch(self):
+        module = self.manager_module()
+        self.assertIn('detail_position', module)
+        position = module['detail_position']
+        self.assertEqual(position(False, 900, False), 'compact')
+        self.assertEqual(position(True, 860, True), 'right')
+        self.assertEqual(position(True, 440, False), 'below')
+        manager = module['Manager'].__new__(module['Manager'])
+        manager.layout, manager.refresh, manager.app = Mock(), Mock(), Mock()
+        manager.matches, manager.index = [None, self.profile], 1
+        manager.adjustment = Mock(get_value=lambda: 171)
+        manager.toggle_details()
+        self.assertEqual(manager.current(), self.profile)
+        manager.layout.assert_called_once()
+        manager.refresh.assert_not_called()
+        manager.adjustment.set_value.assert_not_called()
 
 
 class Sessions(unittest.TestCase):

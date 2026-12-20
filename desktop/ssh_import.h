@@ -1,9 +1,15 @@
 #pragma once
 // Included next to the manager's Profile and Store. Import never opens SSH.
 namespace ssh_import {
+enum Format : unsigned { OpenSSH, Csv, Putty, Moba, Tabby };
+constexpr LPCWSTR formats[]={L"OpenSSH",L"CSV",L"PuTTY",L"MobaXterm",L"Tabby"};
+constexpr bool fileGroups(unsigned format){return format==Csv || format==Moba || format==Tabby;}
 struct Row {
     Str name, address, reason;
     bool allowed=false, checked=false, manual=false;
+    Str group;
+    unsigned format=OpenSSH;
+    bool duplicate=false;
 };
 using Rows = std::vector<Row>;
 struct Saved {
@@ -12,23 +18,28 @@ struct Saved {
     const wchar_t* address;
     size_t addressLen;
 };
-using Emit = bool (*)(void*,const wchar_t*,const wchar_t*,unsigned);
+using Emit = bool (*)(void*,const wchar_t*,const wchar_t*,unsigned,const wchar_t*,unsigned);
 extern "C" unsigned vp_ssh_import(const char*,size_t,const Saved*,size_t,void*,Emit);
 
-bool collect(void* context,const wchar_t* name,const wchar_t* address,unsigned status) noexcept {
+bool collect(void* context,LPCWSTR name,LPCWSTR address,unsigned status,LPCWSTR group,unsigned format) noexcept {
     try {
+        auto& rows=*static_cast<Rows*>(context);
+        if(format>=std::size(formats) || rows.size()>=4096 ||
+           (!rows.empty() && rows.front().format!=format)) return false;
         Row r{name,address,{}};
+        r.group=group;r.format=format;
         switch(status){
         case 0: r.allowed=r.checked=true; break;
-        case 1: r.reason=L"Проверьте имя, пользователя, адрес и порт"; break;
-        case 2: r.reason=L"Не указан User. Добавьте пользователя в конфигурацию"; break;
+        case 1: r.reason=L"Проверьте имя, группу, логин, адрес и порт (1–65535)."; break;
+        case 2: r.reason=L"Не указан логин. Добавьте пользователя в файл."; break;
         case 3: r.reason=L"Есть неподдерживаемые параметры подключения"; break;
-        case 4: r.reason=L"Уже есть профиль с таким именем или адресом"; break;
+        case 4: r.duplicate=true; r.reason=L"Уже есть профиль с таким именем или адресом"; break;
         case 5: r.allowed=r.manual=true; r.reason=L"Только адрес. Задайте SSH-ключ вручную перед подключением"; break;
-        case 6: r.reason=L"Нужен ProxyJump или ProxyCommand. Прямое подключение не создаётся"; break;
+        case 6: r.reason=L"Нужен прокси или шлюз. Прямое подключение не создаётся."; break;
+        case 7: r.reason=L"Неподдерживаемый протокол. Добавляются только профили SSH."; break;
         default: return false;
         }
-        static_cast<Rows*>(context)->push_back(std::move(r));
+        rows.push_back(std::move(r));
         return true;
     } catch(...) {return false;}
 }
@@ -55,7 +66,7 @@ bool localPath(const Str& path){
 
 bool preview(const Str& path,const Profiles& existing,Rows& rows,Str& error){
     rows.clear();
-    error=L"Выберите локальный файл конфигурации OpenSSH без ссылок";
+    error=L"Выберите локальный файл профилей SSH без ссылок.";
     if(!localPath(path)) return false;
     HANDLE f=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
                          FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
@@ -65,7 +76,7 @@ bool preview(const Str& path,const Profiles& existing,Rows& rows,Str& error){
         !(info.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_OFFLINE));
     if(!ok || info.nFileSizeHigh || info.nFileSizeLow>1024*1024 || !info.nFileSizeLow){
         CloseHandle(f);
-        if(ok) error=L"Нужен непустой файл UTF-8 до 1 МиБ";
+        if(ok) error=L"Нужен непустой файл до 1 МиБ.";
         return false;
     }
     std::string source(info.nFileSizeLow,'\0');
@@ -81,20 +92,37 @@ bool preview(const Str& path,const Profiles& existing,Rows& rows,Str& error){
     case 0: error.clear(); return !rows.empty();
     case 2: error=L"Include и Match не поддерживаются. Выберите отдельный файл с простыми блоками Host"; break;
     case 3: error=L"Слишком сложная конфигурация. Выберите меньший файл"; break;
-    case 4: error=L"Нет отдельных имён Host. Маски не создают профили"; break;
-    default: error=L"Проверьте синтаксис файла OpenSSH и кодировку UTF-8";
+    case 4: error=L"Нет отдельных профилей для импорта. Маски Host не создают профили."; break;
+    case 5: error=L"Не удалось распознать формат или структуру файла SSH."; break;
+    case 6: error=L"Файл Tabby зашифрован. Выберите незашифрованный файл."; break;
+    case 7: error=L"Проверьте строки CSV и заголовки: name,host,user,port,group."; break;
+    default: error=L"Проверьте синтаксис и кодировку UTF-8 (для PuTTY также UTF-16LE с BOM).";
     }
     rows.clear(); return false;
 }
 
-bool commit(Store& db,const Rows& rows,const Str& group,Str& error){
-    error=L"Проверьте название группы (от 1 до 64 знаков)";
-    if(group.empty() || group.size()>64 || group.front()==L' ' || group.back()==L' ') return false;
-    for(auto c:group) if(c<32 || (c>=127 && c<=159) || (c>=0x2028 && c<=0x202e) || (c>=0x2066 && c<=0x2069)) return false;
+// Match the source parser for typed overrides, including invisible separators.
+constexpr bool blocked(wchar_t c){
+    return c<32 || (c>=127 && c<=159) || c==0x061c || (c>=0x200b && c<=0x200f) ||
+           (c>=0x2028 && c<=0x202e) || (c>=0x2060 && c<=0x206f) || c==0xfeff;
+}
+bool metadata(const Str& s,size_t maximum){
+    if(s.empty()) return true;
+    auto space=[](wchar_t c){return c==L' ' || c==0xa0 || c==0x1680 || (c>=0x2000 && c<=0x200a) ||
+                                   c==0x202f || c==0x205f || c==0x3000;};
+    if(s.size()>maximum || space(s.front()) || space(s.back())) return false;
+    if(std::any_of(s.begin(),s.end(),blocked)) return false;
+    return WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,s.data(),int(s.size()),nullptr,0,nullptr,nullptr)>0;
+}
+
+// nullopt keeps each file group; an explicit empty string removes grouping.
+bool commit(Store& db,const Rows& rows,const std::optional<Str>& destination,Str& error){
     Profiles next=db.items;
     error=L"Проверьте выбранные профили";
     for(const auto& r:rows) if(r.checked){
-        if(!r.allowed || r.name.empty() || r.name.size()>96 || !ssh_valid(r.address.c_str(),0,L"")) return false;
+        if(!r.allowed || r.name.empty() || !metadata(r.name,96) || !ssh_valid(r.address.c_str(),0,L"")) return false;
+        const auto& group=destination?*destination:r.group;
+        if(!metadata(group,64)){error=L"Проверьте группу: до 64 знаков, без пробелов по краям.";return false;}
         next.push_back(Profile{r.name,r.address,group,{}});
     }
     if(next.size()==db.items.size()) return false;

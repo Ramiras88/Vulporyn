@@ -5,7 +5,11 @@
 #define NOMINMAX
 #endif
 #include "files_ui.h"
+#ifdef VP_PORTABLE
+#include "portable.h"
+#endif
 #include "edit_text.h"
+#include "diff_text.h"
 #include <richedit.h>
 #include <dwmapi.h>
 #include "file_paths.h"
@@ -702,7 +706,7 @@ struct UI {
             if(n->code==NM_DBLCLK) enter(side,((NMITEMACTIVATE*)n)->iItem);
             if(n->code==LVN_ITEMCHANGED && !side && c(Status)){
                 update();int count=int(ListView_GetSelectedCount(list(0)));
-                if(count) status(L"Выбрано: "+to_wstring(count)+(picker?L" · Enter — скопировать":L" · F4 — правки · Insert — отметить"));
+                if(count) status(L"Выбрано: "+to_wstring(count)+(picker?L" · Enter — скопировать":L" · F4 — правки · F7 — сравнить · Insert — отметить"));
                 else status(L"Объектов: "+to_wstring(panes[0].rows.size()));
             }
             if(n->code==LVN_BEGINDRAG){
@@ -838,6 +842,7 @@ void finishDrag(UI& u){
         ListView_SetItemState(other->list(i),-1,0,LVIS_DROPHILITED);
     u.status(L"Без перезаписи");PostMessage(u.owner,WM_APP+79,0,0);
 }
+#include "diff_read.inl"
 // Re-resolve the exact SSH process (also for manually typed ssh). Display
 // labels and tab indices are not proof that the original route is still live.
 bool exportSource(UI& u,int side,const Selection& frozen){
@@ -847,20 +852,14 @@ bool exportSource(UI& u,int side,const Selection& frozen){
     auto current=u.selection(side);
     if(current.src!=frozen.src || current.cwd!=frozen.cwd || current.paths!=frozen.paths ||
        current.kinds!=frozen.kinds)return false;
-    const auto& original=frozen.src->target;
-    FilesTarget now;
-    if(!original.guard || !files_resolve(original.tab,now) || !now.guard)return false;
-    const DWORD pid=GetProcessId(now.guard);
-    CloseHandle(now.guard);
-    return pid && pid==GetProcessId(original.guard) && frozen.src->live() &&
-           original.label==now.label && original.args==now.args &&
-           std::is_permutation(original.env.begin(),original.env.end(),now.env.begin(),now.env.end());
+    return filediff::route(frozen.src);
 }
 bool reviewable(const Str& s){
     return !s.empty() && s.size()<=1024 && std::none_of(s.begin(),s.end(),[](wchar_t c){
         return c<32 || (c>=127 && c<=159) || (c>=0x2028 && c<=0x202e) || (c>=0x2066 && c<=0x2069);
     });
 }
+#include "diff_ui.inl"
 void exportDrop(UI& u,Selection sel,int side,POINT pt,HWND root){
     if(!sel.src || !u.h)return;
     files::Pending pending(u.tab(),sel.src->target.tab);
@@ -1014,9 +1013,11 @@ LRESULT CALLBACK proc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         files::Pending pending(u->tab(),pane.server->target.tab);
         auto menu=CreatePopupMenu();if(!menu)return 0;
         AppendMenu(menu,MF_STRING,1,L"Редактировать…\tF4");
+        AppendMenu(menu,MF_STRING,2,L"Сравнить с…\tF7");
         u->modal=true;int choice=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,h,nullptr);
         DestroyMenu(menu);u->modal=false;
         if(choice==1 && u->h)fileedit::open(*u,side,i);
+        if(choice==2 && u->h)filediff::open(*u,side,i);
         return 0;
     }
     case WM_SIZE:u->layout();return 0;
@@ -1096,6 +1097,11 @@ void files_show(HWND owner,const std::vector<FilesTarget>& targets,FileMode mode
         }
     }
     for(auto u:panels)if(!u->background && same(first,u->panes[0].server)){
+        if(filediff::active && filediff::active->origin==u->h){
+            auto d=filediff::active;
+            if(IsWindowVisible(d->h))SetFocus(d->c(d->viewer?filediff::View:filediff::PathBox));
+            return;
+        }
         if(paste){
             if(u->job || u->modal || u->drag)MessageBoxW(owner,L"Дождитесь окончания операции в панели назначения.",L"Копирование",MB_ICONINFORMATION);
             else u->sendTo(copied,first,hint);
@@ -1136,7 +1142,7 @@ void files_show(HWND owner,const std::vector<FilesTarget>& targets,FileMode mode
 
 bool files_filter(MSG* m){
     if(!m || m->message!=WM_KEYDOWN)return false;
-    if(fileedit::filter(m))return true;
+    if(filediff::filter(m) || fileedit::filter(m))return true;
     auto root=GetAncestor(m->hwnd,GA_ROOT);
     if(auto card=byCard(root)){
         if(m->wParam==VK_ESCAPE){card->stop();return true;}
@@ -1151,6 +1157,10 @@ bool files_filter(MSG* m){
     if(m->wParam==VK_ESCAPE){if(u->drag) ReleaseCapture();else if(u->job) u->stop();else SendMessage(u->h,WM_CLOSE,0,0);return true;}
     if(m->wParam==VK_TAB){SetFocus(GetNextDlgTabItem(u->h,m->hwnd,GetKeyState(VK_SHIFT)<0));return true;}
     if(u->drag) return true;
+    if((id==List || id==ListR) && m->wParam==VK_F7 && GetKeyState(VK_CONTROL)>=0 && GetKeyState(VK_SHIFT)>=0){
+        if(!(m->lParam&(1L<<30)))filediff::open(*u,side,ListView_GetNextItem(m->hwnd,-1,LVNI_FOCUSED));
+        return true;
+    }
     if((id==List || id==ListR) && m->wParam==VK_F4 && GetKeyState(VK_CONTROL)>=0 && GetKeyState(VK_SHIFT)>=0){
         if(!(m->lParam&(1L<<30)))fileedit::open(*u,side,ListView_GetNextItem(m->hwnd,-1,LVNI_FOCUSED));
         return true;
@@ -1182,6 +1192,9 @@ bool files_filter(MSG* m){
 
 namespace {
 std::filesystem::path comparePath(){
+#ifdef VP_PORTABLE
+    if(portable::active())return {};
+#endif
     wchar_t buf[32768];auto n=GetEnvironmentVariableW(L"VULPORYN_TEST_DIR",buf,32768);
     bool test=n!=0;
     if(!test)n=GetEnvironmentVariableW(L"LOCALAPPDATA",buf,32768);
@@ -1190,7 +1203,11 @@ std::filesystem::path comparePath(){
     return root/L"compare-center";
 }
 }
+static bool portableCenter=false;
 bool files_compare(){
+#ifdef VP_PORTABLE
+    if(portable::active())return portableCenter;
+#endif
     auto file=comparePath();if(file.empty())return false;
     HANDLE f=CreateFileW(file.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,
         OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
@@ -1199,6 +1216,9 @@ bool files_compare(){
     CloseHandle(f);return result;
 }
 void files_toggle_compare(HWND owner){
+#ifdef VP_PORTABLE
+    if(portable::active()){portableCenter=!portableCenter;return;}
+#endif
     auto file=comparePath();bool ok=false;
     if(!file.empty()){
         CreateDirectoryW(file.parent_path().c_str(),nullptr);
@@ -1216,6 +1236,10 @@ void files_toggle_compare(HWND owner){
 static bool filesBusy(const Tab* tab,bool notify){
     if(!tab)return false;
     if(files::Pending::uses(tab))return true;
+    if(auto d=filediff::active;d && d->uses(tab)){
+        if(notify)d->close();
+        if(filediff::active)return true;
+    }
     if(fileedit::active && fileedit::active->server->target.tab==tab)return !notify || fileedit::focus();
     for(auto& u:panels){
         if(u->drag && (u->tab()==tab || u->hovered==tab || (u->held.src && u->held.src->target.tab==tab)))return true;
@@ -1231,6 +1255,7 @@ static bool filesBusy(const Tab* tab,bool notify){
 bool tabLockBusy(const Tab* tab){return filesBusy(tab,false);}
 bool files_in_use(const Tab* tab){return filesBusy(tab,true);}
 bool files_can_close(HWND owner){
+    if(auto d=filediff::active;d && d->owner==owner){d->close();if(filediff::active)return false;}
     if(fileedit::active && fileedit::active->owner==owner){fileedit::focus();return false;}
     auto all=panels;
     for(auto& u:all)if(u->owner==owner && (u->modal || u->job)){
@@ -1254,8 +1279,10 @@ std::wstring files_directory(HANDLE guard,const Str& hint){
     return {};
 }
 void files_sync(HWND owner){
+    filediff::sync(owner);
     auto all=panels;
     for(auto& u:all)if(u->owner==owner && u->h && !u->background){
+        if(filediff::active && filediff::active->origin==u->h){ShowWindow(u->h,SW_HIDE);continue;}
         RECT r{};bool visible=files_area(owner,u->tab(),&r) && u->panes[0].live();
         if(visible)u->position();else if(u->drag){SetWindowPos(u->h,nullptr,-32000,-32000,0,0,SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOSIZE);continue;}
         if(visible!=bool(IsWindowVisible(u->h)))ShowWindow(u->h,visible?SW_SHOWNA:SW_HIDE);

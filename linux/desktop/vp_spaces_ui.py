@@ -58,9 +58,9 @@ def miniature(tab):
     return area
 
 
-def profiles_for(item):
+def profiles_for(item, session=None):
     if any("profile" in spec for tab in item["tabs"] for spec in tab["panes"]):
-        return SSHBook(profile_file()).items
+        return session.book().items if session is not None else SSHBook(profile_file()).items
     return []
 
 
@@ -268,7 +268,7 @@ class SpacePanel:
 
     def preview(self, body, item):
         try:
-            known = resolve(item, profiles_for(item))
+            known = resolve(item, profiles_for(item, self.store.session))
         except (ValueError, OSError):
             known = {}
         pack(body, style(caption(item["name"]), "space-foot"))
@@ -305,7 +305,10 @@ class SpacePanel:
         ws = self.app.ws
         try:
             remote = any(p.endpoint for tab in ws.pages for p in tab.panes)
-            profiles = SSHBook(profile_file()).items if remote else []
+            profiles = []
+            if remote:
+                session = self.store.session
+                profiles = session.book().items if session is not None else SSHBook(profile_file()).items
             item = capture(self.entry.get_text(), ws, self.position, profiles, self.app.compact)
             self.store.save(item)
         except (ValueError, OSError) as exc:
@@ -330,7 +333,7 @@ class SpacePanel:
         item = self.store.items[self.index]
         try:
             self.store.check_current()
-            plan = prepare(item, profiles_for(item))
+            plan = prepare(item, profiles_for(item, self.store.session))
             if plan.targets and not os.access("/usr/bin/ssh", os.X_OK):
                 raise ValueError("Не найден /usr/bin/ssh.")
             if not confirm(self.app.window, plan) or self.app.spaces is not self:
@@ -338,7 +341,7 @@ class SpacePanel:
             if plan.targets or plan.skipped:
                 # The modal review ran a nested event loop. Never change its target list.
                 self.store.check_current()
-                if plan != prepare(item, profiles_for(item)):
+                if plan != prepare(item, profiles_for(item, self.store.session)):
                     raise ValueError("Профили или папки изменились. Проверьте раскладку заново.")
         except (ValueError, OSError) as exc:
             return self.error(exc)

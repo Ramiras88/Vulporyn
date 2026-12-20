@@ -75,7 +75,8 @@ inline bool same_ids(const Target& a,const Target& b){
 
 // Pin each parent against rename while opening the next component. Do not
 // leave locks on the user's folders during a prompt or a queued download.
-inline bool identify(Target& target){
+using DirectoryPins=std::vector<std::unique_ptr<void,decltype(&CloseHandle)>>;
+inline bool identify(Target& target,DirectoryPins* keep=nullptr){
     target.ids.clear();
     const auto& path=target.path;
     if(!ordinary(path)) return false;
@@ -105,6 +106,7 @@ inline bool identify(Target& target){
         end=path.find(L'\\',end+1);
     }
     target.ids=std::move(ids);
+    if(keep)*keep=std::move(parents);
     return true;
 }
 } // namespace detail

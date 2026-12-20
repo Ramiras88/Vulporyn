@@ -1,6 +1,15 @@
 fn main() {
     for name in [
         "window.cpp",
+        "portable.h",
+        "portable_ui.inl",
+        "portable_store.cpp",
+        "portable_settings.inl",
+        "portable_keys.h",
+        "monitor_ui.inl",
+        "history_ui.inl",
+        "../linux/desktop/vp_history_probe.py",
+        "../linux/desktop/vp_monitor_probe.py",
         "workspaces.h",
         "workspaces.inl",
         "workspaces_ui.inl",
@@ -28,6 +37,9 @@ fn main() {
         "edit_engine.inl",
         "edit_text.h",
         "edit_ui.inl",
+        "diff_text.h",
+        "diff_ui.inl",
+        "diff_read.inl",
         "files_ui.h",
         "transfers.h",
         "resume.h",
@@ -44,10 +56,12 @@ fn main() {
     }
     let mut b = cc::Build::new();
     b.cpp(true)
+        .define("VP_PORTABLE", "1")
         .std("c++17")
         .flag("/utf-8")
         .flag("/EHsc")
         .file("window.cpp")
+        .file("portable_store.cpp")
         .file("upload.cpp")
         .file("upload_ui.cpp")
         .file("files_ui.cpp")
@@ -63,7 +77,7 @@ fn main() {
     println!("cargo:rustc-link-arg={out}");
     for lib in [
         "user32", "dwrite", "d2d1", "gdi32", "dwmapi", "shell32", "credui", "advapi32", "comdlg32",
-        "comctl32", "uxtheme", "ole32", "oleaut32", "uuid", "crypt32", "version",
+        "comctl32", "uxtheme", "ole32", "oleaut32", "uuid", "crypt32", "version", "bcrypt",
     ] {
         println!("cargo:rustc-link-lib={lib}");
     }

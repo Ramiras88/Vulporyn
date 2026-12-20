@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 
 // Requires the pinned, project-local ConPTY fix prepared by build.cmd.
 #[cfg(windows)]
-const _: () = tty::VULPORYN_OWNED_HANDLES;
+const _: () = tty::VULPORYN_PTY_V2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -40,6 +40,7 @@ mod search;
 #[path = "suggest.rs"]
 mod suggest;
 use crate::palette::{dim, palette, terminal_fill};
+pub(crate) use suggest::popular_commands;
 fn rgb(color: Color, colors: &Colors) -> u32 {
     let value = match color {
         Color::Spec(rgb) => rgb,
@@ -86,6 +87,7 @@ impl Dimensions for Size {
 struct Events {
     wake: fn(),
     ssh_loss: AtomicBool,
+    clean_exit: AtomicBool,
     output_revision: AtomicU64,
     done: AtomicBool,
     tx: OnceLock<EventLoopSender>,
@@ -109,6 +111,9 @@ impl EventListener for Listener {
                 self.0
                     .ssh_loss
                     .store(status.code() == Some(-1), Ordering::Release);
+                // A zero exit from the managed interactive client proves completion.
+                // Neither a live process, terminal output nor an auth banner proves login.
+                self.0.clean_exit.store(status.success(), Ordering::Release);
                 return;
             }
             Event::Exit => {
@@ -171,6 +176,11 @@ impl Session {
         remote: Option<crate::ssh::Target>,
     ) -> Result<Self, String> {
         Self::launch(shell, cols, rows, wake, cwd, remote, false)
+    }
+    pub fn take_clean_login(&self) -> bool {
+        self.remote.is_some()
+            && self.exited()
+            && self.events.clean_exit.swap(false, Ordering::AcqRel)
     }
     pub fn retry_candidate(&self) -> bool {
         self.remote.is_some() && self.exited() && self.events.ssh_loss.load(Ordering::Acquire)
@@ -276,6 +286,7 @@ impl Session {
         let events = Arc::new(Events {
             wake,
             ssh_loss: AtomicBool::new(false),
+            clean_exit: AtomicBool::new(false),
             output_revision: AtomicU64::new(0),
             done: AtomicBool::new(false),
             tx: OnceLock::new(),
@@ -959,7 +970,7 @@ mod tests {
         [
             PathBuf::from(std::env::var_os("SystemRoot").unwrap())
                 .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
-            PathBuf::from(std::env::var_os("ProgramFiles").unwrap()).join(r"PowerShell\7\pwsh.exe"),
+            crate::powershell7().expect("dual-edition ConPTY fixture requires PowerShell 7"),
         ]
         .map(|exe| crate::Tab {
             pty: Session::new(exe.to_str().unwrap(), 160, 30, || {}).unwrap(),

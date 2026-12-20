@@ -1,5 +1,7 @@
 # Vulporyn Desktop · сборка для Linux x86_64
 
+Версия берётся из `../desktop/vp_core.py`. Для 0.1.0 результат сборки — `Vulporyn-0.1.0-amd64.deb` и, с параметром `--runtime`, `Vulporyn-0.1.0-x86_64.AppImage`. Архив `Vulporyn-0.1.0-linux-desktop.tar.gz` готовится отдельно: в каталоге `Vulporyn/` должны быть все файлы `MODULES` из `build.py`, `README.md` и исполняемый `vulporyn` из `../desktop`, без тестов и пользовательских данных.
+
 Из каталога `linux/packaging`, под обычным пользователем на чистой машине сборки, с правом записи в родительский каталог нового `out`:
 
 ```bash

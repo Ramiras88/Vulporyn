@@ -1,10 +1,246 @@
-"""Synthetic OpenSSH import tests. Never use real config, SSH or credentials."""
+"""Synthetic SSH import tests. Never use real config, SSH or credentials."""
 
 import unittest
 from importlib.util import find_spec
 
 
 class ImportTests(unittest.TestCase):
+    def test_csv_and_termius_export_route_by_contents(self):
+        import vp_import as vi
+        self.assertTrue(hasattr(vi, 'parse_sources'))
+        fmt, rows = vi.parse_sources('\ufeffHost,Name,User,GROUP,port\r\n[::1],"Зал, ""A""",qa,Сеть,\r\n'.encode())
+        self.assertEqual(fmt, 'CSV')
+        self.assertEqual((rows[0].name, rows[0].endpoint.label, rows[0].group, rows[0].status),
+                         ('Зал, "A"', 'qa@[::1]', 'Сеть', 'new'))
+        data = b'# Termius export\nHost node\n User ops\n HostName node.example'
+        self.assertEqual(vi.parse_sources(data), ('OpenSSH', vi.parse_config(data)))
+
+    def test_strict_csv_bounds_metadata_and_unknown_files(self):
+        import vp_import as vi
+        header = b'name,host,user,port,group\n'
+        record = b'ok,example,qa,,Team\n'
+        for blob in (b'OTHER HIDDEN', b'\x00', b'\xff', b'x' * (vi.LIMIT + 1),
+                     header + record * 4097, header + b'un"quoted,h,u,,g',
+                     header + b'"unterminated,h,u,,g', header + record + b'HIDDEN',
+                     header + b'"abc"x,h,u,,g', header + b'a,h,u,,,HIDDEN',
+                     b'name,user,host,port,password\na,u,h,,HIDDEN',
+                     b'name,name,host,port,group\na,u,h,,HIDDEN',
+                     b'Host a\nUser u\n' + header + record,
+                     b'\xff\xfe' + (header + record).decode().encode('utf-16-le')):
+            with self.subTest(length=len(blob)), self.assertRaisesRegex(ValueError, '[А-Яа-я]') as exc:
+                vi.parse_sources(blob)
+            self.assertNotIn('HIDDEN', str(exc.exception))
+        self.assertEqual(len(vi.parse_sources(header + record * 4096)[1]), 4096)
+        for field, value in ((0, ''), (0, '🚀' * 49), (0, ' bad'), (0, 'x\u202ey'),
+                             (1, 'bad..host'), (1, 'u@host'), (1, '0x7f000001'), (2, ''),
+                             (2, 'u:p'), (3, '0'), (3, '65536'), (3, '+22'), (3, '２２'),
+                             (4, 'x\t'), (4, 'abc '), (4, '🚀' * 33), (4, 'a\u2066b')):
+            fields = ['name', 'host', 'qa', '22', 'group']
+            fields[field] = value
+            row = vi.parse_sources(header + ','.join(fields).encode())[1][0]
+            self.assertTrue(row.status == 'skip' and row.reason and not row.endpoint)
+
+    def test_source_groups_are_indices_not_sentinels(self):
+        import vp_import as vi
+        from vp_core import Endpoint, SSHProfile, SSHBook
+        data = ('name,host,user,port,group\nБаза,db,qa,,DB\nбаза,other,qa,,Alt\n'
+                'dup,DB,qa,22,T\nnew,db,qa,23,\nother,db,QA,,Из файла\n').encode()
+        for choice in (0, 1, 2, 3):
+            book = self.book()
+            for i, group in enumerate(('Из файла', 'Без группы')):
+                book.save(SSHProfile(Endpoint.parse(f'existing{i}'), f'old{i}', group))
+            fmt, rows = vi.parse_sources(data)
+            preview = vi.Preview(book, rows, fmt)
+            self.assertEqual(preview.selected, {0, 3, 4})
+            self.assertEqual(preview.rows[1].group, 'Alt')
+            self.assertEqual(preview.group_labels[0], 'Из файла')
+            self.assertEqual(preview.group_labels[-1], 'Без группы')
+            for bad in (-1, 4):
+                with self.assertRaises(ValueError):
+                    preview.save(bad)
+            expected = [['DB', '', 'Из файла'], *([g] * 3 for g in book.groups()), [''] * 3]
+            saved = preview.save(choice)
+            self.assertEqual([p.group for p in saved], expected[choice])
+            self.assertEqual(SSHBook(book.legacy).items[-3:], saved)
+            with self.assertRaises(ValueError):
+                preview.save(choice)
+
+    def test_portable_store_import_has_no_local_fallback(self):
+        import vp_portable as p
+        import vp_import as vi
+        from unittest.mock import patch
+        folder = self.book().legacy.parent
+        p.create(folder, p.State(view='catalog'), None)
+        session = p.attach(folder, None)
+        fmt, rows = vi.parse_sources(b'name,host,user,port,group\nX,x,u,,QA')
+        with patch('vp_core._atomic_setting', side_effect=AssertionError):
+            preview = vi.Preview(session.book(), rows, fmt)
+            preview.save(0)
+            self.assertEqual(p.attach(folder, None).state.items[0].group, 'QA')
+            fmt, rows = vi.parse_sources(b'name,host,user,port,group\nY,y,u,,QA')
+            preview = vi.Preview(session.book(), rows, fmt)
+            p.attach(folder, None).change(view='palette')
+            before = (folder / p.FILENAME).read_bytes()
+            with self.assertRaises(ValueError):
+                preview.save(0)
+            self.assertEqual((folder / p.FILENAME).read_bytes(), before)
+            folder.rename(folder.with_name('removed'))
+            with self.assertRaises((ValueError, OSError)):
+                preview.save(0)
+            self.assertFalse(folder.exists())
+
+    def test_putty_registry_only_sessions_and_no_secret_projection(self):
+        import vp_import as vi
+        prefix = 'HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\'
+        fields = ('"Protocol"="ssh"\n"UserName"="qa"\n"HostName"="host"\n'
+                  '"PortNumber"=dword:000008ae\n"ProxyMethod"=dword:00000000\n'
+                  '"RemoteCommand"="HIDDEN"\n"ProxyPassword"="HIDDEN"\n')
+        body = (f'[{prefix}Default%20Settings]\n{fields}[{prefix}%D0%AF%20%2B]\n{fields}'
+                f'[{prefix}manual]\n{fields.replace("host", "key")}'
+                '"PublicKeyFile"="C:\\\\HIDDEN"\n[HKEY_CURRENT_USER\\Other]\n"Key"="HIDDEN"\n')
+        for blob in (('REGEDIT4\n' + body).encode(), b'\xff\xfe' +
+                     ('Windows Registry Editor Version 5.00\n\n' + body).replace('\n', '\r\n').encode('utf-16-le')):
+            fmt, rows = vi.parse_sources(blob)
+            self.assertEqual(fmt, 'PuTTY')
+            self.assertEqual([(r.name, r.status) for r in rows], [('Я +', 'new'), ('manual', 'key')])
+            self.assertNotIn('HIDDEN', repr(rows))
+            preview = vi.Preview(self.book(), rows, fmt)
+            preview.toggle_bulk()
+            preview.toggle_bulk()
+            self.assertEqual(preview.selected, {0})
+            preview.toggle(1)
+            saved = preview.save(0)
+            self.assertEqual([p.label for p in saved], ['qa@host:2222', 'qa@key:2222'])
+            self.assertTrue(all(p.group == 'PuTTY' and not p.key and not p.retry for p in saved))
+            self.assertNotIn(b'HIDDEN', preview.book.path.read_bytes())
+
+    def test_putty_refuses_ambiguous_and_non_direct(self):
+        import vp_import as vi
+        head = 'REGEDIT4\n[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\one]\n'
+        fields = ['"Protocol"="ssh"', '"UserName"="ops"', '"HostName"="one"', '"PortNumber"=dword:00000016']
+        for extra in ('"ProxyMethod"=dword:00000005', '"ProxyType"=dword:00000001',
+                      '"ProxyHost"="HIDDEN"', '"ProxyTelnetCommand"="HIDDEN"'):
+            rows = vi.parse_sources((head + '\n'.join(fields + [extra])).encode())[1]
+            self.assertEqual(rows[0].status, 'skip')
+            self.assertNotIn('HIDDEN', repr(rows))
+        for i, bad in enumerate(('"Protocol"="telnet"', '"UserName"=""', '"HostName"="ops@one"',
+                                 '"PortNumber"=dword:00010000')):
+            for replacement in (bad, ''):
+                lines = fields.copy()
+                lines[i] = replacement
+                self.assertEqual(vi.parse_sources((head + '\n'.join(lines)).encode())[1][0].status, 'skip')
+        for bad in (head + 'Host x\nUser qa', head + '[broken', head + '"ProxyMethod" = bad\nHost x'):
+            with self.assertRaises(ValueError):
+                vi.parse_sources(bad.encode())
+
+    def test_moba_bookmarks_explicit_login_and_route_veto(self):
+        from vp_import import parse_sources
+        data = '[Bookmarks]\nSubRep=Web\nDemo=#109#0%web.example%22%ops%%-1%-1%%%%%0%0%0%%1080%%0%0%1#Font#0\n'
+        short = parse_sources(data.encode())[1][0]
+        assert short.endpoint is not None
+        self.assertEqual((short.status, short.group, short.endpoint.label), ('new', 'Web', 'ops@web.example'))
+        import vp_import as vi
+        header = '[Bookmarks]\nSubRep=\nImgNum=42\n[Bookmarks_1]\nSubRep=QA\\DB\nImgNum=41\n'
+        fields = '0%host%22%user%%-1%-1%%%%%0%0%0%%%-1%0%0%0%%1080%%0%0%1'.split('%')
+
+        def parse(values, suffix=''):
+            record = header + 'Имя=#42#' + '%'.join(values) + suffix + '#Font#0\n'
+            fmt, rows = vi.parse_sources(record.encode())
+            self.assertEqual(fmt, 'MobaXterm')
+            self.assertNotIn('HIDDEN', repr(rows))
+            return rows[0]
+
+        for suffix in ('', ' ', '; logout'):
+            row = parse(fields, suffix)
+            self.assertEqual((row.name, row.endpoint.label, row.group, row.status),
+                             ('Имя', 'user@host', 'QA\\DB', 'new'))
+        for i, value, status in ((0, '4', 'skip'), (3, '<default>', 'skip'), (3, '[HIDDEN]', 'skip'),
+                                 (7, 'HIDDEN', 'new'), (9, '22', 'new'), (9, '222', 'skip'),
+                                 (12, '1', 'skip'), (14, 'HIDDEN', 'key'), (19, '1', 'skip'),
+                                 (27, '2', 'skip'), (27, '1', 'new')):
+            changed = fields + [''] * 11
+            changed[i] = value
+            self.assertEqual(parse(changed).status, status, i)
+        for i in (8, 10, 15, 20, 22, 26, 35, 36):
+            changed = fields + [''] * 11
+            changed[i] = 'HIDDEN'
+            self.assertEqual(parse(changed).status, 'skip', i)
+        for invalid in ('[Passwords]\n', 'a=#1#0%host%22%user#Font#0', 'Host HIDDEN\nUser qa',
+                        'SubRep=other', 'a=#x#0%host#Font#0'):
+            with self.assertRaises(ValueError):
+                vi.parse_sources((header + invalid).encode())
+
+    def test_tabby_routed_by_top_level_and_read_one_file(self):
+        import vp_import as vi
+        from unittest.mock import patch
+        data = ('version: 8\nprofiles:\n  - type: ssh\n    name: Tab\n    group: east\n'
+                '    options:\n      host: tab.example\n      user: ops\n      password: HIDDEN\n'
+                'groups:\n  - id: east\n    name: Восток\n')
+        path = self.book().legacy.with_name('looks-like.csv')
+        path.parent.mkdir()
+        path.write_bytes(b'\xef\xbb\xbf' + data.replace('\n', '\r\n').encode())
+        with patch('subprocess.Popen', side_effect=AssertionError), patch('os.system', side_effect=AssertionError):
+            fmt, rows = vi.read_sources(path)
+        self.assertEqual(fmt, 'Tabby')
+        self.assertEqual((rows[0].group, rows[0].endpoint.label), ('Восток', 'ops@tab.example'))
+        self.assertNotIn('HIDDEN', repr(rows))
+        for extra, expected in (('jumpHost: gateway', 'skip'), ('auth: publicKey', 'key'),
+                                ('port: 65536', 'skip')):
+            row = vi.parse_sources(data.replace('password: HIDDEN', extra).encode())[1][0]
+            self.assertEqual(row.status, expected)
+        for invalid in (b'encrypted: true\nconfig: HIDDEN', b'Host a\nUser qa\nprofiles: []',
+                        b'profiles:\n  bad: HIDDEN\nHost a\nUser qa'):
+            with self.assertRaises(ValueError) as exc:
+                vi.parse_sources(invalid)
+            self.assertNotIn('HIDDEN', str(exc.exception))
+
+    def test_runtime_import_entry(self):
+        from pathlib import Path
+        import ast
+
+        folder = Path(__file__).parent
+        tree = ast.parse((folder / 'vp_import_ui.py').read_text('utf-8'))
+        attrs = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+        self.assertTrue({'destination', 'group_labels', 'format_name'} <= attrs)
+        self.assertTrue(any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                            and n.func.id == 'read_sources' for n in ast.walk(tree)))
+
+    def test_putty_malformed_and_duplicate_fields_abort_the_entire_file(self):
+        import vp_import as vi
+        prefix = 'REGEDIT4\n[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\one]\n'
+        data = (prefix + '"Protocol"="ssh"\n"UserName"="ops"\n"HostName"="one"\n'
+                '"PortNumber"=dword:00000016\n')
+        for extra in ('"ProxyMethod"="HIDDEN"', '"hostname"="other"', '"PublicKeyFile"=dword:00000001',
+                      '"ProxyHost"="HIDDEN"\n"ProxyHost"=""', '[-HKEY_CURRENT_USER\\Other]'):
+            with self.subTest(extra=extra):
+                with self.assertRaises(ValueError) as exc:
+                    vi.parse_sources((data + extra).encode())
+                self.assertNotIn('HIDDEN', str(exc.exception))
+        for extra, expected in (('"DetachedCertificate"="HIDDEN"', 'key'),
+                                ('"ProxyMethod"=dword:00000000\n"ProxyHost"="HIDDEN"\n'
+                                 '"ProxyTelnetCommand"="HIDDEN"', 'new')):
+            row = vi.parse_sources((data + extra).encode())[1][0]
+            self.assertEqual(row.status, expected)
+            self.assertNotIn('HIDDEN', repr(row))
+
+    def test_empty_exports_and_ambiguous_line_breaks(self):
+        import vp_import as vi
+        for data in ('name,host,user,port,group\n', 'REGEDIT4\n', '[Bookmarks]\nSubRep=\n',
+                     'name,host,user,port,group\na,h,u,,x\r', 'Host x\nUser qa\n#\x85HIDDEN'):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                vi.parse_sources(data.encode())
+        fmt, rows = vi.parse_sources(b'name,host,user,port,group\n \nname,host,user,,g\n')
+        self.assertEqual((fmt, rows[0].group), ('CSV', 'g'))
+
+    def test_csv_name_cannot_change_format_or_trigger_tabby(self):
+        import vp_import as vi
+        from unittest.mock import patch
+        data = b'name,host,user,port,group\nprofiles:,node,qa,,Team\nencrypted: false,box,qa,,Team'
+        with patch.dict('sys.modules', {'vp_tabby': None}):
+            fmt, rows = vi.parse_sources(data)
+        self.assertEqual(fmt, 'CSV')
+        self.assertEqual([r.name for r in rows], ['profiles:', 'encrypted: false'])
+
     def test_selectors_and_first_values(self):
         self.assertIsNotNone(find_spec('vp_import'), 'missing offline import model')
         from vp_import import parse_config
@@ -51,6 +287,29 @@ class ImportTests(unittest.TestCase):
                 os.mkfifo(link)
                 with self.assertRaises(ValueError):
                     vi.read_config(link)
+
+    def test_import_refuses_parent_links_and_nonlocal_mounts(self):
+        import os
+        import vp_import as vi
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        if os.name != 'posix':
+            self.skipTest('Linux mount and dir_fd policy')
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            real = base / 'real'
+            real.mkdir()
+            target = real / 'export.csv'
+            target.write_bytes(b'name,host,user,port,group\nA,a.example,u,,QA\n')
+            self.assertEqual(vi.read_sources(target)[0], 'CSV')
+            link = base / 'link'
+            link.symlink_to(real, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                vi.read_sources(link / target.name)
+            with patch('vp_export.local_mount', side_effect=ValueError('not local')):
+                with self.assertRaises(ValueError):
+                    vi.read_sources(target)
 
     def test_fail_closed_even_in_unmatched_block(self):
         from vp_import import parse_config
@@ -215,8 +474,11 @@ class ImportTests(unittest.TestCase):
                             read_config(path)
                     else:
                         self.assertNotIn('hidden', repr(read_config(path)))
-                    op.assert_called_once()
-                    self.assertEqual(op.call_args.args[0], path)
+                    # The only additional reads allowed are kernel mount metadata.
+                    import re
+                    inputs = [call.args[0] for call in op.call_args_list if not re.fullmatch(
+                        r'/proc/self/(mountinfo|fdinfo/[0-9]+)', str(call.args[0]))]
+                    self.assertEqual(inputs, [path])
 
     def test_numeric_ipv6_literal_and_routed_defaults(self):
         from vp_import import parse_config

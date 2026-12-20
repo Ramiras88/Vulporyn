@@ -29,6 +29,10 @@ def exercise(exe, folder, legacy):
     env['PROMPT'] = 'P' * 56 + '$G' if '--long-prompt' in sys.argv[2:] else 'VP$G'
     for key in ('APPDATA', 'LOCALAPPDATA', 'VULPORYN_TEST_DIR', 'HOME', 'USERPROFILE', 'TMP', 'TEMP', 'TMPDIR'):
         env[key] = folder
+    # Repeat with --no-program-files: CMD must not depend on PowerShell 7 discovery.
+    if '--no-program-files' in sys.argv[2:]:
+        for name in ('PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432'):
+            env.pop(name, None)
     p = subprocess.Popen([str(exe), '--cmd'], env=env, cwd=folder, creationflags=subprocess.CREATE_NO_WINDOW)
     app = psutil.Process(p.pid)
     children = []

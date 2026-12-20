@@ -4,6 +4,8 @@
 import os
 import sys
 import tempfile
+import time
+
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -11,12 +13,14 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 from vp_core import (  # noqa: E402
     EDITOR_LAYOUTS,
+    Endpoint,
     LOG_MODES,
     PROFILE_COLORS,
     VERSION,
     ReconnectPolicy,
     Shortcuts,
     SSHBook,
+    SSHProfile,
     Workspace,
     action,
     editor_layout,
@@ -28,12 +32,48 @@ from vp_core import (  # noqa: E402
     ssh_interrupted,
 )
 
-if __name__ == "__main__":
+
+def askpass_path():
+    if sys.flags.no_site and (HERE / "bootstrap.py").is_file():
+        return HERE.parents[2] / "AppRun"
+    return HERE / "vulporyn"
+
+
+# A locked terminal must never be briefly writable for authentication. OpenSSH
+# invokes this separate, one-question process with stdout connected to its pipe.
+login_target = os.environ.pop("VULPORYN_PROD_LOGIN", "") if __name__ == "__main__" else ""
+if login_target:
+    import stat
+
+    try:
+        if (not stat.S_ISFIFO(os.fstat(1).st_mode) or os.getppid() <= 1
+                or not os.path.samefile(f"/proc/{os.getppid()}/exe", "/usr/bin/ssh")):
+            sys.exit(1)
+    except OSError:
+        sys.exit(1)
+    if len(sys.argv) == 2:
+        prompt = sys.argv[1]
+        if sys.flags.no_site and (HERE / "bootstrap.py").is_file():
+            # AppImage preloads GI only with no arguments. Re-enter its launcher
+            # with the question (never the response), keeping the same PID/pipe.
+            os.environ["VULPORYN_PROD_LOGIN"] = login_target
+            os.environ["VULPORYN_PROD_QUESTION"] = prompt
+            os.execv(askpass_path(), [str(askpass_path())])
+    elif len(sys.argv) == 1 and "VULPORYN_PROD_QUESTION" in os.environ:
+        prompt = os.environ.pop("VULPORYN_PROD_QUESTION")
+    else:
+        sys.exit(1)
+
+elif __name__ == "__main__":
     if sys.argv[1:] == ["--version"]:
         print("Vulporyn Desktop", VERSION)
         sys.exit(0)
-    if sys.argv[1:] not in ([], ["--check"]):
-        sys.exit("Usage: vulporyn [--version | --check]")
+    if sys.argv[1:] not in ([], ["--check"], ["--portable-open"]):
+        sys.exit("Usage: vulporyn [--version | --check | --portable-open]")
+    # AppImage bootstrap preloads GI only on ordinary launch. Consume its
+    # child-only, non-secret switch here, before GTK or any terminal starts.
+    if os.environ.pop('VULPORYN_OPEN_PORTABLE', '') == '1' and not sys.argv[1:]:
+        sys.argv.append('--portable-open')
     sys.argv[0] = "vulporyn"
 
 try:
@@ -63,18 +103,57 @@ except (ImportError, ValueError) as err:
         + str(err)
         + "\nВ Mint/Debian нужны python3-gi, gir1.2-gtk-3.0 и gir1.2-vte-2.91. Ничего не установлено."
     )
-from vp_files import (  # noqa: E402
-    CompactFiles,
-    FilePanel,
-    Transfers,
-    attach_drop,
-    attach_tab_hover,
-    blocked,
-    choose_upload,
-    notice,
-    paste_files,
-    quick_files,
-)
+
+
+def prod_prompt(target, question, mode):
+    """Only the isolated askpass child handles this answer, never a VTE or a book."""
+    from vp_gtk import Pango
+
+    init_style()
+    dialog = Gtk.Dialog(title="Vulporyn · Вход SSH · PROD")
+    dialog.set_border_width(12)
+    body = dialog.get_content_area()
+    body.set_spacing(10)
+    pack(body, Gtk.Label(label=target, xalign=0, wrap=True, max_width_chars=54))
+    pack(body, Gtk.Label(label=question, xalign=0, wrap=True, max_width_chars=54,
+                         wrap_mode=Pango.WrapMode.WORD_CHAR))
+    confirm = mode == "confirm" or "Are you sure you want to continue connecting (yes/no" in question
+    entry = None
+    if not confirm and mode != "none":
+        entry = Gtk.Entry(visibility=False, activates_default=True, max_length=1024)
+        pack(body, entry)
+    dialog.add_buttons("Отмена", Gtk.ResponseType.CANCEL,
+                       "Да" if confirm else "ОК", Gtk.ResponseType.OK)
+    dialog.set_default_response(Gtk.ResponseType.OK if entry else Gtk.ResponseType.CANCEL)
+    owner = os.getppid()
+
+    def alive():
+        if os.getppid() != owner:
+            dialog.response(Gtk.ResponseType.CANCEL)
+        return True
+
+    watch = GLib.timeout_add(500, alive)
+    try:
+        dialog.show_all()
+        if entry:
+            entry.grab_focus()
+        if dialog.run() != Gtk.ResponseType.OK or os.getppid() != owner:
+            return 1
+        if mode != "none":
+            answer = entry.get_text() if entry else "yes"
+            if "\r" in answer or "\n" in answer:
+                return 1
+            os.write(1, answer.encode("utf-8") + b"\n")
+        return 0
+    finally:
+        GLib.source_remove(watch)
+        dialog.destroy()
+
+
+if login_target:
+    sys.exit(prod_prompt(login_target, prompt, os.environ.get("SSH_ASKPASS_PROMPT", "")))
+
+from vp_drop import attach_drop, attach_tab_hover, blocked, notice  # noqa: E402
 
 
 def shell():
@@ -108,15 +187,18 @@ from vp_manual import CommandEvents, ManualTarget, inspect_foreground, shell_arg
 
 
 class Pane:
+    metrics = None
     event_fd = event_watch = ssh_check = None
     suggest = None
     retry_card = retry_source = master_watch = None
     automatic = established = False
     retry_epoch = None
     loss_watch = None
+    catalog_saved = False
 
     def __init__(self, app, endpoint=None, start=None, program=None):
-        self.app, self.endpoint = app, endpoint
+        self.app = app
+        self.endpoint = endpoint.for_session() if isinstance(endpoint, SSHProfile) else endpoint
         self.program = program or shell()
         self.start = start or os.getcwd()
         self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -125,11 +207,12 @@ class Pane:
         from vp_logs import draw_logs
 
         self.term = terminal()
+        self.content = pack(self.box, Gtk.Box(orientation=Gtk.Orientation.VERTICAL), True)
         if getattr(endpoint, "retry", None):
-            self.retry_layer = pack(self.box, Gtk.Overlay(), True)
+            self.retry_layer = pack(self.content, Gtk.Overlay(), True)
             self.retry_layer.add(self.term)
         else:
-            pack(self.box, self.term, True)
+            pack(self.content, self.term, True)
         self.term.connect_after("draw", draw_logs, app)
         self.term.connect("selection-changed", lambda term: term.queue_draw())
         self.pid = None
@@ -164,6 +247,25 @@ class Pane:
             return False
         from vp_gtk import Gio
 
+        if isinstance(self.endpoint, SSHProfile):
+            # Recheck on clone/reconnect too. Never silently lose a guard added
+            # while the manager or the previous connection was open.
+            try:
+                book = self.app.catalog_book()
+                target = self.endpoint.for_session()
+                saved = next((p for p in book.items if p.endpoint.identity == target.endpoint.identity), None)
+                if saved and ((saved.name, saved.auth, saved.key) != (target.name, target.auth, target.key)
+                              or (target.guard and not saved.guard)):
+                    raise ValueError
+                if self.automatic and (not saved or saved.for_session() != target):
+                    raise ValueError
+                self.catalog_saved = saved is not None
+                self.endpoint = saved.for_session() if saved else target
+            except (OSError, ValueError):
+                alert(self.app.window, "Проверьте изменившийся профиль SSH и откройте его заново.")
+                return self.app.drop(self)
+        if not self.app.guard_start(self):
+            return self.app.drop(self)
         if self.mux:
             from vp_sessions import channel, identity
 
@@ -179,7 +281,11 @@ class Pane:
                 return self.app.drop(self)
         elif self.endpoint:
             self.socket = os.path.join(self.app.runtime(), os.urandom(8).hex())
-            if self.automatic:
+            if self.app.portable:
+                from vp_portable import ssh_commands
+
+                args, self.remote = ssh_commands(self.endpoint, self.socket)
+            elif self.automatic:
                 self.term.set_input_enabled(False)
                 args, self.remote = self.endpoint.commands(self.socket, batch=True)
             else:
@@ -224,8 +330,15 @@ class Pane:
             "TERM_PROGRAM_VERSION=" + VERSION,
             "PWD=" + self.start,
         ]
+        if self.endpoint and self.app.portable:
+            settings.append("SSH_AUTH_SOCK=")
         if self.automatic:
             settings += ["SSH_ASKPASS_REQUIRE=never", "SSH_ASKPASS=", "SSH_AUTH_SOCK="]
+        elif self.endpoint and not self.mux and self.app.ws.owner(self).locked:
+            settings += ["SSH_ASKPASS_REQUIRE=force", "SSH_ASKPASS=" + str(askpass_path()),
+                         "VULPORYN_PROD_LOGIN=" + self.endpoint.label]
+        elif self.endpoint and self.app.portable:
+            settings += ["SSH_ASKPASS_REQUIRE=never", "SSH_ASKPASS="]
         # The GI annotations for GSpawnChildSetupFunc differ between releases.
         prefix = (Vte.PtyFlags.DEFAULT, self.start, args, settings, GLib.SpawnFlags.DEFAULT, None)
         suffix = (-1, self.cancellable, self.started, None)
@@ -250,22 +363,31 @@ class Pane:
             self.app.drop(self)
             return
         self.pid = pid
-        if not (self.mux or self.tmux) and getattr(self.endpoint, "retry", None):
-            from vp_retry import allowed
-
-            if self.automatic or allowed(self.endpoint, profile_file()):
-                self.master_watch = GLib.timeout_add(125, self.observe_master)
+        page = self.app.ws.owner(self)
+        if page and page.locked:
+            self.term.set_input_enabled(False)
+        if not (self.mux or self.tmux) and isinstance(self.endpoint, SSHProfile):
+            self.master_watch = GLib.timeout_add(125, self.observe_master)
 
     def observe_master(self):
         # A PID, PTY output and elapsed time are not proof of authentication.
         # Only OpenSSH creates this random private per-pane socket after login.
-        if self.live and self.pid and not self.ended and not self.app.closed:
+        page = self.app.ws.owner(self)
+        if (page and self.live and self.pid and self.socket and not self.ended and not self.app.closed
+                and not (self.mux or self.tmux or self.established)):
             if not self.ready():
                 return True
             self.established = True
-            page = self.app.ws.owner(self)
-            if self.automatic and page and not page.locked:
+            if self.automatic and not page.locked:
                 self.term.set_input_enabled(True)
+            if self.catalog_saved:
+                try:
+                    book = self.app.catalog_book()
+                    before = book.snapshot
+                    if book.record_login(self.endpoint, int(time.time())) and self.app.manager:
+                        self.app.manager.login_recorded(book, before)
+                except (OSError, ValueError):
+                    notice(self.app, "Не удалось сохранить время входа. Проверьте хранилище профилей.")
         self.master_watch = None
         return False
 
@@ -364,6 +486,91 @@ class Pane:
             return False, None
         return inspect_foreground(self.pid, pty.get_fd(), self.control_dir)
 
+    @staticmethod
+    def monitor_interactive(fd):
+        # A ControlMaster can outlive its primary shell while our mux channel
+        # is open. OpenSSH restores local TTY modes on primary channel close,
+        # before the process exits or the control socket disappears. Only veto
+        # a stale route here; foreground PID and socket pins are still required.
+        if sys.platform != 'linux':
+            return False
+        import termios
+        try:
+            flags = termios.tcgetattr(fd)[3]
+            return not flags & (termios.ICANON | termios.ECHO | termios.ISIG)
+        except (termios.error, OSError, ValueError):
+            return False
+
+    def monitor_route(self):
+        """Pin the foreground owner, not a profile, file cache or terminal text."""
+        from vp_sessions import identity
+
+        ws = self.app.ws
+        page = ws.owner(self)
+        if (self.app.closed or not page or page.locked or not self.live or self.ended
+                or not self.pid or not self.term.get_input_enabled()):
+            return None
+        try:
+            key, endpoint = self.foreground()
+            if not key or not endpoint:
+                return None
+            pin = identity(key)
+            fd = self.term.get_pty().get_fd()
+            group = os.tcgetpgrp(fd)
+            if group <= 0 or (self.endpoint and group != self.pid) or not self.monitor_interactive(fd):
+                return None
+            if any(p.foreground()[0] == key for other in ws.pages if other.locked for p in other.panes):
+                return None
+            master = group
+            if self.mux:
+                if self.mux != (key, pin):
+                    return None
+                owner = next((p for other in ws.pages for p in other.panes
+                              if not p.mux and p.live and not p.ended and p.foreground()[0] == key), None)
+                source = owner.monitor_route() if owner else None
+                if not source or source[:2] != self.mux:
+                    return None
+                master = source[2]
+            if self.foreground() == (key, endpoint) and os.tcgetpgrp(fd) == group:
+                return key, pin, master, self.pid, fd, endpoint
+        except (OSError, ValueError, AttributeError):
+            pass
+        return None
+
+    def history_eligible(self):
+        # A manual invocation can load arbitrary configuration (including
+        # HostName/User and host-key policy). Don't guess from an alias or
+        # borrow another pane's master. Managed SSH pins -F none and checks keys.
+        target = self.endpoint.endpoint if isinstance(self.endpoint, SSHProfile) else self.endpoint
+        return (type(target) is Endpoint and bool(target.user) and not self.mux and not self.tmux
+                and self.app.ws.focus is self and self.term.get_mapped())
+
+    def open_history(self, route, *, inline=False):
+        app = self.app
+        if (app.history or app.manager or app.editor or app.spaces or app.sessions or app.commands
+                or app.search or app.portable_panel or app.file_editor or app.diff or app.quick
+                or not route or not self.history_eligible() or self.monitor_route() != route):
+            return
+        if inline:
+            from vp_suggest import allowed
+            if not allowed(self) or app.compact or self.panel:
+                return
+            from vp_history_ui import InlineDraft
+            app.history = InlineDraft(self, route)
+        else:
+            from vp_history_ui import BashHistory
+            app.history = BashHistory(self, route)
+
+    def toggle_monitor(self, route, current):
+        if self.metrics is not current or self.app.ws.focus is not self:
+            return
+        if current:
+            current.close()
+        elif route and self.monitor_route() == route:
+            from vp_monitor_ui import Monitor
+
+            self.metrics = Monitor(self, route)
+
     def master_event(self, monitor, item, other, event):
         # Observe only the private per-pane socket directory. Never parse prompts,
         # commands, history or ~/.ssh/config to identify a reconnect destination.
@@ -388,6 +595,8 @@ class Pane:
         if len(name) != 24:
             return
         if not (self.control_dir / name).is_socket():
+            if self.metrics and self.metrics.route[0] == item.get_path():
+                self.metrics.close()
             if self.candidate and self.candidate[0] == name:
                 GLib.timeout_add(1800, self.forget_master, name)
             return
@@ -477,7 +686,8 @@ class Pane:
                 self.app.clip = None
             if getattr(self.app, "drag", None) and self.app.drag[0] is self:
                 self.app.drag = None
-            self.app.transfers.stop_for(self)
+            if self.app._transfers is not None:
+                self.app._transfers.stop_for(self)
             self.socket = key
             self.manual = endpoint
             self.remote = endpoint.commands(key)[1] if endpoint else None
@@ -541,7 +751,7 @@ class Pane:
         )
         if term.get_input_enabled():
             if self.suggest:
-                if self.suggest.hit(event) is not None:
+                if isinstance(self.suggest.hit(event), int):
                     if delta:
                         self.suggest.move(-1 if delta < 0 else 1)
                     return True
@@ -562,8 +772,11 @@ class Pane:
             index = self.suggest.hit(event)
             if (index is not None and event.button == 1 and event.type == Gdk.EventType.BUTTON_PRESS
                     and not event.state & (CTRL | ALT | SHIFT)):
-                self.suggest.index = index
-                self.suggest.accept()
+                if index == 'list':
+                    self.suggest.expand()
+                else:
+                    self.suggest.index = index
+                    self.suggest.accept()
                 return True
             if event.button == 2:
                 self.suggest.reset()
@@ -732,6 +945,7 @@ class Pane:
         if saved:
             self.pending_files = None
         hint = saved or self.terminal_directory()
+        from vp_files import FilePanel
         self.panel = FilePanel(self)
         self.box.pack_start(self.panel.box, False, True, 0)
         self.box.reorder_child(self.panel.box, 0)
@@ -741,6 +955,10 @@ class Pane:
     def exited(self, term, status):
         if self.live and not self.ended:
             self.ended = True
+            if self.app.history and self.app.history.origin is self:
+                self.app.history.close(False)
+            if self.metrics:
+                self.metrics.close()
             watch, self.loss_watch = self.loss_watch, None
             lost = watch is not None and watch.finish(self.pid)
             self.pid = None
@@ -748,6 +966,8 @@ class Pane:
             self.retry_epoch = None
             if lost and status == (255 << 8) and self.retry_safe():
                 self.retry_epoch = self.app.ws.lock_epoch
+            if self.app.diff and self.app.diff.uses(self):
+                self.app.diff.close(False)
             self.stop_events()
             GLib.idle_add(self.finish_exit, status)
 
@@ -764,7 +984,7 @@ class Pane:
         return (not (self.pid or self.cancellable or self.mux or self.tmux or self.manual)
                 and not app.closed and page and page is app.ws.page and not page.locked
                 and self.term.get_mapped() and app.window.is_active()
-                and not (app.jobs or app.transfers.paused or app.file_editor or app.editor
+                and not (app.jobs or app.transfers.paused or app.file_editor or app.editor or app.diff
                          or app.manager or app.sessions or app.session_workers or app.search
                          or app.commands or app.spaces or app.compact or app.quick or app.drag)
                 and not Gtk.grab_get_current() and app.reconnect_policy.enabled())
@@ -772,7 +992,7 @@ class Pane:
     def retry_valid(self):
         from vp_retry import allowed
 
-        return (self.retry_epoch == self.app.ws.lock_epoch and self.retry_safe()
+        return (self.retry_epoch == self.app.ws.lock_epoch and self.retry_safe() and not self.app.portable
                 and allowed(self.endpoint, profile_file()) and os.access("/usr/bin/ssh", os.X_OK)
                 and os.path.isdir(self.start) and os.access(self.start, os.X_OK))
 
@@ -877,6 +1097,10 @@ class Pane:
 
     def dispose(self):
         self.live = False
+        if self.app.history and self.app.history.origin is self:
+            self.app.history.close(False)
+        if self.metrics:
+            self.metrics.close()
         if self.loss_watch is not None:
             self.loss_watch.close()
             self.loss_watch = None
@@ -911,36 +1135,51 @@ def load_icon():
 
 
 class Desktop:
+    history = None
+    history_enter = None
+    portable = None
+    portable_panel = None
     suggestions = False
+    diff = None
     session_workers = 0
     commands = None
     toast = visible_page = None
 
-    def __init__(self):
+    def __init__(self, portable=None):
         init_style()
-        from vp_suggest import enabled
+        from vp_suggest import Options, enabled
 
-        self.suggest_path = profile_file().with_name("suggestions")
-        self.suggestions = enabled(self.suggest_path)
-        self.log_mode = log_mode(profile_file())
+        self.tmp = None
+        self.portable = portable
+        # Non-exportable boolean preferences live only for this process. No
+        # XDG overrides: the user's interactive shells keep their own environment.
+        self.flags_path = Path(self.runtime()) / 'flags' / 'hosts' if portable else profile_file()
+        self.suggest_path = self.flags_path.with_name("suggestions")
+        self.suggestions = False if portable else enabled(self.suggest_path)
+        self.hints = Options.load(None if portable else self.suggest_path)
+        self.log_mode = portable.state.log if portable else log_mode(self.flags_path)
         self.ws = Workspace()
         self.spaces = self.sessions = self.search = None
         self.file_editor = None
         self.editor = None
-        self.key_path = profile_file().with_name("shortcuts.v1")
-        try:
-            self.keys = Shortcuts(self.key_path)
-        except (ValueError, OSError):
-            self.keys = Shortcuts(None)
-        self.reconnect_policy = ReconnectPolicy(profile_file())
-        self.window = style(Gtk.Window(title="Vulporyn"), "vulp")
+        self.key_path = None if portable else self.flags_path.with_name("shortcuts.v1")
+        if portable:
+            self.keys = portable.keys()
+        else:
+            try:
+                self.keys = Shortcuts(self.key_path)
+            except (ValueError, OSError):
+                self.keys = Shortcuts(None)
+        self.reconnect_policy = ReconnectPolicy(self.flags_path)
+        title = 'Vulporyn · Переносная папка' if portable else 'Vulporyn'
+        self.window = style(Gtk.Window(title=title), "vulp")
         self.window.set_default_size(1024, 620)
         self.window.set_size_request(480, 300)
         icon = load_icon()
         self.window.set_icon(icon)
         self.logo = icon.scale_simple(26, 26, GdkPixbuf.InterpType.HYPER)
         self.quick = self.note = None
-        self.tmp = self.popup = self.clip = self.manager = None
+        self.popup = self.clip = self.manager = None
         self.drag = None
         self.closed = False
         self.capacity = 5
@@ -958,6 +1197,9 @@ class Desktop:
         self.plus = pack(self.bar, button("+", lambda: self.new(), width=30))
         self.update_hints()
         self.chevron = pack(self.bar, button("⌄", self.menu, "Сеансы и файлы", 26))
+        if portable:
+            style(self.chevron, 'portable-active')
+            self.chevron.set_tooltip_text('Переносная папка · ' + str(portable.folder))
         grip = pack(self.bar, Gtk.EventBox(), True)
         grip.set_visible_window(False)
         grip.connect("button-press-event", self.drag_window)
@@ -971,9 +1213,13 @@ class Desktop:
         self.stack.set_homogeneous(False)
         self.compact = None
         self.workspace = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
-        self.workspace.pack2(self.stack, True, True)
+        self.lower = Gtk.Paned(orientation=Gtk.Orientation.VERTICAL)
+        self.lower.pack1(self.stack, True, True)
+        self.workspace.pack2(self.lower, True, True)
         self.overlay.add(self.workspace)
-        self.transfers = Transfers(self)
+        # Locks and workspace restoration can inspect or queue jobs before the UI exists.
+        self.jobs = []
+        self._transfers = None
         self.window.connect("key-press-event", self.key)
         self.window.connect("delete-event", self.close_window)
         self.window.connect("destroy", self.destroyed)
@@ -982,8 +1228,11 @@ class Desktop:
         self.activate()
 
     @property
-    def jobs(self):
-        return self.transfers.pending
+    def transfers(self):
+        if self._transfers is None:
+            from vp_files import Transfers
+            self._transfers = Transfers(self)
+        return self._transfers
 
     def runtime(self):
         if self.tmp is None:
@@ -1061,7 +1310,28 @@ class Desktop:
             self.capacity = capacity
             GLib.idle_add(self.draw_tabs)
 
-    def set_locked(self, page, locked):
+    def catalog_book(self):
+        return self.portable.book() if self.portable else SSHBook(profile_file())
+
+    def guard_start(self, pane):
+        page = self.ws.owner(pane)
+        if self.closed or not page:
+            return False
+        # A restored split is scheduled together. Arm it before either child,
+        # including a local first pane and an SSH pane still waiting for its PID.
+        guard = any(isinstance(p.endpoint, SSHProfile) and p.endpoint.guard
+                    and (p is pane or (not p.pid and not p.ended)) for p in page.panes)
+        if guard and not page.locked:
+            if any(p is not pane and p.pid and p.endpoint and not p.ready() for p in page.panes):
+                notice(self, "Дождитесь входа в соседней области")
+                return False
+            self.set_locked(page, True, starting=True)
+            return page.locked
+        if page.locked:
+            pane.term.set_input_enabled(False)
+        return True
+
+    def set_locked(self, page, locked, *, starting=False):
         if self.closed or page not in self.ws.pages or page.locked == locked:
             return
         # A local job may have no pane; never arm the lock while a worker
@@ -1072,11 +1342,20 @@ class Desktop:
         if locked and (self.sessions or self.session_workers):
             notice(self, "Дождитесь ответа и закройте список сессий")
             return
-        if locked and any(not p.pid and not p.ended for p in page.panes):
+        if locked and not starting and any(not p.pid and not p.ended for p in page.panes):
             notice(self, "Дождитесь открытия сеанса")
             return
         page.locked = locked
         self.ws.lock_epoch += 1
+        if self.history:
+            self.history.close()
+        if self.diff:
+            self.diff.close(False)
+        if locked:
+            for other in self.ws.pages:
+                for p in other.panes:
+                    if p.metrics and not p.monitor_route():
+                        p.metrics.close()
         for pane in page.panes:
             pane.cancel_countdown()
             pane.term.set_input_enabled(not locked and not pane.ended
@@ -1175,7 +1454,10 @@ class Desktop:
     @staticmethod
     def tab_title(page):
         p = page.current
-        return page.title or (p.manual.label if p.manual else p.title)
+        title = page.title or (p.manual.label if p.manual else p.title)
+        prod = any(isinstance(item.endpoint, SSHProfile) and item.endpoint.environment == "prod"
+                   for item in page.panes)
+        return "PROD · " + title if prod else title
 
     def tab_menu(self):
         root = Gtk.MenuItem.new_with_label("Все вкладки")
@@ -1259,14 +1541,20 @@ class Desktop:
 
     def select(self, pane):
         if not self.closed and self.ws.page and pane in self.ws.page.panes:
+            if self.history and self.history.origin is not pane:
+                self.history.close(False)
             self.ws.page.current = pane
             self.restyle()
 
     def activate(self):
         page = self.ws.page
+        if self.history and self.history.origin is not self.ws.focus:
+            self.history.close(False)
         if page is None or self.closed:
             return
         if self.visible_page is not page:
+            if self.diff:
+                self.diff.close(False)
             # A queued completion that predates leaving the tab was already seen.
             if self.visible_page:
                 self.visible_page.inactive_since = GLib.get_real_time()
@@ -1285,7 +1573,7 @@ class Desktop:
         target = pane.panel.tree if pane.panel else pane.term
         if self.commands and self.commands.origin is not pane:
             self.commands.close()
-        if not (self.manager or self.editor or self.spaces or self.sessions or self.search or self.commands):
+        if not (self.manager or self.editor or self.spaces or self.sessions or self.search or self.commands or self.history):
             target.grab_focus()
 
     def new(self, endpoint=None, start=None, program=None, *, adjacent=False, mux=None, join=None):
@@ -1464,9 +1752,12 @@ class Desktop:
             for other in page.panes:
                 if other.panel:
                     other.panel.close()
+        from vp_files import CompactFiles
         CompactFiles(self, p, folder, restored)
 
     def detach_files(self, pane):
+        if self.diff and self.diff.uses(pane):
+            self.diff.close(False)
         if self.compact and self.compact.uses(pane):
             self.compact.close()
         if self.quick and self.quick.pane is pane:
@@ -1475,7 +1766,8 @@ class Desktop:
             self.clip = None
         if self.drag and self.drag[0] is pane:
             self.drag = None
-        self.transfers.stop_for(pane)
+        if self._transfers is not None:
+            self._transfers.stop_for(pane)
 
     def drop(self, pane):
         page = self.ws.owner(pane)
@@ -1540,6 +1832,12 @@ class Desktop:
         if self.closed:
             return
         self.closed = True
+        if self.history:
+            self.history.close(False)
+        if self.portable_panel:
+            self.portable_panel.close()
+        if self.diff:
+            self.diff.close(False)
         self.hide_command(self.toast)
         if self.commands:
             self.commands.close()
@@ -1557,7 +1855,8 @@ class Desktop:
             self.editor.close()
         if self.manager:
             self.manager.close()
-        self.transfers.cancel_all()
+        if self._transfers is not None:
+            self._transfers.cancel_all()
         for page in self.ws.pages:
             for p in page.panes:
                 p.dispose()
@@ -1566,6 +1865,8 @@ class Desktop:
         self.window.destroy()
 
     def destroyed(self, *args):
+        if self.portable:
+            self.portable.close()
         if self.tmp:
             self.tmp.cleanup()
         if Gtk.main_level():
@@ -1703,7 +2004,7 @@ class Desktop:
         from vp_shortcuts import KeyEditor
 
         try:
-            self.keys = Shortcuts(self.key_path)
+            self.keys = self.portable.keys() if self.portable else Shortcuts(self.key_path)
         except (ValueError, OSError):
             alert(self.window, "Не удалось прочитать shortcuts.v1", "Файл настроек не изменён.")
             return
@@ -1714,8 +2015,9 @@ class Desktop:
         root = Gtk.MenuItem.new_with_label("Темы")
         themes = Gtk.Menu()
         root.set_submenu(themes)
+        layout = self.portable.state.editor if self.portable else editor_layout(profile_file())
         for name, options, current, choose in (
-            ("Форма SSH", EDITOR_LAYOUTS, editor_layout(profile_file()), self.choose_editor_layout),
+            ("Форма SSH", EDITOR_LAYOUTS, layout, self.choose_editor_layout),
             ("Подсветка логов", LOG_MODES, self.log_mode, self.choose_log_mode),
         ):
             section = Gtk.MenuItem.new_with_label(name)
@@ -1740,7 +2042,10 @@ class Desktop:
         if self.closed or not item.get_active() or self.log_mode == key:
             return
         try:
-            set_log_mode(profile_file(), key)
+            if self.portable:
+                self.portable.change(log=key)
+            else:
+                set_log_mode(profile_file(), key)
         except (OSError, ValueError):
             alert(self.window, "Не удалось сохранить подсветку логов", "Проверьте доступ к настройкам.")
             return
@@ -1753,25 +2058,114 @@ class Desktop:
         if self.closed or not item.get_active():
             return
         try:
-            set_editor_layout(profile_file(), key)
+            if self.portable:
+                self.portable.change(editor=key)
+            else:
+                set_editor_layout(profile_file(), key)
         except (OSError, ValueError):
             alert(
                 self.window, "Не удалось сохранить вид формы SSH", "Проверьте доступ к настройкам."
             )
 
-    def toggle_suggestions(self, item):
-        from vp_suggest import set_enabled
-
-        self.suggestions = False
+    def clear_hints(self):
+        if self.history and self.history.inline:
+            self.history.close()
         for page in self.ws.pages:
             for pane in page.panes:
                 if pane.suggest:
                     pane.suggest.dismiss()
+
+    def toggle_suggestions(self, item):
+        from vp_suggest import set_enabled
+
+        self.clear_hints()
+        self.suggestions = False
         try:
-            set_enabled(self.suggest_path, item.get_active())
+            if not self.portable:
+                set_enabled(self.suggest_path, item.get_active())
             self.suggestions = item.get_active()
         except (OSError, ValueError):
             alert(self.window, "Не удалось сохранить настройку. Подсказки отключены в этом окне.")
+
+    def change_hints(self, **updates):
+        from dataclasses import replace
+
+        self.clear_hints()
+        self.hints = replace(self.hints, **updates)
+        try:
+            self.hints = self.hints.save(None if self.portable else self.suggest_path)
+        except (OSError, ValueError):
+            alert(self.window, "Изменения подсказок действуют только в этом окне. Проверьте настройки.")
+
+    def hints_menu(self, guarded):
+        from vp_suggest import Options, profile_id
+
+        root = Gtk.MenuItem.new_with_label('Подсказки команд')
+        menu = Gtk.Menu()
+        root.set_submenu(menu)
+        opts = getattr(self, 'hints', Options())
+        page, pane = self.ws.page, self.ws.focus
+
+        def check(title, value, callback):
+            item = Gtk.CheckMenuItem.new_with_label(title)
+            item.set_active(value)
+            item.connect('toggled', guarded(lambda: callback(item)))
+            menu.append(item)
+            return item
+
+        def radio(name, current, choices):
+            group, pairs = None, []
+            for value, title in choices:
+                item = Gtk.RadioMenuItem.new_with_label_from_widget(group, title)
+                menu.append(item)
+                group = item
+                if value == current:
+                    item.set_active(True)
+                pairs.append((item, value))
+            for item, value in pairs:
+                item.connect('toggled', guarded(lambda it=item, v=value: it.get_active() and self.change_hints(**{name: v})))
+
+        master = check('Включить подсказки', self.suggestions, self.toggle_suggestions)
+        master.set_tooltip_text(self.keys.hint('Bash: → принять · SSH: черновик · список:', 'suggest'))
+        menu.append(Gtk.SeparatorMenuItem())
+        check('Популярные команды', opts.popular, lambda it: self.change_hints(popular=it.get_active()))
+        server = check('История сервера', opts.history, lambda it: self.change_hints(history=it.get_active()))
+        server.set_tooltip_text('Только SSH. Разрешение запрашивается для каждого черновика.')
+        check('Кнопка с числом вариантов', opts.count, lambda it: self.change_hints(count=it.get_active()))
+        menu.append(Gtk.SeparatorMenuItem())
+        radio('history_first', opts.history_first, [(True, 'Сначала история'), (False, 'Сначала популярные')])
+        menu.append(Gtk.SeparatorMenuItem())
+        radio('minimum', opts.minimum, [(n, f'От {n} символов') for n in (2, 3, 4)])
+        if page:
+            menu.append(Gtk.SeparatorMenuItem())
+
+            def mute_tab(item):
+                page.hints_muted = item.get_active()
+                self.clear_hints()
+
+            check('Отключить в этой вкладке', page.hints_muted, mute_tab)
+            ref = profile_id(pane)
+            if ref:
+                def mute_profile(item):
+                    if profile_id(pane) == ref:
+                        ids = self.hints.muted
+                        self.change_hints(muted=ids | {ref} if item.get_active() else ids - {ref})
+
+                check('Отключить для этого профиля SSH', ref in opts.muted, mute_profile)
+        menu.show_all()
+        return root
+
+    def portable_menu(self):
+        if self.closed or self.portable_panel:
+            return
+        from vp_portable_ui import CopyPanel, spawn
+
+        if self.portable:
+            spawn(self.window)
+        elif not (self.editor or self.manager or self.spaces or self.commands or self.sessions or self.search):
+            if self.quick:
+                self.quick.close()
+            self.portable_panel = CopyPanel(self)
 
     def menu(self, event=None):
         pane = self.ws.focus
@@ -1795,14 +2189,12 @@ class Desktop:
             "Если снять эту галочку, автоповтор тоже отключится."
         )
         switch.connect("toggled", self.toggle_reconnect)
-        suggestions = Gtk.CheckMenuItem.new_with_label("Подсказки команд")
-        suggestions.set_active(self.suggestions)
-        suggestions.set_tooltip_text(hint("Только локальный Bash. → принять, список:", "suggest"))
-        suggestions.connect("toggled", self.toggle_suggestions)
+        suggestions = self.hints_menu(guarded)
         items = [
             (hint("Новая вкладка", "new"), self.new),
             (self.tab_menu(), None),
-            ("Рабочие пространства…", self.open_spaces),
+            ("Переносная папка · Открыть другую…" if self.portable else "Переносная папка", self.portable_menu),
+            ("Рабочие пространства (до закрытия)…" if self.portable else "Рабочие пространства…", self.open_spaces),
             ("SSH-подключение…", self.ssh),
             (hint("Палитра SSH", "ssh"), lambda: self.ssh(view="palette")),
             ("Боковая панель SSH", lambda: self.ssh(view="drawer")),
@@ -1814,10 +2206,10 @@ class Desktop:
                 hint("Скрыть панели" if self.compact else "Две панели", "compact"),
                 lambda: self.run("compact"),
             ),
-            (hint("Загрузить файлы…", "upload"), lambda: choose_upload(pane)),
-            ("Загрузить папки…", lambda: choose_upload(pane, folder=True)),
-            ("Передачи…", self.transfers.show),
-            (hint("Команды…", "commands"), lambda: self.run("commands")),
+            (hint("Загрузить файлы…", "upload"), lambda: self.upload(pane)),
+            ("Загрузить папки…", lambda: self.upload(pane, folder=True)),
+            ("Передачи…", lambda: self.transfers.show()),
+            (hint("Команды (до закрытия)…" if self.portable else "Команды…", "commands"), lambda: self.run("commands")),
             (suggestions, None),
             (hint("Поиск по выводу", "search"), lambda: self.run("search")),
             (self.themes_menu(), None),
@@ -1861,6 +2253,15 @@ class Desktop:
                              ("Фоновая сессия…", lambda: self.open_sessions(pane, key, True)), ("", None)]
                 if pane.tmux:
                     items.insert(2, ("Отсоединиться…", lambda: self.close_panes([pane])))
+                route, current = pane.monitor_route(), pane.metrics
+                if route:
+                    caption = "Выключить мониторинг SSH" if current else "Мониторинг SSH"
+                    items.insert(0, (caption, lambda: pane.toggle_monitor(route, current)))
+                    if pane.history_eligible():
+                        items.insert(1, ("История Bash…", lambda: pane.open_history(route)))
+                        from vp_suggest import allowed as hints_allowed
+                        if hints_allowed(pane) and not self.compact and not pane.panel:
+                            items.insert(1, ('Подсказки в строке…', lambda: pane.open_history(route, inline=True)))
         if page:
             lock = not page.locked
             items.insert(0, ("Только просмотр" if lock else "Снять блокировку",
@@ -1904,7 +2305,7 @@ class Desktop:
         from vp_workspaces import Spaces
 
         try:
-            store = Spaces(profile_file())
+            store = Spaces(None, session=self.portable) if self.portable else Spaces(profile_file())
         except (ValueError, OSError):
             alert(self.window, "Не удалось прочитать workspaces.v1. Файл не изменён.")
             return
@@ -1942,7 +2343,7 @@ class Desktop:
         from vp_manager import Manager
 
         try:
-            book = SSHBook(profile_file())
+            book = self.portable.book() if self.portable else SSHBook(profile_file())
         except (ValueError, OSError):
             alert(
                 self.window,
@@ -1953,6 +2354,27 @@ class Desktop:
         self.manager = Manager(self, book, beside, view or book.view)
 
     def key(self, window, event):
+        # A mouse dismissal, lock or exit can close the draft while Return
+        # is auto-repeating. Swallow repeats through release, even over VTE.
+        if self.history_enter and event.hardware_keycode in self.history_enter:
+            return True
+        if self.history:
+            if Gdk.keyval_name(event.keyval) in ('Return', 'KP_Enter', 'ISO_Enter'):
+                if self.history_enter is None:
+                    held = self.history_enter = set()
+
+                    def released(widget, key):
+                        held.discard(key.hardware_keycode)
+                        if not held:
+                            self.history_enter = None
+                            widget.disconnect(handler)
+                        return False
+
+                    handler = window.connect('key-release-event', released)
+                self.history_enter.add(event.hardware_keycode)
+            return self.history.keyboard(window.get_focus(), event)
+        if self.portable_panel:
+            return self.portable_panel.keyboard(event)
         p = self.ws.focus
         if not p or self.closed:
             return False
@@ -1977,6 +2399,9 @@ class Desktop:
             return self.editor.keyboard(focus, key, ctrl, shift, alt)
         if self.manager:
             return self.manager.keyboard(focus, key, ctrl, shift, alt)
+        if (self.diff and not self.compact and not self.quick and not p.panel
+                and self.diff.keyboard(focus, key, ctrl, shift, alt)):
+            return True
         if self.compact and not self.quick and self.compact.keyboard(focus, key, ctrl, shift, alt):
             return True
         if ctrl and not alt and key.lower() == "a":
@@ -2004,7 +2429,7 @@ class Desktop:
             bindings=self.keys,
             selected=focus == p.term and p.term.get_has_selection(),
         )
-        if command in ("quick_copy", "quick_paste") and focus != p.term:
+        if command in ("quick_copy", "quick_paste", "suggest") and focus != p.term:
             return False
         if command in ("copy", "paste", "history_up", "history_down") and focus != p.term:
             return False
@@ -2024,11 +2449,16 @@ class Desktop:
 
     def run(self, cmd):
         p = self.ws.focus
-        if not p or not self.ws.page or self.closed or self.commands:
+        if not p or not self.ws.page or self.closed or self.commands or self.history:
             return
         if cmd == "suggest":
+            from vp_suggest import allowed as hints_allowed
+            if self.window.get_focus() != p.term:
+                return
             if p.suggest:
                 p.suggest.expand()
+            elif hints_allowed(p) and p.history_eligible():
+                p.open_history(p.monitor_route(), inline=True)
             return
         if p.suggest:
             p.suggest.dismiss()
@@ -2050,7 +2480,8 @@ class Desktop:
             from vp_commands_ui import CommandPalette
 
             try:
-                library = Library(profile_file().with_name("commands.v1"))
+                library = (Library(None, session=self.portable) if self.portable
+                           else Library(profile_file().with_name("commands.v1")))
             except (OSError, ValueError):
                 alert(self.window, "Не удалось прочитать commands.v1. Файл не изменён.")
                 return
@@ -2064,6 +2495,7 @@ class Desktop:
             return
         if cmd in ("quick_copy", "quick_paste"):
             if not p.ended:
+                from vp_files import quick_files
                 quick_files(p, cmd == "quick_copy")
             return
         if p.ended and cmd in ("clone", "paste", "paste_files", "upload", "files"):
@@ -2111,10 +2543,16 @@ class Desktop:
         elif cmd == "paste":
             return p.paste()
         elif cmd == "upload":
-            return choose_upload(p)
+            return self.upload(p)
         elif cmd == "paste_files":
+            from vp_files import paste_files
             return paste_files(p)
         self.activate()
+
+    @staticmethod
+    def upload(pane, folder=False):
+        from vp_files import choose_upload
+        return choose_upload(pane, folder=folder)
 
 
 def check_installation():
@@ -2124,14 +2562,25 @@ def check_installation():
         from urllib.parse import unquote, urlsplit  # noqa: F401
 
         from vp_gtk import Gio  # noqa: F401
+        from vp_files import CompactFiles, FilePanel, Transfers, choose_upload, paste_files, quick_files  # noqa: F401
+        from vp_export import DirectSave  # noqa: F401
         from vp_commands import Library  # noqa: F401
         from vp_commands_ui import CommandPalette  # noqa: F401
+        from vp_history import Reader  # noqa: F401
+        from vp_history_probe import PROBE  # noqa: F401
+        from vp_history_ui import BashHistory, InlineDraft  # noqa: F401
+        from vp_diff import read_pair  # noqa: F401
+        from vp_diff_ui import DiffPanel  # noqa: F401
         from vp_edit_ui import Editor  # noqa: F401
         from vp_fix import binding, prepare  # noqa: F401
         from vp_suggest import Suggestions, parse  # noqa: F401
-        from vp_import import Preview  # noqa: F401
+        from vp_import import Preview, read_sources  # noqa: F401
+        from vp_tabby import parse as parse_tabby  # noqa: F401
         from vp_import_ui import ImportPage  # noqa: F401
         from vp_manager import Manager  # noqa: F401
+        from vp_portable import attach, create  # noqa: F401
+        from vp_portable_crypto import seal, unseal  # noqa: F401
+        from vp_portable_ui import CopyPanel, open_folder  # noqa: F401
         from vp_retry import allowed, consent  # noqa: F401
         from vp_logs import draw_logs  # noqa: F401
         from vp_search_ui import OutputSearch  # noqa: F401
@@ -2188,7 +2637,15 @@ def main():
     GLib.set_prgname("vulporyn")
     Gdk.set_program_class("Vulporyn")
     GLib.set_application_name("Vulporyn")
-    app = Desktop()
+    portable = None
+    if sys.argv[1:] == ['--portable-open']:
+        from vp_portable_ui import open_folder
+
+        init_style()
+        portable = open_folder()
+        if portable is None:
+            return
+    app = Desktop(portable)
     try:
         Gtk.main()
     finally:

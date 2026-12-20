@@ -205,6 +205,24 @@ def exercise(exe, root, args):
         mark(GIT, '#G')
         print('PASS tab switch, no cross-tab insertion or stale acceptance')
 
+        action(50034)  # leave master on, disable only the local catalog
+        fresh_tab()
+        type_text(GIT)
+        press(wc.VK_RIGHT)
+        mark(GIT, '#localOff')
+        action(50034)
+        action(50040)  # require four characters
+        fresh_tab()
+        type_text('git')
+        press(wc.VK_RIGHT)
+        mark('git', '#short')
+        action(50036)  # count button mode still supports the keyboard
+        fresh_tab()
+        type_text(GIT)
+        press(wc.VK_RIGHT)
+        mark('git status', '#count')
+        print('PASS local catalog off, four-character threshold, Right with count enabled')
+
         action(SUGGEST)
         fresh_tab()
         type_text(GIT)

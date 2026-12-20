@@ -2,6 +2,9 @@
 #define UNICODE
 #define NOMINMAX
 #include "keys.h"
+#ifdef VULPORYN_FILES_OVERLAY
+#include "files_ui.h"
+#endif
 #include "retry.h"
 #include <algorithm>
 #include <atomic>
@@ -27,6 +30,9 @@ bool ssh_filter(MSG *);
 Tab *ssh_new(const wchar_t *, int, const wchar_t *, int, int);
 Tab *duplicate_tab(const Tab *, int, int);
 bool vp_ssh_loss(const Tab *);
+bool vp_take_clean_login(const Tab *);
+int ssh_catalog_flags(const wchar_t *, const wchar_t *, int, const wchar_t *);
+void ssh_catalog_seen(const wchar_t *, const wchar_t *, int, const wchar_t *);
 Tab *vp_ssh_retry(const Tab *, int, int);
 bool tab_busy(const Tab *);
 void close_tab(Tab *);
@@ -54,6 +60,17 @@ struct Remote {
   std::wstring muxName; // only the live tab, never persisted or replayed
   retry::State retrying;
   bool hidden = false;
+  std::wstring catalogKey; // transient identity, never included in workspace titles or exports
+  bool production = false, guard = false, unsaved = false;
+  bool refreshPolicy() {
+    if (profileId.empty()) return true;
+    int flags = ssh_catalog_flags(name.c_str(), address.c_str(), auth, catalogKey.c_str());
+    if (flags < 0) return false;
+    // A previous guard stays attached to duplicates even if the source was deleted.
+    production |= (flags & 1) != 0;
+    guard |= (flags & 2) != 0;
+    return true;
+  }
   void freshLogin() {
     retrying.bind(retrying.grant);
     hidden = false;
@@ -114,18 +131,25 @@ struct Area {
   int nx() const { return std::max(8, int((w - left * 2) / cw)); }
   int ny() const { return std::max(2, int((h - (top - barHeight) - 10) / ch)); }
 };
+static float pageBottom(const Page &t) {
+#ifdef VULPORYN_FILES_OVERLAY
+  if (diffdock::anchor && (diffdock::anchor == t.p || diffdock::anchor == t.other))
+    return H - diffdock::height(H);
+#endif
+  return H;
+}
 static float splitPoint(const Page &t) {
-  return t.bottom ? barHeight + std::round((H - barHeight) * t.fraction)
+  return t.bottom ? barHeight + std::round((pageBottom(t) - barHeight) * t.fraction)
                   : std::round(W * t.fraction);
 }
-static Area rawArea(const Page &t, bool second) {
-  Area a{0, barHeight, W, H - barHeight};
+static Area baseArea(const Page &t, bool second) {
+  Area a{0, barHeight, W, pageBottom(t) - barHeight};
   if (!t.other)
     return a;
   float k = splitPoint(t);
   if (t.bottom) {
     a.y = second ? k : barHeight;
-    a.h = second ? H - k : k - barHeight;
+    a.h = second ? pageBottom(t) - k : k - barHeight;
   } else {
     a.x = second ? k : 0;
     a.w = second ? W - k : k;
@@ -134,7 +158,15 @@ static Area rawArea(const Page &t, bool second) {
 }
 #ifdef VULPORYN_FILES_OVERLAY
 int files_height(const Tab *tab);
+namespace monitor_ui { static void reserve(const Tab *, Area &); }
 #endif
+static Area rawArea(const Page &t, bool second) {
+  Area a=baseArea(t,second);
+#ifdef VULPORYN_FILES_OVERLAY
+  monitor_ui::reserve(second?t.other:t.p,a);
+#endif
+  return a;
+}
 static Area area(const Page &t, bool second) {
   Area a = rawArea(t, second);
 #ifdef VULPORYN_FILES_OVERLAY
@@ -148,7 +180,7 @@ static Area area(const Page &t, bool second) {
   return a;
 }
 static bool onDivider(const Page &t, float x, float y) {
-  return t.other && y >= barHeight &&
+  return t.other && y >= barHeight && y < pageBottom(t) &&
          std::abs((t.bottom ? y : x) - splitPoint(t)) <= 5;
 }
 static bool paneAt(const Page &t, float x, float y) {

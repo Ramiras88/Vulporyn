@@ -96,8 +96,11 @@ class Distribution(unittest.TestCase):
         self.assertTrue({'vp_workspaces.py', 'vp_spaces_ui.py'} <= set(build.MODULES))
 
     def check_desktop_modules(self, tree):
-        for module in ('vp_workspaces.py', 'vp_spaces_ui.py', 'vp_sessions.py', 'vp_sessions_ui.py', 'vp_logs.py',
-                       'vp_search.py', 'vp_search_ui.py', 'vp_edit.py', 'vp_edit_ui.py', 'vp_commands.py'):
+        import build
+        expected = {p.name for p in SRC.glob('vp_*.py')} | {
+            'vulporyn.py', 'jade.css', 'jade.png', 'suggestions.tsv'}
+        self.assertCountEqual(build.MODULES, expected)
+        for module in sorted(expected):
             self.assertEqual((tree/'usr/share/vulporyn'/module).read_bytes(), (SRC/module).read_bytes())
         self.assertFalse(any(tree.rglob('workspaces.v1')))
         self.assertFalse(any(tree.rglob('commands.v1')))

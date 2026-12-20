@@ -3,6 +3,7 @@
 #include "ssh_ui.cpp"
 #include <cstdio>
 
+std::vector<std::wstring> ssh_live_profiles(){return {};}
 // Synthetic address validation only. Never inspect a key or open a connection.
 extern "C" bool ssh_valid(const wchar_t* addr,int auth,const wchar_t* key){
     return (auth==0 || auth==1) && !*key && Str(addr)==L"test@host.invalid";
@@ -31,17 +32,39 @@ int main(){
     CHECK(CreateDirectoryW(dir.c_str(),nullptr));
     CHECK(SetEnvironmentVariableW(L"VULPORYN_TEST_DIR",dir.c_str()));
     static_assert(Retry==211 && Remove==210 && Swatch==220);
+    static_assert(Recent==130 && ProfileEnv==213 && Note==214 && Guard==215);
+    CHECK(editorNote(L"  first\n🌍\n")==L"  first\r\n🌍\r\n");
+    CHECK(storedNote(L"  first\r\n🌍\r\n")==L"  first\n🌍\n");
+    Profile boundary;boundary.note=Str(510,L'x')+L"🌍";
+    CHECK(catalogOK(boundary));boundary.note+=L"!";CHECK(!catalogOK(boundary));
+    boundary.note=storedNote(L"\r");CHECK(!catalogOK(boundary));
     UI uiTest;
     for(bool wide:{false,true}){
         uiTest.wide=wide;
         uiTest.withKey=false;
         int compact=uiTest.footerY();
         uiTest.withKey=true;
+        uiTest.production=true;
+        CHECK(uiTest.noteY()>=uiTest.retryY()+UI::retryHeight && uiTest.guardY()>=uiTest.noteY()+UI::noteHeight);
+        CHECK(uiTest.optionsY()>=uiTest.guardY()+UI::retryHeight);
         CHECK(uiTest.retryY()>UI::firstRow+4*UI::pitch+UI::rowHeight);
         CHECK(uiTest.retryY()+UI::retryHeight<uiTest.optionsY());
-        CHECK(uiTest.footerY()>compact && uiTest.footerY()+32+UI::margin<454*.8);
+        CHECK(uiTest.footerY()>compact && uiTest.footerY()+32+UI::margin<UI::editorWidth*.8);
     }
     std::puts("PASS editor A/B geometry and IDs");
+    uiTest.mode=2;
+    CHECK(!uiTest.detailed && !uiTest.recentOnly);
+    for(int width:{650,770,940}) for(int height:{450,740}) for(bool rail:{false,true}){
+        uiTest.width=width;uiTest.height=height;uiTest.left=rail;
+        for(bool details:{false,true}){
+            uiTest.detailed=details;
+            CHECK(uiTest.noteSide()==(details && width-uiTest.listX()>=715));
+            CHECK(uiTest.listHeight()>=98 && uiTest.listWidth()>=410);
+        }
+    }
+    CHECK(envValues[4]==0 && envValues[5]==4);
+    CHECK(filterPosition({L"alpha",L"beta"},L"beta")==2 && filterPosition({L"alpha"},L"gone")==0);
+    std::puts("PASS note LF, guard, details reflow and HOME filters");
     Store db;
     db.readable=db.load();
     CHECK(db.readable && db.items.empty());
@@ -73,6 +96,98 @@ int main(){
     CHECK(spaces::resolve(refs) && refs[0].address==p.address && refs[0].auth==2 && refs[0].key==p.key);
     CHECK(!legacy.commit(legacy.items,0) && spaces::retryToken(id)==stamped);
     std::puts("PASS VSH2 consent round-trip, workspace resolution, stale writer");
+    auto tagged=restored.items.front();
+    tagged.environment=1;
+    CHECK(normalizeTags(L"#NGINX, релиз nginx",tagged.tags) && tagged.tags==L"nginx релиз");
+    CHECK(restored.commit({tagged},1));
+    const auto v3=restored.snapshot;
+    Store reopened;
+    CHECK(v3.substr(0,4)==L"VSH3" && reopened.load() && reopened.items.size()==1);
+    CHECK(reopened.items[0].environment==1 && reopened.items[0].tags==tagged.tags);
+    CHECK(spaces::retryToken(id)==stamped && reopened.items[0].consent==nonce+id);
+    auto badEnv=v3; badEnv[v2.size()]=4;
+    auto badTag=v3; badTag.back()=L'#';
+    for(auto& bytes:{badEnv,badTag,v3.substr(0,v3.size()-1)}){
+        Store invalid;
+        CHECK(replaceBook(db.file,bytes) && !invalid.load() && spaces::retryToken(id).empty());
+    }
+    CHECK(replaceBook(db.file,v3));
+    reopened.readable=true;
+    tagged.environment=0;tagged.tags.clear();
+    CHECK(reopened.commit({tagged},1) && reopened.snapshot==v2);
+    std::puts("PASS VSH3 tags + consent, corrupt record refusal and exact VSH2 restoration");
+    // VSH4 appends LF note, PROD guard and decimal epoch to each VSH3 row.
+    Str v4=v3;v4[3]=L'4';
+    const Str note=L"  🌍\n& echo $HOME  ";
+    auto field=[](const Str& s){return wchar_t(s.size())+s;};
+    const auto tail=field(note)+wchar_t(1)+field(L"9999999999");
+    v4+=tail;
+    Store enhanced;
+    CHECK(replaceBook(db.file,v4) && (enhanced.readable=enhanced.load(false)));
+    CHECK(enhanced.commit(enhanced.items,1) && enhanced.snapshot==v4 && spaces::retryToken(id)==stamped);
+    auto home=v4;home[v2.size()]=4;home[v3.size()+1+note.size()]=0;
+    auto unsafe=home;unsafe[v3.size()+1+note.size()]=1;
+    for(auto raw:{unsafe,v4.substr(0,v4.size()-1),v4+L"x"}){
+        Store invalid;CHECK(replaceBook(db.file,raw) && !invalid.load());
+    }
+    Store house;
+    CHECK(replaceBook(db.file,home) && (house.readable=house.load()) && house.commit(house.items,1) && house.snapshot==home);
+    for(auto bad:{Str(513,L'x'),Str(511,L'x')+L"🌍",Str(1,0xd800),Str(1,0),Str(L"\r"),Str(L"\t"),Str(L"\x9f"),Str(L"\u202e"),Str(L"\u2069")}){
+        auto bytes=v4.substr(0,v3.size())+field(bad)+wchar_t(0)+field(L"0");
+        Store invalid;CHECK(replaceBook(db.file,bytes) && !invalid.load());
+    }
+    std::puts("PASS VSH4 strict note, guard, epoch, HOME and preserved retry token");
+    auto flags=[&](const Profile& item){return ssh_catalog_flags(item.name.c_str(),item.address.c_str(),item.auth,item.key.c_str());};
+    auto seen=[&](const Profile& item){ssh_catalog_seen(item.name.c_str(),item.address.c_str(),item.auth,item.key.c_str());};
+    CHECK(flags(p)==-1); // malformed store must not be interpreted as an unguarded profile
+    CHECK(replaceBook(db.file,v4) && flags(p)==3);
+    Profile other=p;other.name=L"Home";other.environment=4;other.note=L"private";
+    tagged=enhanced.items[0];tagged.recent=0;tagged.guard=false;
+    CHECK(enhanced.commit({tagged,other},1) && flags(p)==1 && flags(other)==0);
+    tagged.guard=true;
+    CHECK(enhanced.commit({tagged,other},1) && flags(p)==3);
+    for(int i=0;i<4;++i){
+        auto wrong=p;
+        if(i==0) wrong.name+=L"!";
+        if(i==1) wrong.address+=L":22";
+        if(i==2) wrong.auth=0;
+        if(i==3) wrong.key+=L"!";
+        CHECK(flags(wrong)==0);seen(wrong);
+    }
+    CHECK((uiTest.db.readable=uiTest.db.load(false)) && uiTest.db.snapshot==enhanced.snapshot);
+    ui=&uiTest;ui->editing=0;
+    seen(p);
+    CHECK(ui->db.items.front().recent>0 && !ui->db.items.back().recent && ui->db.items.back().note==other.note);
+    Profile draft=ui->db.items[0];draft.name=L"rename";draft.recent=0;
+    CHECK(editedRecent(draft,ui->db.items[0])==ui->db.items[0].recent);
+    draft.address+=L":23";CHECK(!editedRecent(draft,ui->db.items[0]));
+    CHECK(!enhanced.commit({},0));
+    auto edited=ui->db.items;edited[0].note=L"changed";
+    CHECK(ui->db.commit(edited,1) && flags(p)==3 && spaces::retryToken(id)==stamped);
+    Store competing;
+    CHECK((competing.readable=competing.load(false)) && competing.items[0].recent==edited[0].recent);
+    edited[0].note=L"newer";CHECK(competing.commit(edited,1));
+    seen(other);
+    CHECK(!ui->db.commit(ui->db.items,1));ui=nullptr;
+    Store finalBook;CHECK(finalBook.load(false) && finalBook.items[0].note==L"newer" && finalBook.items[1].recent);
+    finalBook.readable=true;
+    auto history=finalBook.items;history[0].recent=1;history[1].recent=2;
+    history.push_back(Profile{L"Unused",p.address});
+    uiTest.db.items=history;uiTest.recentOnly=true;uiTest.onlyStars=false;
+    uiTest.collectRows(L"");CHECK((uiTest.rows==std::vector<int>{1,0}));
+    uiTest.env=5;uiTest.collectRows(L"");CHECK((uiTest.rows==std::vector<int>{1}));
+    uiTest.env=0;uiTest.collectRows(L"private");CHECK(uiTest.rows.empty());
+    CHECK(finalBook.commit(withoutRecent(history),1));
+    Store cleared;CHECK(cleared.load() && cleared.items.size()==3 && !cleared.items[0].recent && !cleared.items[1].recent);
+    CHECK(cleared.items[1].note==other.note && cleared.items[0].guard && spaces::retryToken(id)==stamped);
+    auto ambiguous=other;ambiguous.environment=1;ambiguous.guard=true;ambiguous.note=L"other note";
+    CHECK(finalBook.commit({other,ambiguous},1) && flags(other)==3);
+    seen(other);
+    Store untouched;CHECK(untouched.load(false) && untouched.snapshot==finalBook.snapshot);
+    CHECK(untouched.items[0].note==other.note && untouched.items[1].note==ambiguous.note);
+    std::puts("PASS recent filtering, order, endpoint reset, private search, clear only times");
+    CHECK(replaceBook(db.file,v2));
+    std::puts("PASS flags, exact confirmed route, live draft, concurrent edit protection");
     // A changed identity must not inherit the previous opt-in even if the
     // record still carries syntactically valid consent bytes.
     for(auto offset:{size_t(5),v2.find(p.name),v2.find(p.address),v2.find(p.key),v2.size()-1}){

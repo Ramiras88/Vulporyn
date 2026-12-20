@@ -1,5 +1,22 @@
+extern "C" void vp_hint_policy(bool popular, int minimum);
+namespace hint_settings {
+enum Command { Inline = 50033, Popular, History, Count, Priority, Min2, Min3, Min4, Mute };
+struct Options {
+  bool popular = true, remote = false, showCount = false, popularFirst = false;
+  int minimum = 2;
+  constexpr int flags(bool granted) const {
+    return (popular ? 1 : 0) | (remote && granted ? 2 : 0) | (popularFirst ? 4 : 0);
+  }
+};
+static Options options;
+} // namespace hint_settings
+
 // Pane-local presentation only. The prefix and editor state live in Rust.
 namespace suggest_ui {
+constexpr float countWidth(int n) { return n < 10 ? 36.f : n < 100 ? 44.f : 54.f; }
+constexpr bool countFits(bool enabled, int n, float room) {
+  return enabled && n > 0 && room >= countWidth(n) + 6;
+}
 struct Frame {
   float x = 0, y = 0;
   int room = 0;
@@ -42,6 +59,7 @@ struct Display {
   Tab *owner = nullptr;
   Frame frame;
   Popup popup;
+  float countX = 0;
   int count = 0, index = 0;
   bool expanded = false;
 };
@@ -55,7 +73,7 @@ static void reset(HWND h) {
   if (visible) redrawSuggestions(h, false);
 }
 static bool ready(HWND h) {
-  return vp_suggest_enabled() && !tabs.empty() && !tabs[active].suggestionsOff &&
+  return vp_suggest_enabled() && hint_settings::options.popular && !tabs.empty() && !tabs[active].suggestionsOff &&
          !files::hover && editorFocused(h, false) && cur() && !stopped(cur());
 }
 static void typed(HWND h, unsigned c) {
@@ -84,6 +102,7 @@ static void paint(HWND h, Tab *tab, Area pane, const Cell *grid, size_t len) {
     return;
   }
   hint.count = 0;
+  hint.countX = 0;
   const auto &f = hint.frame;
   if (!hint.expanded) {
     const auto suffix = field(0, 1);
@@ -92,6 +111,16 @@ static void paint(HWND h, Tab *tab, Area pane, const Cell *grid, size_t len) {
     for (size_t i = 0; i < suffix.size(); ++i) {
       const wchar_t glyph[] = {suffix[i], 0};
       text(f.x + float(i) * cw, f.y, glyph, 0x97a5bc, mono.Get(), cw);
+    }
+    const float used = float(suffix.size()) * cw;
+    if (countFits(hint_settings::options.showCount, count, f.room * cw - used) &&
+        place(pane, f, count, 0, 0).rows) {
+      hint.countX = f.x + used + 6;
+      const float width = countWidth(count);
+      box(hint.countX, f.y, width, ch, 0x384f65, 4);
+      box(hint.countX + 1, f.y + 1, width - 2, ch - 2, 0x213342, 3);
+      text(hint.countX + 6, f.y + 1, (std::to_wstring(count) + L" ⌄").c_str(),
+           0xb1ffdf, ui.Get(), width - 6);
     }
   } else {
     hint.index = std::min(hint.index, count - 1);
@@ -138,6 +167,15 @@ static bool live(HWND h, bool opening) {
   return singleShell(cur());
 }
 static bool pointer(HWND h, float x, float y, int delta) {
+  if (!delta && hint.count && !hint.expanded && hint.countX &&
+      x >= hint.countX && x < hint.countX + countWidth(hint.count) &&
+      y >= hint.frame.y && y < hint.frame.y + ch) {
+    if (!live(h, false)) { reset(h); return true; }
+    hint.expanded = true;
+    hint.index = 0;
+    redrawSuggestions(h, true);
+    return true;
+  }
   auto &p = hint.popup;
   if (!hint.count || !hint.expanded || !p.rows || x < p.x || x >= p.x + p.w ||
       y < p.y || y >= p.y + p.h) return false;

@@ -197,6 +197,16 @@ struct Store {
     ready = false;
     items.clear();
     error = L"Не удалось прочитать commands.v1. Файл не изменён";
+#ifdef VP_PORTABLE
+    if (portable::active()) {
+      original = transient;
+      if (original.empty()) items = examples();
+      else if (!disk::decode(original, items)) return false;
+      ready = true;
+      error.clear();
+      return true;
+    }
+#endif
     auto base = keys::path();
     if (base.empty()) return false;
     path = base.parent_path() / L"commands.v1";
@@ -222,6 +232,15 @@ struct Store {
     if (n <= 0 || n > int(disk::limit)) return false;
     std::string bytes(n, 0), current;
     if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), int(text.size()), bytes.data(), n, nullptr, nullptr) != n) return false;
+#ifdef VP_PORTABLE
+    if (portable::active()) {
+      if (original != transient) return false;
+      transient = original = bytes;
+      items = next;
+      error.clear();
+      return true;
+    }
+#endif
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
     if (ec) return false;
@@ -240,6 +259,9 @@ struct Store {
     return true;
   }
 private:
+#ifdef VP_PORTABLE
+  inline static std::string transient;
+#endif
   bool ready = false;
   std::filesystem::path path;
   std::string original;

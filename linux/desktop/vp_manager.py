@@ -1,15 +1,51 @@
 """On-demand GTK SSH picker and profile editor. No session starts on save."""
 
 import os
+import time
 from dataclasses import replace
 
-from vp_core import AUTH, PROFILE_COLORS, Endpoint, SSHProfile, editor_layout, profile_file
+from vp_core import (
+    AUTH, ENVIRONMENTS, PROFILE_COLORS, Endpoint, SSHProfile, editor_layout,
+    filter_layout, parse_tags, profile_file, set_filter_layout,
+)
 from vp_gtk import GLib, Gtk, Pango, alert, label, pack, style
 
 VIEWS = {"palette": "Палитра", "drawer": "Панель", "catalog": "Каталог"}
 TITLES = {"palette": "Быстрое подключение", "drawer": "Серверы", "catalog": "SSH-подключения"}
 
 VERTICAL = Gtk.Orientation.VERTICAL
+ENV_KEYS = tuple(ENVIRONMENTS)
+
+
+def open_profiles(workspace):
+    # Only managed panes: ready() then checks the local OpenSSH control socket,
+    # never the foreground process of a local shell or the remote server.
+    return {
+        pane.endpoint.endpoint.identity
+        for page in workspace.pages for pane in page.panes
+        if isinstance(pane.endpoint, SSHProfile) and pane.live and not pane.ended
+        and pane.pid and pane.socket and pane.ready()
+    }
+
+
+def catalog_layout(preference, width):
+    """Effective left rail and wrapped top row; never mutate the preference."""
+    return preference == "left" and width >= 730, width < 680
+
+
+def detail_position(expanded, width, rail):
+    if not expanded:
+        return "compact"
+    return "right" if width >= (850 if rail else 720) else "below"
+
+
+def seen_time(profile):
+    if profile.last_seen:
+        try:
+            return time.strftime("%d.%m.%Y %H:%M", time.localtime(profile.last_seen))
+        except (OSError, OverflowError, ValueError):
+            pass
+    return "—"
 
 
 def row_window(count, index, page):
@@ -37,6 +73,15 @@ def field(title, hint, length):
     return item
 
 
+def filter_combo(box, title):
+    combo = pack(box, Gtk.ComboBoxText(), True)
+    combo.get_accessible().set_name(title)
+    for cell in combo.get_cells():
+        cell.set_property("ellipsize", Pango.EllipsizeMode.END)
+        cell.set_property("max-width-chars", 14)
+    return combo
+
+
 def text(widget, value):
     widget.set_text(value)
     widget.set_tooltip_text(value or None)
@@ -46,6 +91,9 @@ class Manager:
     def __init__(self, app, book, beside, view):
         self.app, self.book, self.beside = app, book, beside
         self.origin = app.ws.focus
+        self.portable = getattr(app, 'portable', None)
+        self.preference = self.portable.state.filters if self.portable else filter_layout(book.legacy)
+        self.open_watch = None
         self.view = view
         self.editing = False
         self.chooser = self.preview = None
@@ -61,14 +109,15 @@ class Manager:
         self.layer.show_all()
         self.layer.grab_add()
         self.viewport_size = None
-        self.pending_import_layout = None
+        self.pending_layout = None
         self.resize_id = app.overlay.connect("size-allocate", self.resized)
         self.switch(view)
 
     def build(self):
         head = pack(self.panel, Gtk.Box(spacing=4))
         self.title = pack(head, style(label(), "heading"), True)
-        self.import_button = control(head, "Импорт…", self.choose_import, "Импорт из OpenSSH")
+        self.import_button = control(head, "Импорт…", self.choose_import,
+                                     "Импорт SSH: OpenSSH, CSV, PuTTY, MobaXterm или Tabby")
         self.import_mode = control(head, "Подробно", self.toggle_import)
         self.import_mode.set_no_show_all(True)
         self.add = control(
@@ -80,28 +129,53 @@ class Manager:
         self.pages = pack(self.panel, Gtk.Stack(homogeneous=False), True)
         self.browser = Gtk.Box(orientation=VERTICAL, spacing=7)
         self.pages.add_named(self.browser, "browser")
-        self.query = pack(
-            self.browser, field("Поиск или адрес", "Имя, группа или user@host:22", 342)
-        )
+        search = pack(self.browser, Gtk.Box(spacing=6))
+        self.query = pack(search, field("Поиск или адрес", "Имя, адрес или #тег", 342), True)
+        self.query.set_tooltip_text("Имя, группа, user@host:22 или #тег. Все условия одновременно.")
         self.query.set_icon_from_icon_name(Gtk.EntryIconPosition.PRIMARY, "system-search-symbolic")
         self.query_signal = self.query.connect("changed", lambda *_: self.refresh())
         self.query.connect("activate", lambda *_: self.open_selected())
-        self.filters = pack(self.browser, Gtk.Box(spacing=6))
-        self.stars = pack(self.filters, Gtk.ToggleButton(label="Избранное"))
+        self.stars = pack(search, Gtk.ToggleButton(label="Избранное"))
         self.star_signal = self.stars.connect("toggled", lambda *_: self.refresh())
-        self.groups = pack(self.filters, Gtk.ComboBoxText(), True)
-        self.groups.get_accessible().set_name("Фильтр по группе")
-        for cell in self.groups.get_cells():
-            cell.set_property("ellipsize", Pango.EllipsizeMode.END)
-            cell.set_property("max-width-chars", 16)
+        self.recent = pack(search, Gtk.ToggleButton(label="Недавние"))
+        self.recent.set_tooltip_text("Последние подтверждённые входы, сначала новые")
+        self.recent_signal = self.recent.connect("toggled", lambda *_: self.refresh(self.current()))
+        self.forget = control(search, "Очистить недавние входы", self.clear_recent,
+                              "Убрать все отметки времени, не удаляя профили", "edit-delete-symbolic")
+        self.expanded = pack(search, Gtk.ToggleButton(label="Подробно"))
+        self.expanded.connect("toggled", lambda *_: self.toggle_details())
+        self.area = pack(self.browser, Gtk.Box(orientation=VERTICAL, spacing=7), True)
+        self.filters = pack(self.area, Gtk.Box(spacing=6, valign=Gtk.Align.START))
+        self.criteria = pack(self.filters, Gtk.Box(spacing=6), True)
+        self.groups = filter_combo(self.criteria, "Фильтр по группе")
         self.group_signal = self.groups.connect("changed", lambda *_: self.refresh())
-        self.body = pack(self.browser, Gtk.Box(spacing=12), True)
+        self.env_filter = filter_combo(self.criteria, "Фильтр по окружению")
+        self.env_buttons = pack(self.criteria, Gtk.Box(orientation=VERTICAL, spacing=3))
+        self.env_choices = []
+        for i, name in enumerate(("Все окружения", *ENVIRONMENTS.values())):
+            self.env_filter.append_text(name)
+            choice = control(self.env_buttons, name, lambda n=i: self.env_filter.set_active(n))
+            self.env_choices.append(choice)
+        self.env_filter.set_active(0)
+        self.env_signal = self.env_filter.connect("changed", lambda *_: self.refresh())
+        self.tag_filter = filter_combo(self.criteria, "Фильтр по тегу")
+        self.tag_signal = self.tag_filter.connect("changed", lambda *_: self.refresh())
+        self.tools = pack(self.filters, Gtk.Box(spacing=6))
+        self.only_open = pack(self.tools, Gtk.ToggleButton(label="Только открытые"))
+        self.only_open.set_tooltip_text("Открытые SSH-сеансы Vulporyn в этом окне, без опроса серверов")
+        self.open_signal = self.only_open.connect("toggled", lambda *_: self.refresh())
+        self.left = pack(self.tools, Gtk.ToggleButton(label="Фильтры слева"))
+        self.left.set_tooltip_text("В узком окне фильтры временно остаются над списком")
+        self.left.set_active(self.preference == "left")
+        self.left_signal = self.left.connect("toggled", self.choose_layout)
+        self.clear = control(self.tools, "Сбросить фильтры", self.reset, icon="edit-clear-symbolic")
+        self.body = pack(self.area, Gtk.Box(spacing=6), True)
         self.scroll = pack(self.body, Gtk.ScrolledWindow(), True)
         self.scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         self.rows = Gtk.ListBox(activate_on_single_click=False)
         self.rows.get_accessible().set_name("Серверы")
         self.selection_signal = self.rows.connect("row-selected", self.selected)
-        self.rows.connect("row-activated", self.activate_row)
+        self.activation_signal = self.rows.connect("row-activated", self.activate_row)
         self.empty = style(
             Gtk.Label(label="Нет профилей", wrap=True, justify=Gtk.Justification.CENTER), "muted"
         )
@@ -117,16 +191,21 @@ class Manager:
             self.adjustment.connect(signal, self.scrolled)
             for signal in ("value-changed", "changed")
         ]
-        self.results.connect_after("size-allocate", self.allocated)
+        self.allocation_signal = self.results.connect_after("size-allocate", self.allocated)
+        # A smaller viewport need not resize the virtual results themselves.
+        self.viewport_signal = self.scroll.connect_after("size-allocate", self.viewport_allocated)
+        self.visible_height = 0
         self.details = pack(
             self.body, style(Gtk.Box(orientation=VERTICAL, spacing=6), "ssh-details")
         )
-        self.details.set_size_request(222, -1)
         self.detail_name = pack(self.details, style(label(), "heading"))
-        self.values = []
-        for title in ("Адрес", "Группа", "Вход"):
-            pack(self.details, style(Gtk.Label(label=title, xalign=0, margin_top=7), "muted"))
-            self.values.append(pack(self.details, label()))
+        self.detail_meta = pack(self.details, style(label(), "muted"))
+        note_scroll = pack(self.details, Gtk.ScrolledWindow(), True)
+        note_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.full_note = Gtk.TextView(editable=False, cursor_visible=False, wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        self.full_note.get_accessible().set_name("Заметка о сервере")
+        note_scroll.add(self.full_note)
+        self.compact_note = pack(self.browser, style(label(), "muted"))
         actions = pack(self.browser, Gtk.Box(spacing=5))
         self.star = control(
             actions, "Избранное", self.toggle, "Добавить в избранное", "non-starred-symbolic"
@@ -134,7 +213,7 @@ class Manager:
         self.edit = control(
             actions, "Изменить", self.modify, self.app.keys.hint("Изменить профиль", "profile_edit")
         )
-        pack(actions, Gtk.Box(), True)
+        self.target = pack(actions, style(label(), "muted"), True)
         self.connect_button = style(
             control(
                 actions, "Открыть рядом" if self.beside else "Подключиться", self.open_selected
@@ -149,7 +228,7 @@ class Manager:
         self.make_default = control(
             self.foot, "Сделать осн.", self.prefer, "Открывать этот вид через меню SSH-подключение"
         )
-        self.wide = editor_layout(profile_file()) == "wide"
+        self.wide = (self.portable.state.editor if self.portable else editor_layout(profile_file())) == 'wide'
         editor = Gtk.Box(orientation=VERTICAL, spacing=10)
         self.pages.add_named(editor, "editor")
         self.form_scroll = pack(editor, Gtk.ScrolledWindow(), True)
@@ -166,15 +245,25 @@ class Manager:
         self.group.set_placeholder_text("Без группы")
         self.group.set_max_length(64)
         self.group.set_width_chars(8)
+        self.tags = field("Теги", "Через запятую или пробел", 1024)
+        self.tags.set_tooltip_text("До 12 тегов по 32 символа. Например: nginx, docker")
+        self.environment = Gtk.ComboBoxText()
+        self.environment.get_accessible().set_name("Окружение")
+        for name in ENVIRONMENTS.values():
+            self.environment.append_text(name)
         self.keyfile = field("Путь к ключу", "Абсолютный путь к файлу", 4096)
         self.auth = Gtk.ComboBoxText()
         self.auth.get_accessible().set_name("Способ входа")
         for k, v in AUTH.items():
-            self.auth.append(k, v)
+            if not self.portable or k == 'auto':
+                self.auth.append(k, v)
+        self.auth.set_sensitive(not self.portable)
         for title, widget in [
             ("Название", self.name),
             ("Адрес", self.address),
             ("Группа", self.group_combo),
+            ("Окружение", self.environment),
+            ("Теги", self.tags),
             ("Вход", self.auth),
         ]:
             row = pack(form, Gtk.Box(spacing=6))
@@ -193,9 +282,20 @@ class Manager:
         for entry in (self.address, self.keyfile):
             entry.connect("changed", lambda *_: self.retry.set_active(False))
         self.auth.connect("changed", self.auth_changed)
-        for entry in (self.name, self.address, self.group, self.keyfile):
+        for entry in (self.name, self.address, self.group, self.tags, self.keyfile):
             entry.connect("activate", lambda *_: self.store())
         self.hint = pack(form, style(Gtk.Label(xalign=0, wrap=True, margin_start=82), "muted"))
+        self.guard = pack(form, Gtk.CheckButton(label="PROD · Открывать в режиме «Только просмотр»"))
+        self.guard.set_tooltip_text("Блокируется вся вкладка, включая соседнюю область")
+        self.environment.connect("changed", self.environment_changed)
+        pack(form, style(Gtk.Label(label="Заметка о сервере · не указывайте пароли и ключи", xalign=0), "muted"))
+        note_scroll = pack(form, Gtk.ScrolledWindow(height_request=70))
+        note_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.note = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False,
+                                 left_margin=6, right_margin=6, top_margin=4, bottom_margin=4)
+        self.note.get_accessible().set_name("Заметка о сервере")
+        self.note.set_tooltip_text("До 512 единиц UTF-16. Для очистки удалите текст и сохраните профиль.")
+        note_scroll.add(self.note)
         self.options = pack(form, Gtk.Box(spacing=8, margin_top=2))
         colors = pack(self.options, Gtk.Box(spacing=6), not self.wide)
         self.color_row = colors
@@ -247,16 +347,16 @@ class Manager:
     def resized(self, _, allocation):
         # Never change child requisitions in response to the child's own relayout.
         if self.viewport_size != (allocation.width, allocation.height):
-            if not self.preview:
+            if not self.preview and (self.editing or self.view != "catalog"):
                 self.layout()
-            elif self.pending_import_layout is None:
+            elif self.pending_layout is None:
                 # The overlay has already allocated the previous wide child. Defer
                 # changes to its orientation and size request until after allocation.
-                self.pending_import_layout = GLib.idle_add(self.resize_import)
+                self.pending_layout = GLib.idle_add(self.resize_browser)
 
-    def resize_import(self):
-        self.pending_import_layout = None
-        if self.preview and self.app.manager is self:
+    def resize_browser(self):
+        self.pending_layout = None
+        if self.app.manager is self and not self.editing:
             self.layout()
             self.app.overlay.queue_resize()
         return False
@@ -270,8 +370,6 @@ class Manager:
         drawer = not self.editing and self.view == "drawer"
         catalog = not self.editing and self.view == "catalog"
         palette = not self.editing and self.view == "palette"
-        wide = catalog and w >= 700 and h >= 460
-        self.details.set_visible(wide)
         self.panel.set_halign(Gtk.Align.START if drawer else Gtk.Align.CENTER)
         self.panel.set_valign(
             Gtk.Align.FILL if drawer else Gtk.Align.START if palette else Gtk.Align.CENTER
@@ -281,6 +379,34 @@ class Manager:
         width = min(width, max(1, w - 12))
         height = -1 if drawer or self.editing else min(354 if palette else 700, h - 16)
         self.panel.set_size_request(width, height)
+        if not self.editing:
+            side, wrap = catalog_layout(self.preference, width) if catalog else (False, False)
+            horizontal = Gtk.Orientation.HORIZONTAL
+            if side != (self.area.get_orientation() == horizontal):
+                self.pending_reveal = True
+            self.area.set_orientation(horizontal if side else VERTICAL)
+            self.filters.set_orientation(VERTICAL if side or wrap else horizontal)
+            self.criteria.set_orientation(VERTICAL if side else horizontal)
+            self.tools.set_orientation(VERTICAL if side else horizontal)
+            self.filters.set_size_request(168 if side else -1, -1)
+            self.filters.set_visible(not palette)
+            self.stars.set_visible(not palette)
+            self.tools.set_visible(catalog)
+            self.tag_filter.set_visible(catalog)
+            show_choices = side and h >= 550
+            self.env_filter.set_visible(catalog and not show_choices)
+            self.env_buttons.set_visible(show_choices)
+            self.recent.set_visible(catalog)
+            self.forget.set_visible(catalog and self.recent.get_active())
+            self.expanded.set_visible(catalog)
+            mode = detail_position(catalog and self.expanded.get_active(), width, side)
+            self.body.set_orientation(VERTICAL if mode == "below" else horizontal)
+            self.details.set_size_request(240 if mode == "right" else -1,
+                                          min(144, max(54, h // 5)) if mode == "below" else -1)
+            self.detail_name.set_visible(mode == "right" or h >= 500)
+            self.detail_meta.set_visible(mode == "right" or h >= 420)
+            self.details.set_visible(mode != "compact")
+            self.compact_note.set_visible(catalog and mode == "compact")
         if self.editing:
             if self.wide:
                 required = (
@@ -298,6 +424,33 @@ class Manager:
             )
             self.form_scroll.set_max_content_height(max(48, h - 16 - chrome))
         style(self.panel, "drawer", drawer)
+        style(self.browser, "short-catalog", catalog and h < 410)
+
+    def toggle_details(self):
+        # Do not rebuild the virtual list or reset the adjustment on a layout change.
+        self.layout()
+        self.app.overlay.queue_resize()
+
+    def clear_recent(self):
+        if self.commit(self.book.clear_recent):
+            self.refresh()
+            self.query.grab_focus()
+
+    def login_recorded(self, fresh, before):
+        # Adopt only a time update to our exact snapshot. An import preview keeps
+        # its original snapshot and the normal stale-write checks must still fire.
+        if self.book.snapshot != before or self.preview or self.chooser:
+            return
+        self.book = fresh
+
+        def updated(old):
+            return next((p for p in fresh.items if old and p.endpoint == old.endpoint), old)
+
+        if self.editing:
+            self.original = updated(self.original)
+            self.previous = updated(self.previous)
+        else:
+            self.refresh(updated(self.current()))
 
     def switch(self, view, keep=None):
         if self.editing or self.preview or self.chooser:
@@ -311,13 +464,54 @@ class Manager:
         for key, btn in self.views.items():
             style(btn, "chosen", key == view)
         self.default_label()
+        if view == "catalog":
+            self.rebuild_tags()
+            if self.open_watch is None and any(
+                isinstance(p.endpoint, SSHProfile) for page in self.app.ws.pages for p in page.panes
+            ):
+                self.open_watch = GLib.timeout_add(750, self.sessions_changed)
+        elif self.open_watch is not None:
+            GLib.source_remove(self.open_watch)
+            self.open_watch = None
+        self.layout()
+        self.refresh(keep or self.current())
+        self.query.grab_focus()
+
+    def sessions_changed(self):
+        if (not (self.editing or self.preview or self.chooser)
+                and open_profiles(self.app.ws) != self.opened):
+            self.refresh(self.current())
+        return True
+
+    def choose_layout(self, button):
+        preference = "left" if button.get_active() else "row"
+        if self.commit(lambda: self.portable.change(filters=preference) if self.portable
+                       else set_filter_layout(self.book.legacy, preference)):
+            self.preference = preference
+            self.layout()
+            self.app.overlay.queue_resize()
+        else:
+            with button.handler_block(self.left_signal):
+                button.set_active(self.preference == "left")
+
+    def clear_filters(self):
+        with self.query.handler_block(self.query_signal):
+            self.query.set_text("")
         with self.stars.handler_block(self.star_signal):
             self.stars.set_active(False)
-        with self.groups.handler_block(self.group_signal):
-            self.groups.set_active(0)
-        self.filters.set_visible(view != "palette")
-        self.layout()
-        self.refresh(keep)
+        with self.recent.handler_block(self.recent_signal):
+            self.recent.set_active(False)
+        with self.only_open.handler_block(self.open_signal):
+            self.only_open.set_active(False)
+        for combo, signal in ((self.groups, self.group_signal), (self.env_filter, self.env_signal),
+                              (self.tag_filter, self.tag_signal)):
+            if combo.get_active() > 0:
+                with combo.handler_block(signal):
+                    combo.set_active(0)
+
+    def reset(self):
+        self.clear_filters()
+        self.refresh(self.current())
         self.query.grab_focus()
 
     def default_label(self):
@@ -345,8 +539,23 @@ class Manager:
             self.group_combo.set_model(choices)
             self.groups.set_active(0)
 
+    def rebuild_tags(self):
+        names = self.book.tags()
+        if names == getattr(self, "tag_names", None):
+            return
+        self.tag_names = names
+        with self.tag_filter.handler_block(self.tag_signal):
+            model = Gtk.ListStore(str, str)
+            model.append(["Все теги", None])
+            for name in names:
+                model.append([name, None])
+            self.tag_filter.set_model(model)
+            self.tag_filter.set_active(0)
+
     def filter_group(self):
-        return self.groups.get_active_text() if self.groups.get_active() > 0 else ""
+        if self.view != "palette" and self.groups.get_active() > 0:
+            return self.groups.get_active_text()
+        return ""
 
     def current(self):
         return self.matches[self.index] if self.matches else None
@@ -354,8 +563,20 @@ class Manager:
     def refresh(self, keep=None):
         self.error.hide()
         query = self.query.get_text().strip()
-        self.matches = self.book.choices(query, self.stars.get_active(), self.filter_group())
+        catalog = self.view == "catalog"
+        self.opened = open_profiles(self.app.ws) if catalog else set()
+        env = self.env_filter.get_active() if catalog else 0
+        recent = catalog and self.recent.get_active()
+        self.forget.set_visible(recent)
+        self.forget.set_sensitive(any(p.last_seen for p in self.book.items))
+        self.matches = self.book.choices(
+            query, self.view != "palette" and self.stars.get_active(), self.filter_group(),
+            tag=self.tag_filter.get_active_text() if catalog and self.tag_filter.get_active() > 0 else "",
+            environment=ENV_KEYS[env - 1] if env > 0 else None,
+            opened=self.opened if catalog and self.only_open.get_active() else None, recent=recent,
+        )
         self.empty.set_text(
+            "Нет недавних входов." if recent and not self.forget.get_sensitive() else
             "Введите user@host или добавьте профиль."
             if not query and not self.book.items
             else "Нет совпадений. Проверьте адрес и фильтры."
@@ -404,7 +625,12 @@ class Manager:
     def make_row(self, profile):
         row = Gtk.ListBoxRow()
         row.profile = profile
-        row.set_tooltip_text(profile.label + " · " + AUTH[profile.auth])
+        env = ENVIRONMENTS[profile.environment]
+        if profile.environment == "prod":
+            env = "PROD · замок" if profile.guard else "PROD"
+        tags = " ".join("#" + tag for tag in profile.tags)
+        row.set_tooltip_text(" · ".join(filter(None, (env, profile.label, profile.group,
+                                                   AUTH[profile.auth], tags))))
         line = Gtk.Box(spacing=7)
         row.add(line)
         icon = "starred-symbolic" if profile.favorite else "network-server-symbolic"
@@ -419,10 +645,12 @@ class Manager:
                 else "muted",
             ),
         )
-        if self.view == "drawer":
+        if self.view in ("drawer", "catalog"):
             content = pack(line, Gtk.Box(orientation=VERTICAL, spacing=1), True)
             pack(content, label(profile.name or profile.label))
             subtitle = profile.label if profile.name else AUTH[profile.auth]
+            if profile not in self.saved:
+                subtitle = "Без сохранения"
             pack(
                 content,
                 style(label(subtitle + (" · " + profile.group if profile.group else "")), "muted"),
@@ -434,12 +662,29 @@ class Manager:
                 subtitle = "Без сохранения"
             meta = pack(line, style(label(subtitle), "muted"), True)
             meta.set_xalign(1)
+        if self.view == "catalog" or profile.environment:
+            caption = Gtk.Label(label=env, xalign=0, width_chars=11)
+            pack(line, style(caption, "env-" + profile.environment if profile.environment else "muted"))
+        if self.view == "catalog":
+            pack(line, style(label(tags or "—"), "muted"), True)
+            opened = profile.endpoint.identity in self.opened
+            when = seen_time(profile)
+            state = Gtk.Label(label="Открыта" if opened else when[:5], xalign=1, width_chars=8)
+            state.set_tooltip_text("Последний вход: " + when)
+            pack(line, style(state, "session-open" if opened else "muted"))
         return row
 
     def allocated(self, *_):
         if self.pending_reveal:
             self.pending_reveal = False
             self.reveal()
+
+    def viewport_allocated(self, *_):
+        height = self.adjustment.get_page_size()
+        if height != self.visible_height:
+            self.visible_height = height
+            if self.view == "catalog" and not self.editing and height > 0:
+                self.reveal()
 
     def reveal(self):
         row = self.rows.get_selected_row()
@@ -460,6 +705,11 @@ class Manager:
     def update_details(self):
         selected = self.current()
         saved = selected is not None and selected in self.saved
+        for i, button in enumerate(self.env_choices):
+            style(button, "chosen", self.env_filter.get_active() == i)
+        target = f"{ENVIRONMENTS[selected.environment]} · {selected.label}" if selected else ""
+        text(self.target, target)
+        self.connect_button.set_tooltip_text(target or None)
         self.connect_button.set_sensitive(selected is not None)
         self.edit.set_sensitive(saved)
         self.star.set_sensitive(saved)
@@ -470,13 +720,18 @@ class Manager:
         self.star.set_tooltip_text("Убрать из избранного" if favorite else "Добавить в избранное")
         style(self.star, "chosen", favorite)
         text(self.detail_name, (selected.name or selected.label) if selected else "Нет выбора")
-        parts = (
-            (selected.label, selected.group or "Без группы", AUTH[selected.auth])
-            if selected
-            else ("—", "—", "—")
-        )
-        for value, s in zip(self.values, parts):
-            text(value, s)
+        meta = ""
+        note = ""
+        if selected and self.view == "catalog":
+            meta = " · ".join(filter(None, (selected.label, selected.group, AUTH[selected.auth])))
+            if selected.last_seen:
+                meta += " · Вход: " + seen_time(selected)
+            note = selected.note or "Нет заметки"
+        text(self.detail_meta, meta)
+        prefix = "PROD · Только просмотр  —  " if selected and selected.guard else ""
+        style(self.compact_note, "env-prod", bool(prefix))
+        self.compact_note.set_text(prefix + note.replace("\n", " · "))
+        self.full_note.get_buffer().set_text(prefix + note)
 
     def warn(self, message):
         text(self.error, message)
@@ -554,7 +809,13 @@ class Manager:
         self.remove.set_visible(bool(profile))
         self.pages.set_visible_child_name("editor")
         self.name.set_text(profile.name if profile else "")
-        self.address.set_text(profile.label if profile else self.query.get_text().strip())
+        query = self.query.get_text().strip()
+        self.address.set_text(profile.label if profile else "" if "#" in query else query)
+        self.tags.set_text(", ".join(profile.tags) if profile else "")
+        self.environment.set_active(ENV_KEYS.index(profile.environment) if profile else 0)
+        self.guard.set_active(bool(profile and profile.guard))
+        self.environment_changed()
+        self.note.get_buffer().set_text(profile.note if profile else "")
         group = profile.group if profile else self.filter_group()
         self.group_combo.set_active(self.group_names.index(group) if group else -1)
         self.group.set_text(group)
@@ -571,11 +832,17 @@ class Manager:
         self.form_scroll.get_vadjustment().set_value(0)
         self.name.grab_focus()
 
+    def environment_changed(self, *_):
+        self.guard.set_visible(self.environment.get_active() == ENV_KEYS.index("prod"))
+
     def auth_changed(self, *_):
         mode = self.auth.get_active_id()
         self.keyrow.set_visible(mode == "key")
         self.retry.set_active(False)
         self.retry.set_visible(mode == "key")
+        if self.portable:
+            self.hint.set_text('Вход вручную, без местных ключей и агента.')
+            return
         self.hint.set_text(
             {
                 "key": "Сохранится только путь к закрытому ключу.",
@@ -604,14 +871,24 @@ class Manager:
             return
         try:
             auth = self.auth.get_active_id()
+            endpoint = Endpoint.parse(self.address.get_text().strip())
+            environment = ENV_KEYS[self.environment.get_active()]
+            buf = self.note.get_buffer()
+            if buf.get_char_count() > 1024:
+                raise ValueError("Заметка: до 512 единиц UTF-16.")
+            note = buf.get_text(*buf.get_bounds(), True).replace("\r\n", "\n")
+            old = self.original
             record = SSHProfile(
-                Endpoint.parse(self.address.get_text().strip()),
+                endpoint,
                 self.name.get_text().strip(),
                 self.group.get_text().strip(),
                 auth,
                 self.keyfile.get_text() if auth == "key" else "",
                 self.favorite.get_active(),
                 next(k for k, choice in self.colors.items() if choice.get_active()),
+                tags=parse_tags(self.tags.get_text()),
+                environment=environment, note=note, guard=environment == "prod" and self.guard.get_active(),
+                last_seen=old.last_seen if old and old.endpoint.identity == endpoint.identity else 0,
             )
             if self.retry.get_active() and auth == "key":
                 from vp_retry import consent, current
@@ -642,10 +919,15 @@ class Manager:
             self.finish(None)
 
     def finish(self, selected):
+        if self.portable and selected and not selected.color:
+            selected = replace(selected, color='jade')
+        original = self.original if self.editing else None
         self.editing = False
         self.rebuild_groups()
-        with self.query.handler_block(self.query_signal):
-            self.query.set_text("")
+        # Notes and the guard cannot affect a search, tag, group or environment.
+        if (not original or not selected or original.environment != selected.environment
+                or replace(original, note=selected.note, guard=selected.guard) != selected):
+            self.clear_filters()
         self.switch(self.view, selected)
 
     def back(self):
@@ -693,12 +975,20 @@ class Manager:
             self.chooser.destroy()
             self.chooser = None
         self.preview = None
-        if self.pending_import_layout is not None:
-            GLib.source_remove(self.pending_import_layout)
-            self.pending_import_layout = None
+        if self.pending_layout is not None:
+            GLib.source_remove(self.pending_layout)
+            self.pending_layout = None
+        if self.open_watch is not None:
+            GLib.source_remove(self.open_watch)
+            self.open_watch = None
         self.app.overlay.disconnect(self.resize_id)
         for signal in self.scroll_signals:
             self.adjustment.disconnect(signal)
+        # The scrolled results can outlive the overlay and retain the whole profile book.
+        self.rows.disconnect(self.selection_signal)
+        self.rows.disconnect(self.activation_signal)
+        self.results.disconnect(self.allocation_signal)
+        self.scroll.disconnect(self.viewport_signal)
         self.layer.grab_remove()
         self.layer.destroy()
         if not self.app.closed and self.origin.live and self.app.ws.focus is self.origin:
@@ -709,7 +999,9 @@ class Manager:
             return True
         if self.preview and self.preview.group.get_property("popup-shown"):
             return False
-        if self.editing and self.group_combo.get_property("popup-shown"):
+        combos = ((self.group_combo, self.environment, self.auth) if self.editing
+                  else (self.groups, self.tag_filter, self.env_filter))
+        if any(combo.get_property("popup-shown") for combo in combos):
             return False  # The menu owns arrows, Enter and Escape until it closes.
         if self.editing and focus is self.group and key == "Down" and not (ctrl or shift):
             if self.group_names:
