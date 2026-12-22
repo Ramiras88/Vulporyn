@@ -252,3 +252,17 @@ dialog entry, dialog list {color:#e9f1fb;background:#101421;} dialog row:selecte
 .diff-plus {color:#74e9c3;}
 .diff-minus {color:#ffcb86;}
 .diff-foot {padding:7px 12px;border-top:1px solid #354258;color:#bacce4;font:12px Sans;}
+.vp-update {background:#182030;color:#e5edf9;border:1px solid #3c506b;border-radius:6px;padding:5px 8px 7px;font:13px Sans;}
+.vp-update button {background:none;border:none;box-shadow:none;text-shadow:none;color:#becde3;min-height:0;min-width:0;margin:0;padding:2px 6px;border-radius:4px;font:13px Sans;}
+.vp-update button.update-title {color:#e5edf9;font-weight:bold;padding:0;}
+.vp-update button.update-icon {font:17px Sans;padding:0;min-width:23px;}
+.vp-update button:hover {background:#303e56;}
+.vp-update button.update-action {background:#5cdeb2;color:#101421;}
+.vp-update button.update-action:hover {background:#88edce;}
+.vp-update button:focus, .vp-update checkbutton:focus {outline:1px solid #88dcff;outline-offset:-1px;}
+.vp-update .update-size {color:#b1c2db;font:12px Sans;}
+.vp-update progressbar trough,.vp-update progressbar progress {min-height:3px;border:0;}
+.vp-update progressbar progress {background:#5cdeb2;}
+.vp-update scrolledwindow {border-top:1px solid #35445d;}
+.vp-update viewport {background:#182030;}
+.vp-update checkbutton {font:13px Sans;padding:2px 0;min-height:20px;}

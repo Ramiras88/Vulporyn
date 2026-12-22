@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Vulporyn Desktop for Linux. Local shell first; no connections at startup."""
+"""Vulporyn Desktop for Linux. Local shell first; release checks are opt-in."""
 
 import os
 import sys
@@ -1135,6 +1135,8 @@ def load_icon():
 
 
 class Desktop:
+    updates = update_timer = None
+    _teardown_complete = clean_exit = False
     history = None
     history_enter = None
     portable = None
@@ -1226,6 +1228,36 @@ class Desktop:
         self.new()
         self.window.show_all()
         self.activate()
+        self.schedule_updates(True)
+
+    def schedule_updates(self, enabled, delay=8):
+        if self.update_timer:
+            GLib.source_remove(self.update_timer)
+            self.update_timer = None
+        if enabled and not self.closed and not self.portable:
+            self.update_timer = GLib.timeout_add_seconds(delay, self.deferred_updates)
+
+    def deferred_updates(self):
+        self.update_timer = None
+        if not self.closed and not self.portable:
+            from vp_updates import Settings
+            if Settings(self.flags_path.with_name('updates.v1')).read().auto:
+                # Revisit local eligibility after sleep, another window's check or
+                # a visible card. Only Settings.reserve can authorize a request.
+                self.schedule_updates(True, 15 * 60)
+                self.open_updates(automatic=True)
+        return False
+
+    def open_updates(self, automatic=False):
+        if self.closed:
+            return
+        if not self.updates:
+            from vp_updates_ui import Updates
+            self.updates = Updates(self)
+        if automatic:
+            self.updates.automatic()
+        else:
+            self.updates.open()
 
     @property
     def transfers(self):
@@ -1832,6 +1864,7 @@ class Desktop:
         if self.closed:
             return
         self.closed = True
+        no_jobs = not self.jobs
         if self.history:
             self.history.close(False)
         if self.portable_panel:
@@ -1863,14 +1896,21 @@ class Desktop:
         self.ws.pages.clear()
         self.ws.page = None
         self.window.destroy()
+        self.clean_exit = no_jobs and not self.jobs and self._teardown_complete
 
     def destroyed(self, *args):
+        if self.update_timer:
+            GLib.source_remove(self.update_timer)
+            self.update_timer = None
+        if self.updates:
+            self.updates.dispose()
         if self.portable:
             self.portable.close()
         if self.tmp:
             self.tmp.cleanup()
         if Gtk.main_level():
             Gtk.main_quit()
+        self._teardown_complete = True
 
     def toggle_reconnect(self, item):
         value = item.get_active()
@@ -2214,6 +2254,7 @@ class Desktop:
             (hint("Поиск по выводу", "search"), lambda: self.run("search")),
             (self.themes_menu(), None),
             (hint("Горячие клавиши…", "keys"), self.edit_keys),
+            ("Обновления…", self.open_updates),
             ("", None),
             (hint("Разделить рядом", "horizontal"), lambda: self.split("horizontal")),
             (hint("Одна над другой", "vertical"), lambda: self.split("vertical")),
@@ -2354,6 +2395,8 @@ class Desktop:
         self.manager = Manager(self, book, beside, view or book.view)
 
     def key(self, window, event):
+        if self.updates and self.updates.focused():
+            return self.updates.keyboard(event)
         # A mouse dismissal, lock or exit can close the draft while Return
         # is auto-repeating. Swallow repeats through release, even over VTE.
         if self.history_enter and event.hardware_keycode in self.history_enter:
@@ -2591,6 +2634,11 @@ def check_installation():
         from vp_spaces_ui import SpacePanel  # noqa: F401
         from vp_sessions import request  # noqa: F401
         from vp_sessions_ui import SessionPanel  # noqa: F401
+        from vp_updates_ui import Updates  # noqa: F401
+        from vp_updates import tls_context
+        from http.client import HTTPSConnection  # noqa: F401
+        if not tls_context().cert_store_stats()['x509_ca']:
+            raise ValueError('Нет сертификатов HTTPS')
 
         if os.name == "posix":
             from termios import tcgetattr  # noqa: F401
@@ -2645,11 +2693,19 @@ def main():
         portable = open_folder()
         if portable is None:
             return
-    app = Desktop(portable)
+    run_desktop(Desktop(portable))
+
+
+def run_desktop(app):
     try:
         Gtk.main()
+        # Capture before finally: an interrupt or stray main_quit does not
+        # authorize an update. A cancelled close leaves GTK running.
+        clean = app.closed and app.clean_exit
     finally:
         app.shutdown()
+    if clean and app.updates:
+        app.updates.apply_on_exit()
 
 
 if __name__ == "__main__":

@@ -341,7 +341,7 @@ class DesktopLogic(unittest.TestCase):
     def test_check_loads_theme_and_icon_without_ssh_or_profiles(self):
         with patch.object(self.ui, "profile_file", side_effect=AssertionError):
             output = self.check()
-        self.assertIn("0.1.0", output)
+        self.assertIn("0.1.1", output)
         self.assertIn("VTE", output)
         self.assertIs(output[output.index("SSH") + 1], False)
         css = self.adapter.Gtk.CssProvider.return_value

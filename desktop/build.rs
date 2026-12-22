@@ -8,6 +8,8 @@ fn main() {
         "portable_keys.h",
         "monitor_ui.inl",
         "history_ui.inl",
+        "updates_ui.inl",
+        "../linux/desktop/vp_update_key.py",
         "../linux/desktop/vp_history_probe.py",
         "../linux/desktop/vp_monitor_probe.py",
         "workspaces.h",

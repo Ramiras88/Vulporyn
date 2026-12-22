@@ -19,6 +19,7 @@ MODULES = ('vulporyn.py vp_core.py vp_drop.py vp_files.py vp_gtk.py vp_manual.py
            'vp_monitor.py vp_monitor_probe.py vp_monitor_ui.py '
            'vp_history_probe.py vp_history.py vp_history_ui.py '
            'vp_portable.py vp_portable_ui.py vp_portable_crypto.py '
+           'vp_updates.py vp_updates_ui.py vp_update_install.py vp_update_key.py '
            'vp_import.py vp_import_ui.py vp_tabby.py vp_fix.py vp_suggest.py suggestions.tsv vp_export.py vp_retry.py jade.css jade.png').split()
 ENTRY = 'usr/share/applications/vulporyn.desktop'
 ICON = 'usr/share/icons/hicolor/128x128/apps/vulporyn.png'
@@ -50,6 +51,10 @@ def populate(root):
     for name in MODULES:
         project(SRC/name, root/APP/name)
     project(SRC/'README.md', root/'usr/share/doc/vulporyn/README.md')
+    license_file = HERE.parents[1] / 'LICENSE'
+    if license_file.is_symlink() or not license_file.is_file():
+        raise ValueError('Missing project LICENSE')
+    put(root/'usr/share/doc/vulporyn/LICENSE', license_file.read_bytes())
     project(SRC/'jade.png', root/ICON)
     project(HERE/'vulporyn.desktop', root/ENTRY)
     sp.run(['desktop-file-validate', root/ENTRY], check=True)
@@ -70,7 +75,7 @@ Section: utils
 Priority: optional
 Maintainer: Vulporyn Project <vulporyn@localhost.invalid>
 Installed-Size: {size}
-Depends: python3 (>= 3.9), python3-gi, python3-gi-cairo, gir1.2-gtk-3.0, gir1.2-vte-2.91, openssh-client
+Depends: python3 (>= 3.9), python3-gi, python3-gi-cairo, gir1.2-gtk-3.0, gir1.2-vte-2.91, openssh-client, ca-certificates
 Description: Local terminal with SSH and SFTP support
  Vulporyn Desktop opens a local shell with tabs, split panes and on-demand
  SSH connections. Transfer files between local and remote directories.
@@ -118,7 +123,16 @@ def private_runtime(root):
             continue
         put(root/'usr/lib/python3.12'/rel, path.read_bytes())
     put(root/'usr/bin/python3.12', Path('/usr/bin/python3.12').read_bytes(), 0o755)
-    libs = ['libgirepository-1.0.so.1', 'libicuuc.so.74', 'libicudata.so.74', 'libvte-2.91.so.0']
+    # Never fold the build host's local trust anchors into a redistributable image.
+    packages.add('ca-certificates')
+    certs = sp.check_output(['dpkg-query', '-L', 'ca-certificates'], text=True)
+    roots = [p for p in sorted(map(Path, certs.splitlines()))
+             if p.parent == Path('/usr/share/ca-certificates/mozilla') and p.suffix == '.crt']
+    if not roots or any(p.is_symlink() for p in roots):
+        raise ValueError('Missing package-owned CA roots')
+    put(root/APP/'mozilla.pem', b'\n'.join(p.read_bytes() for p in roots))
+    libs = ['libgirepository-1.0.so.1', 'libicuuc.so.74', 'libicudata.so.74', 'libvte-2.91.so.0',
+            'libssl.so.3', 'libcrypto.so.3']
     files = [LIB/x for x in libs] + [LIB/'girepository-1.0'/(x+'.typelib') for x in TYPELIBS]
     owners = sp.check_output(['dpkg-query', '-S', *files], text=True)
     for line in owners.splitlines():

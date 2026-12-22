@@ -3,6 +3,7 @@
 #include "ssh_client.h"
 #include "portable.h"
 #include "portable_ui.inl"
+#include "updates_ui.inl"
 extern "C" const wchar_t* ssh_program(bool force) noexcept {
   try { return vpclient::client(force).selected.c_str(); }
   catch (...) { return L""; }
@@ -454,6 +455,7 @@ static void layout(HWND h) {
     }
   }
   history_ui::relayout();
+  updates_ui::arrange(h);
   reveal();
   InvalidateRect(h, nullptr, FALSE);
 }
@@ -848,6 +850,7 @@ static void menu(HWND h) {
   AppendMenu(m, MF_POPUP, UINT_PTR(themes), L"Темы");
   AppendMenu(transfersMenu, MF_STRING|(files_compare()?MF_CHECKED:0), 50012, L"Сравнивать файлы по центру");
   AppendMenu(m, MF_POPUP, UINT_PTR(transfersMenu), L"Передачи");
+  AppendMenuW(m, MF_STRING, updates_ui::Open, L"Обновления…");
   if (!transfers::rows.empty()) AppendMenu(m, MF_STRING, 50002, L"История передач…");
   if (!tabs.empty() && (tabs[active].remote() || manual_available(cur()))) {
     monitor_ui::menu(m);
@@ -888,6 +891,7 @@ static void menu(HWND h) {
   else if (n == 7)
     keys::show(h);
   else if (n == 50061) portableFolder(h);
+  else if (n == updates_ui::Open) updates_ui::open(h);
   else if(n==50001) browseFiles(h);
   else if(n==50002) transfers::history();
   else if(n==50003) browseFiles(h, FileMode::Dual);
@@ -952,6 +956,7 @@ static void action(HWND h, int n) {
     ReleaseCapture();
   finishName(h, true);
   auto &t = tabs[active];
+  if (n == updates_ui::Open) { updates_ui::open(h); return; }
   if (n == ToggleLock) { toggleLock(h); return; }
   if (history_ui::command(h,n)) return;
   if (monitor_ui::command(h,n)) return;
@@ -1139,6 +1144,8 @@ static void tabMenu(HWND h, int i) {
   }
   AppendMenu(m, MF_SEPARATOR, 0, nullptr);
   keys::menuItem(m, ClosePage, L"Закрыть вкладку", keys::Close);
+  // The keyboard menu (Apps / Shift+F10) must reach the same modeless panel.
+  AppendMenuW(m, MF_STRING, updates_ui::Open, L"Обновления…");
   if (tabs[i].viewOnly) {
     const int disabled[] = {Duplicate, SideBySide, Stacked, Reconnect, Beside, SendFiles,
                             SendFolders, SendClipboard, ClosePage, ClosePane, QuickCopyFiles,
@@ -1612,6 +1619,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       dirty = true;
     return 0;
   case WM_TIMER:
+    if (updates_ui::timer(h, w)) return 0;
     if (w == monitor_ui::Timer) { monitor_ui::tick(h); return 0; }
     if (w == retry_ui::Timer) { retry_ui::sync(h,true); return 0; }
     if (w == completion::Timer) {
@@ -1659,6 +1667,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     if (!l && w==50023) { output_search::open(h);return 0; }
     if (!l && output_search::current) return 0;
+    if (!l && w == updates_ui::Open) { updates_ui::open(h); return 0; }
     if (!l && w==50061) { portableFolder(h);return 0; }
     if (!l && history_ui::command(h,int(w))) return 0;
     if (!l && monitor_ui::command(h,int(w))) return 0;
@@ -1930,6 +1939,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       DestroyWindow(h);
     return 0;
   case WM_DESTROY:
+    updates_ui::stop(h);
     KillTimer(h,monitor_ui::Timer);
     monitor_ui::panes.clear();
     retry_ui::interrupt(h);
@@ -2001,8 +2011,11 @@ extern "C" int window_main(bool cmd, bool openingPortable) {
   ShowWindow(h, SW_SHOW);
   UpdateWindow(h);
   keys::load();
+  updates_ui::start(h);
   MSG msg{};
-  while (GetMessage(&msg, nullptr, 0, 0) > 0) {
+  BOOL received;
+  while ((received = GetMessage(&msg, nullptr, 0, 0)) > 0) {
+    if (updates_ui::filter(h,msg)) continue;
     if (history_ui::filter(h,msg)) continue;
     if (msg.hwnd == h && msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE && retry_ui::escape(h)) {
       continue;
@@ -2033,6 +2046,8 @@ extern "C" int window_main(bool cmd, bool openingPortable) {
     TranslateMessage(&msg);
     DispatchMessage(&msg);
   }
+  // Neither GetMessage failure nor a premature WM_QUIT authorizes installation.
+  updates_ui::finish(received == 0 && msg.wParam == 0 && !IsWindow(h));
   if (SUCCEEDED(ole))
     OleUninitialize();
   for (auto &t : tabs) {

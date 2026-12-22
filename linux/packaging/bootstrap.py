@@ -10,14 +10,20 @@ USR = HERE.parent.parent
 LIB = USR / 'lib'
 if Path(sys.prefix).resolve() != USR or not (sys.flags.isolated and sys.flags.no_site):
     raise SystemExit('Vulporyn: expected the private AppImage interpreter')
-for key in ('APPDIR', 'APPIMAGE', 'ARGV0', 'OWD', 'APPIMAGE_EXTRACT_AND_RUN'):
+if not sys.argv[1:] and 'VULPORYN_PROD_LOGIN' not in os.environ:
+    # Capture kernel-backed identity only in this interpreter, not in children.
+    sys.path.insert(0, str(HERE))
+    import vp_update_install
+    vp_update_install.capture()
+for key in ('APPDIR', 'APPIMAGE', 'ARGV0', 'OWD', 'APPIMAGE_EXTRACT_AND_RUN', 'TARGET_APPIMAGE'):
     os.environ.pop(key, None)
 
 if sys.argv[1:] in ([], ['--check']):
     # Preload by absolute name only in this process. In particular, do not export
     # private ICU, GI or VTE versions to programs started in the new terminal.
     try:
-        for lib in ('libgirepository-1.0.so.1', 'libicudata.so.74', 'libicuuc.so.74',
+        for lib in ('libcrypto.so.3', 'libssl.so.3',
+                    'libgirepository-1.0.so.1', 'libicudata.so.74', 'libicuuc.so.74',
                     'libvte-2.91.so.0'):
             ctypes.CDLL(str(LIB / lib), mode=ctypes.RTLD_GLOBAL)
         repo = ctypes.CDLL(str(LIB / 'libgirepository-1.0.so.1'))

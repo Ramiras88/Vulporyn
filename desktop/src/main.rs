@@ -4,6 +4,7 @@ mod palette;
 mod session;
 mod ssh;
 mod ssh_import;
+mod updates;
 use session::{Cell, Session};
 use std::{path::PathBuf, ptr, slice};
 struct Tab {
@@ -230,9 +231,15 @@ fn main() {
         let _ = std::env::set_current_dir(home);
     }
     let portable = std::env::args_os().skip(1).any(|a| a == "--portable-open");
+    if !portable {
+        updates::initialize();
+    }
     let result = unsafe { window_main(cmd, portable) };
     if portable {
         ssh::clear_portable_trust();
+    }
+    if !updates::finish(result == 0) && result == 0 {
+        std::process::exit(6);
     }
     std::process::exit(result)
 }

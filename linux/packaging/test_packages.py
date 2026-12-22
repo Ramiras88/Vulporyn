@@ -28,6 +28,21 @@ class Launch(unittest.TestCase):
 
 
 class Distribution(unittest.TestCase):
+    def test_update_payload(self):
+        import build
+        expected = {p.name for p in SRC.glob('vp_*.py')} | {
+            'vulporyn.py', 'jade.css', 'jade.png', 'suggestions.tsv'}
+        self.assertCountEqual(build.MODULES, expected)
+        self.assertTrue({'vp_updates.py', 'vp_updates_ui.py', 'vp_update_key.py',
+                         'vp_update_install.py'} <= set(build.MODULES))
+        bootstrap = (HERE / 'bootstrap.py').read_text('utf8')
+        self.assertLess(bootstrap.index('capture()'), bootstrap.index('os.environ.pop'))
+        self.assertIn(build.RUNTIME_SHA, (SRC / 'vp_update_install.py').read_text('utf8'))
+        self.assertIn('ca-certificates', (HERE / 'build.py').read_text('utf8'))
+        for lib in ('libssl.so.3', 'libcrypto.so.3'):
+            self.assertIn(lib, (HERE / 'bootstrap.py').read_text('utf8'))
+            self.assertIn(lib, (HERE / 'build.py').read_text('utf8'))
+
     def test_retry_payload(self):
         import build
         self.assertIn('vp_retry.py', build.MODULES)
@@ -102,6 +117,8 @@ class Distribution(unittest.TestCase):
         self.assertCountEqual(build.MODULES, expected)
         for module in sorted(expected):
             self.assertEqual((tree/'usr/share/vulporyn'/module).read_bytes(), (SRC/module).read_bytes())
+        self.assertEqual((tree/'usr/share/doc/vulporyn/LICENSE').read_bytes(),
+                         (HERE.parents[1]/'LICENSE').read_bytes())
         self.assertFalse(any(tree.rglob('workspaces.v1')))
         self.assertFalse(any(tree.rglob('commands.v1')))
         self.assertFalse(any(tree.rglob('session-view')))
@@ -125,7 +142,7 @@ class Distribution(unittest.TestCase):
             deb, = out.glob('*.deb')
             info = sp.check_output(['dpkg-deb', '-f', deb], text=True)
             for field in ['Package: vulporyn', 'Version: ' + VERSION, 'Architecture: amd64',
-                          'python3-gi', 'gir1.2-vte-2.91', 'openssh-client']:
+                          'python3-gi', 'gir1.2-vte-2.91', 'openssh-client', 'ca-certificates']:
                 self.assertIn(field, info)
             root = Path(tmp) / 'unpacked'
             sp.run(['dpkg-deb', '-R', deb, root], check=True)
@@ -171,6 +188,12 @@ class Distribution(unittest.TestCase):
             self.assertEqual((tree/'vulporyn.desktop').read_bytes(), (HERE/'vulporyn.desktop').read_bytes())
             self.assertTrue((tree/'usr/bin/python3.12').is_file())
             self.assertTrue((tree/'usr/lib/libvte-2.91.so.0').is_file())
+            for name in ('libssl.so.3', 'libcrypto.so.3'):
+                self.assertTrue((tree/'usr/lib'/name).is_file())
+            import ssl
+            trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            trust.load_verify_locations(cafile=str(tree/'usr/share/vulporyn/mozilla.pem'))
+            self.assertGreater(trust.cert_store_stats()['x509_ca'], 0)
             self.assertFalse(any(tree.rglob('*.pyc')))
             self.assertFalse(any(tree.rglob('*.sh')))
             self.assertFalse(any(tree.rglob('ssh-profiles.v1')))

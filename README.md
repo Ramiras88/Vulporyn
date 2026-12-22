@@ -2,7 +2,7 @@
 
 Бесплатный терминал для Windows и Linux. Откройте локальную оболочку и SSH-сеансы в соседних вкладках, сравните конфигурации на двух серверах и проверьте нагрузку, не переключаясь между программами.
 
-[Скачать для Windows и Linux](https://github.com/Ramiras88/Vulporyn/releases/tag/v0.1.0) · [Руководство и горячие клавиши](FEATURES.md)
+[Скачать для Windows и Linux](https://github.com/Ramiras88/Vulporyn/releases/tag/v0.1.1) · [Руководство и горячие клавиши](FEATURES.md)
 
 ![Linux Mint: вкладки Bash и двух SSH-сеансов, под терминалом открыто сравнение с локальным файлом](branding/Vulporyn-terminal.png)
 
@@ -19,9 +19,9 @@
 
 [Примеры работы, скриншоты и ограничения →](FEATURES.md)
 
-## Скачать 0.1.0
+## Скачать 0.1.1
 
-[**Linux Mint · DEB**](https://github.com/Ramiras88/Vulporyn/releases/download/v0.1.0/Vulporyn-0.1.0-amd64.deb)  ·  [**Windows · ZIP**](https://github.com/Ramiras88/Vulporyn/releases/download/v0.1.0/Vulporyn-0.1.0-win64-Lite.zip)  ·  [AppImage](https://github.com/Ramiras88/Vulporyn/releases/download/v0.1.0/Vulporyn-0.1.0-x86_64.AppImage)  ·  [Linux tar.gz](https://github.com/Ramiras88/Vulporyn/releases/download/v0.1.0/Vulporyn-0.1.0-linux-desktop.tar.gz)  ·  [SHA-256](https://github.com/Ramiras88/Vulporyn/releases/download/v0.1.0/Vulporyn-0.1.0-SHA256SUMS.txt)
+[**Linux Mint · DEB**](https://github.com/Ramiras88/Vulporyn/releases/download/v0.1.1/Vulporyn-0.1.1-amd64.deb)  ·  [**Windows · ZIP**](https://github.com/Ramiras88/Vulporyn/releases/download/v0.1.1/Vulporyn-0.1.1-win64-Lite.zip)  ·  [AppImage](https://github.com/Ramiras88/Vulporyn/releases/download/v0.1.1/Vulporyn-0.1.1-x86_64.AppImage)  ·  [Linux tar.gz](https://github.com/Ramiras88/Vulporyn/releases/download/v0.1.1/Vulporyn-0.1.1-linux-desktop.tar.gz)  ·  [SHA-256](https://github.com/Ramiras88/Vulporyn/releases/download/v0.1.1/Vulporyn-0.1.1-SHA256SUMS.txt)
 
 <details>
 <summary>Установка, обновление и проверка загрузки</summary>
@@ -33,18 +33,20 @@
 | Linux x86_64 без установки | В свойствах **AppImage** разрешите выполнение. Без FUSE используйте `--appimage-extract-and-run`. Нужны совместимые glibc и GTK 3. |
 | Linux с системными библиотеками | Распакуйте **tar.gz** и выполните `./vulporyn` из папки `Vulporyn`. Нужны Python, PyGObject, GTK 3 и VTE. [Зависимости и запуск](linux/desktop/README.md). |
 
-**При обновлении** закройте Vulporyn и сохраните копию настроек: обычно `~/.config/vulporyn` в Linux и `%LOCALAPPDATA%\Vulporyn` в Windows. Установите DEB поверх прежнего пакета или распакуйте ZIP в новую папку. При откате восстановите копию: старый клиент может не прочитать новые поля профиля.
+**Переход с 0.1.0 — вручную.** Перед установкой закройте Vulporyn и сохраните копию настроек: обычно `~/.config/vulporyn` в Linux и `%LOCALAPPDATA%\Vulporyn` в Windows. Установите DEB поверх прежнего пакета или распакуйте ZIP в новую папку. При откате восстановите копию: старый клиент может не прочитать новые поля профиля.
+
+**Начиная с 0.1.1** откройте `⌄ → Обновления… → Проверить`. Проверка раз в сутки выключена по умолчанию. В Windows Lite и совместимом AppImage после проверки подписи можно выбрать «Обновить при выходе». DEB и tar.gz устанавливаются вручную. [Установка и откат](FEATURES.md#updates).
 
 **Проверка SHA-256.** Скачайте файл контрольных сумм в папку с пакетом. В Linux выполните команду ниже и убедитесь, что напротив вашего файла стоит `OK` или «ЦЕЛ».
 
 ```bash
-sha256sum --check --ignore-missing Vulporyn-0.1.0-SHA256SUMS.txt
+sha256sum --check --ignore-missing Vulporyn-0.1.1-SHA256SUMS.txt
 ```
 
 В PowerShell сравните результат с контрольной суммой ZIP:
 
 ```powershell
-Get-FileHash .\Vulporyn-0.1.0-win64-Lite.zip -Algorithm SHA256
+Get-FileHash .\Vulporyn-0.1.1-win64-Lite.zip -Algorithm SHA256
 ```
 
 </details>
@@ -107,7 +109,8 @@ Vulporyn открывается как обычный терминал. Файл
 - [x] Windows Lite, Linux Desktop и отдельная консольная TUI для Linux.
 - [x] Каталог SSH, передача, редактирование и сравнение файлов, мониторинг серверов в Desktop.
 - [x] Переносимые настройки и отключаемые подсказки команд.
-- [ ] Опциональный ИИ-помощник с поддержкой локальных моделей. В 0.1.0 встроенного ИИ нет.
+- [x] Проверка и загрузка подписанных обновлений в Desktop.
+- [ ] Опциональный ИИ-помощник с поддержкой локальных моделей. В 0.1.1 встроенного ИИ нет.
 - [ ] Дальнейшее сокращение времени запуска и расхода памяти.
 
 ## Документация и обратная связь
