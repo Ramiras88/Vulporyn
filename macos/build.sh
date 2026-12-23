@@ -26,6 +26,23 @@ if [[ $(uname -m) == x86_64 ]]; then
   pin "$core" homebrew-core fbb6990e8a9d2d0409e14eb9d0c6d728ddf4b1ab
 fi
 brew install --force-bottle python@3.14 pygobject3 vte3 gobject-introspection
+if [[ $(uname -m) == x86_64 ]]; then
+  # VTE 0.84.1 needs ABI 34. Hosted images may already have simdutf 9.1
+  # for Node. Keep it intact and add only the missing 9.0 runtime alongside.
+  abi="$(brew --prefix simdutf)/lib/libsimdutf.34.dylib"
+  if [[ ! -f "$abi" ]]; then
+    brew fetch --bottle-tag=sonoma simdutf
+    bottle=$(brew --cache --bottle-tag=sonoma simdutf)
+    printf '%s  %s\n' 4f593577ae6fd8b39823ee31614b4680c231294120e57ebcdb1ec2541ec44b85 "$bottle" | shasum -a 256 -c -
+    tar -xzf "$bottle" -C "$work" simdutf/9.0.0/lib
+    lib="$work/simdutf/9.0.0/lib/libsimdutf.34.dylib"
+    lipo -verify_arch x86_64 "$lib"
+    test ! -L "$abi"
+    cp -nL "$lib" "$abi"
+    cmp "$lib" "$abi"
+  fi
+  otool -L "$(brew --prefix vte3)/lib/libvte-2.91.0.dylib" | grep -F 'libsimdutf.34.dylib'
+fi
 "$(brew --prefix python@3.14)/bin/python3.14" -m venv --system-site-packages "$work/env"
 py="$work/env/bin/python"
 "$py" -Im pip install --only-binary=:all: pyinstaller==6.22.3
