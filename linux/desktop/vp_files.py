@@ -3,6 +3,7 @@
 import hashlib
 import os
 import posixpath
+import sys
 import threading
 import time
 import unicodedata
@@ -402,9 +403,10 @@ class Transfers:
         if not names or blocked(self.app, source, target):
             return
         local_pin = None
-        if export is not None:
-            if target is not None or edit_path or not export(source, start):
-                return
+        if export is not None and (target is not None or edit_path or not export(source, start)):
+            return
+        # macOS has no XDS path: pin chooser and panel destinations too.
+        if export is not None or (sys.platform == 'darwin' and (not target or target.remote is None)):
             try:
                 local_pin = vp_export.directory(dest)
             except (OSError, ValueError):
@@ -496,9 +498,9 @@ class Transfers:
             return
         if binding != [p.socket if p else None for p in (source, target)]:
             return
-        if export is not None:
+        if local_pin is not None:
             try:
-                if not export(source, start) or vp_export.directory(dest) != local_pin:
+                if (export is not None and not export(source, start)) or vp_export.directory(dest) != local_pin:
                     return
             except (OSError, ValueError):
                 return
@@ -631,7 +633,7 @@ class Transfers:
             sides = (job.source, job.target)
             stale = any(p and (p.remote is not argv or not p.ready())
                         for p, argv in zip(sides, (job.src_argv, job.dst_argv)))
-            if job.resuming or job.local_pin:
+            if job.resuming or (job.local_pin and (job.src_argv or job.dst_argv)):
                 try:
                     stale |= tuple(map(_binding, sides)) != tuple(zip(job.keys, job.pins))
                 except (ValueError, OSError):

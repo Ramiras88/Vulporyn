@@ -451,7 +451,35 @@ def parse_sources(data: bytes) -> tuple[str, list[Candidate]]:
     raise ValueError('Не удалось определить формат файла SSH.')
 
 
+def _read_darwin(path):
+    from vp_export import darwin_directory, darwin_mount
+
+    if not path.name or '..' in path.parts:
+        raise ValueError('Некорректный путь.')
+    with darwin_directory(str(path.parent)) as (parent, mount):
+        # Refuse special files before opening. Recheck the descriptor before
+        # reading: the directory entry could have changed since lstat.
+        before = os.lstat(path.name, dir_fd=parent)
+        if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= LIMIT:
+            raise ValueError('Проверьте тип и размер файла.')
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(path.name, flags, dir_fd=parent)
+        with os.fdopen(fd, 'rb') as source:
+            opened = os.fstat(fd)
+            if (not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened)
+                    or darwin_mount(fd) != mount):
+                raise ValueError('Файл заменён.')
+            data = source.read(before.st_size + 1)
+            after = os.fstat(fd)
+            if (len(data) != before.st_size or before.st_size != after.st_size
+                    or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
+                raise ValueError('Файл изменился.')
+            return data
+
+
 def _read_local(path):
+    if sys.platform == 'darwin':
+        return _read_darwin(path)
     if sys.platform == 'win32':  # Offline parser tests on the Windows build host.
         return _read_book(path, LIMIT)
     if sys.platform != 'linux':

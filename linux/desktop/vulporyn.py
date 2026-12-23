@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Vulporyn Desktop for Linux. Local shell first; release checks are opt-in."""
+"""Vulporyn Desktop for Linux and macOS. Local shell first; release checks are opt-in."""
 
 import os
 import sys
@@ -33,7 +33,20 @@ from vp_core import (  # noqa: E402
 )
 
 
+if sys.platform == 'darwin':
+    import vp_darwin
+    vp_darwin.setup()
+    VERSION = '0.1.2'
+
+
+def parent_executable():
+    pid = os.getppid()
+    return vp_darwin.executable(pid) if sys.platform == 'darwin' else f'/proc/{pid}/exe'
+
+
 def askpass_path():
+    if sys.platform == 'darwin' and getattr(sys, 'frozen', False):
+        return Path(sys.executable)
     if sys.flags.no_site and (HERE / "bootstrap.py").is_file():
         return HERE.parents[2] / "AppRun"
     return HERE / "vulporyn"
@@ -47,7 +60,7 @@ if login_target:
 
     try:
         if (not stat.S_ISFIFO(os.fstat(1).st_mode) or os.getppid() <= 1
-                or not os.path.samefile(f"/proc/{os.getppid()}/exe", "/usr/bin/ssh")):
+                or not os.path.samefile(parent_executable(), "/usr/bin/ssh")):
             sys.exit(1)
     except OSError:
         sys.exit(1)
@@ -158,7 +171,8 @@ from vp_drop import attach_drop, attach_tab_hover, blocked, notice  # noqa: E402
 
 def shell():
     preferred = os.environ.get("SHELL", "")
-    for path in (preferred, "/bin/bash", "/bin/sh"):
+    fallback = '/bin/zsh' if sys.platform == 'darwin' else '/bin/bash'
+    for path in (preferred, fallback, "/bin/sh"):
         if os.path.isabs(path) and os.path.isfile(path) and os.access(path, os.X_OK):
             return path
     raise RuntimeError("Не найдена локальная оболочка")
@@ -302,7 +316,7 @@ class Pane:
         else:
             self.control_dir = Path(self.app.runtime()) / os.urandom(5).hex()
             self.control_dir.mkdir(mode=0o700)
-            if Path(self.program).name == "bash":
+            if sys.platform != "darwin" and Path(self.program).name == "bash":
                 self.start_events()
                 if self.event_fd is not None:
                     from vp_fix import prepare
@@ -469,7 +483,8 @@ class Pane:
     def cwd(self):
         if self.pid and self.live and not self.endpoint:
             try:
-                path = os.readlink(f"/proc/{self.pid}/cwd")
+                path = (vp_darwin.cwd(self.pid) if sys.platform == 'darwin'
+                        else os.readlink(f"/proc/{self.pid}/cwd"))
                 if os.path.isabs(path) and os.path.isdir(path):
                     return path
             except OSError:
@@ -505,6 +520,8 @@ class Pane:
         """Pin the foreground owner, not a profile, file cache or terminal text."""
         from vp_sessions import identity
 
+        if sys.platform == 'darwin':
+            return None  # Linux peer verification requires procfs and SO_PEERCRED.
         ws = self.app.ws
         page = ws.owner(self)
         if (self.app.closed or not page or page.locked or not self.live or self.ended
@@ -1228,7 +1245,8 @@ class Desktop:
         self.new()
         self.window.show_all()
         self.activate()
-        self.schedule_updates(True)
+        if sys.platform != 'darwin':
+            self.schedule_updates(True)
 
     def schedule_updates(self, enabled, delay=8):
         if self.update_timer:
@@ -2263,6 +2281,9 @@ class Desktop:
             ("", None),
             (hint("Закрыть вкладку", "close_tab"), lambda: self.close_page(page)),
         ]
+        if sys.platform == 'darwin':
+            items = [(title, fn) for title, fn in items
+                     if fn not in (self.portable_menu, self.open_updates)]
         if self.suggestions and pane and pane.suggest:
             mute = Gtk.CheckMenuItem.new_with_label("Без подсказок в этой области")
             mute.set_active(pane.suggest.muted)
@@ -2422,6 +2443,14 @@ class Desktop:
         if not p or self.closed:
             return False
         state = event.state
+        if (sys.platform == 'darwin' and state & (Gdk.ModifierType.META_MASK | Gdk.ModifierType.MOD2_MASK)
+                and not state & (CTRL | ALT) and window.get_focus() == p.term
+                and not any((self.commands, self.search, self.editor, self.manager, self.spaces,
+                             self.sessions, self.compact, self.quick, self.diff))):
+            cmd = vp_darwin.shortcut(chr(Gdk.keyval_to_unicode(event.keyval)), bool(state & SHIFT))
+            if cmd:
+                self.run(cmd)
+                return True
         key = shortcut_key(window, event)
         if self.commands:
             return self.commands.keyboard(window.get_focus(), event, key)
@@ -2637,7 +2666,7 @@ def check_installation():
         from vp_updates_ui import Updates  # noqa: F401
         from vp_updates import tls_context
         from http.client import HTTPSConnection  # noqa: F401
-        if not tls_context().cert_store_stats()['x509_ca']:
+        if sys.platform != 'darwin' and not tls_context().cert_store_stats()['x509_ca']:
             raise ValueError('Нет сертификатов HTTPS')
 
         if os.name == "posix":
@@ -2663,8 +2692,8 @@ def check_installation():
 
 
 def main():
-    if not sys.platform.startswith("linux"):
-        sys.exit("Linux Desktop: запустите в графическом сеансе Linux.")
+    if sys.platform != 'darwin' and not sys.platform.startswith("linux"):
+        sys.exit("Vulporyn Desktop: запустите в графическом сеансе Linux или macOS.")
     if not Gdk.Screen.get_default():
         sys.exit("Графический сеанс не найден. Для консоли используйте отдельную версию TUI.")
     if sys.argv[1:] == ["--check"]:
@@ -2687,6 +2716,8 @@ def main():
     GLib.set_application_name("Vulporyn")
     portable = None
     if sys.argv[1:] == ['--portable-open']:
+        if sys.platform == 'darwin':
+            sys.exit('Переносной режим недоступен в предварительной версии для macOS.')
         from vp_portable_ui import open_folder
 
         init_style()

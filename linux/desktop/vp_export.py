@@ -3,8 +3,11 @@
 import os
 import posixpath
 import re
+import sys
+from contextlib import contextmanager
 from ctypes import (CDLL, POINTER, byref, c_char_p, c_int, c_ulong, c_void_p, py_object,
                     pythonapi, string_at)
+from functools import cache
 from urllib.parse import unquote_to_bytes
 
 XDS = "XdndDirectSave0"
@@ -35,7 +38,67 @@ def local_mount(mount_id, lines):
     raise ValueError("Не удалось подтвердить локальную файловую систему")
 
 
+@cache
+def _darwin_binding():
+    # Darwin sys/mount.h, 64-bit inode ABI. Never interpret a legacy statfs.
+    import ctypes as ct
+
+    class StatFS(ct.Structure):
+        _fields_ = [('bsize', ct.c_uint32), ('iosize', ct.c_int32),
+                    ('counts', ct.c_uint64 * 5), ('fsid', ct.c_int32 * 2),
+                    ('owner', ct.c_uint32), ('type', ct.c_uint32),
+                    ('flags', ct.c_uint32), ('subtype', ct.c_uint32),
+                    ('name', ct.c_char * 16), ('mount_paths', ct.c_char * 2048),
+                    ('reserved', ct.c_uint32 * 8)]
+
+    lib = CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    symbol = {'arm64': 'fstatfs', 'x86_64': 'fstatfs$INODE64'}.get(os.uname().machine)
+    query = getattr(lib, symbol, None) if symbol else None
+    if query is None:
+        raise OSError('Нет сведений о точке монтирования')
+    query.argtypes = [c_int, POINTER(StatFS)]
+    query.restype = c_int
+    return query, StatFS
+
+
+def _darwin_statfs(fd):
+    import ctypes as ct
+
+    query, StatFS = _darwin_binding()
+    info = StatFS()
+    if query(fd, byref(info)) != 0:
+        raise OSError(ct.get_errno(), 'Не удалось проверить файловую систему')
+    return info.name, info.flags, tuple(info.fsid)
+
+
+def darwin_mount(fd):
+    kind, flags, fsid = _darwin_statfs(fd)
+    if kind != b'apfs' or not flags & 0x1000 or not any(fsid):  # MNT_LOCAL
+        raise ValueError('Не удалось подтвердить локальную файловую систему APFS')
+    return fsid
+
+
+@contextmanager
+def darwin_directory(path):
+    if not path.startswith('/') or path.startswith('//') or posixpath.normpath(path) != path:
+        raise ValueError('Некорректный путь')
+    fd = None
+    try:
+        for name in ('/', *filter(None, path.split('/'))):
+            parent = fd
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            if parent is not None:
+                os.close(parent)
+            mount = darwin_mount(fd)
+        yield fd, mount
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def mount_id(fd):
+    if sys.platform == 'darwin':
+        return darwin_mount(fd)
     with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
         for line in info:
             if line.startswith(b"mnt_id:"):
@@ -45,6 +108,12 @@ def mount_id(fd):
 
 def directory(path):
     """Never resolve a symlink or descend through an unknown mount."""
+    if sys.platform == 'darwin':
+        with darwin_directory(path) as (fd, mount):
+            if not os.access('.', os.W_OK | os.X_OK, dir_fd=fd):
+                raise PermissionError('Нет прав на запись')
+            info = os.fstat(fd)
+            return path, mount, info.st_dev, info.st_ino
     if not path.startswith("/") or posixpath.normpath(path) != path or path.startswith("//"):
         raise ValueError("Некорректный путь")
     with open("/proc/self/mountinfo", "rb") as mounts:
@@ -77,6 +146,8 @@ def check_directory(path, fd, pin):
     elif path.startswith(base.rstrip("/") + "/"):
         if mount_id(fd) != mount:
             raise OSError("Вложенная точка монтирования")
+    elif sys.platform == 'darwin':
+        darwin_mount(fd)  # Ancestors can be on another local APFS volume.
     else:
         with open("/proc/self/mountinfo", "rb") as mounts:
             local_mount(mount_id(fd), mounts)

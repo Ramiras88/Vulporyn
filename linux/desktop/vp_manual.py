@@ -83,6 +83,8 @@ fi
 
 
 def shell_args(program, directory, *, events=False):
+    if sys.platform == 'darwin':
+        return [program, '-l'] if Path(program).name in ('zsh', 'bash') else [program]
     manual = Path(SSH).is_file() and os.environ.get("VULPORYN_MANUAL_SSH") != "0"
     if Path(program).name != "bash" or not (manual or events):
         return [program]
