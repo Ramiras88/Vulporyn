@@ -53,8 +53,8 @@ export LANG=en_US.UTF-8
 export VP_BUILD_CRYPTO="$(brew --prefix openssl@3)/lib/libcrypto.3.dylib"
 test -s "$VP_BUILD_CRYPTO"
 "$py" -IB macos/portable_smoke.py
-"$py" -IB macos/zsh_smoke.py
 "$py" -IB macos/test_updates_mac.py
+"$py" -IB macos/zsh_smoke.py
 "$py" -IB linux/desktop/vulporyn.py --check
 "$py" -IBu macos/gui_smoke.py
 icons="$work/jade.iconset"

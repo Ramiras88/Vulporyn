@@ -34,6 +34,28 @@ function fixture_probe {
 }
 zle -N fixture_probe
 bindkey '^]' fixture_probe
+function fixture_state {
+    local flag
+    for flag in monitor zle xtrace allexport; do
+        [[ -o $flag ]] && print -r -- "VP_OPT_$flag" >&2
+    done
+    (( ${+__vp_epoch} )) && print VP_EPOCH >&2
+    [[ -n ${__vp_fd-} ]] && print VP_FD >&2
+    zle -l | grep -q '^zle-line-init$' && print VP_INIT >&2
+    zmodload -e zsh/system && print VP_SYSTEM >&2
+    return 0
+}
+precmd_functions+=(fixture_state)
+functions[fixture_begin]=$functions[__vp_begin]
+function __vp_begin {
+    print VP_BEGIN >&2
+    [[ $CONTEXT == start ]] && print VP_START >&2
+    [[ -o monitor ]] && print VP_MON >&2
+    [[ $ZSH_SUBSHELL == 0 && -z $BUFFER && -z ${__vp_fd-} ]] && print VP_CLEAR >&2
+    fixture_begin
+    [[ -n ${__vp_fd-} ]] && print VP_ARMED >&2
+    return 0
+}
 if [[ $ZDOTDIR == "$HOME/config" && $fixture_env == 1 && -o login && -z ${VULPORYN_ZDOTDIR+x} ]]; then
     print -r -- LOGIN > "$FIXTURE_EVENTS"
 fi
@@ -73,7 +95,26 @@ def run(home):
                 os._exit(127)
         pane.pid = child
         pane.term.get_pty.return_value.get_fd.return_value = master
-        exercise(pane, master)
+        try:
+            exercise(pane, master)
+        except AssertionError:
+            # Only fixed markers, never raw terminal contents or input.
+            import re
+            data = bytearray()
+            while len(data) < 32768 and select.select([master], [], [], .1)[0]:
+                try:
+                    block = os.read(master, 2048)
+                except OSError:
+                    break
+                if not block:
+                    break
+                data.extend(block)
+            markers = re.findall(rb'VP_(?:OPT_(?:monitor|zle|xtrace|allexport)|EPOCH|FD|INIT|SYSTEM|BEGIN|START|MON|CLEAR|ARMED)|'
+                                 rb'parse error|command not found|bad file descriptor|no such file|'
+                                 rb'unsupported option|not found|bad option|read-only variable|'
+                                 rb'__vp_[a-z]+:[0-9]+|can.t load module|function definition file not found', data)
+            print('ZLE markers:', markers[:25], flush=True)
+            raise
         os.write(master, b'exit 0\r')
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
