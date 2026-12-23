@@ -46,6 +46,21 @@ function fixture_state {
     return 0
 }
 precmd_functions+=(fixture_state)
+functions[fixture_emit]=$functions[__vp_emit]
+function __vp_emit {
+    print VP_EMIT >> "$HOME/trace"
+    fixture_emit "$@"
+    local rc=$?
+    print "VP_SENT_$rc" >> "$HOME/trace"
+    return $rc
+}
+functions[fixture_start]=$functions[__vp_begin]
+function __vp_begin {
+    print VP_BEGIN >> "$HOME/trace"
+    fixture_start
+    [[ -n ${__vp_fd-} ]] && print VP_ARMED >> "$HOME/trace"
+    return 0
+}
 if [[ $ZDOTDIR == "$HOME/config" && $fixture_env == 1 && -o login && -z ${VULPORYN_ZDOTDIR+x} ]]; then
     print -r -- LOGIN > "$FIXTURE_EVENTS"
 fi
@@ -104,6 +119,13 @@ def run(home):
                                  rb'unsupported option|not found|bad option|read-only variable|'
                                  rb'__vp_[a-z]+:[0-9]+|can.t load module|function definition file not found', data)
             print('ZLE markers:', markers[:25], flush=True)
+            if (home / 'trace').exists():
+                print('ZLE calls:', re.findall(rb'VP_(?:EMIT|SENT_\d+|BEGIN|ARMED)',
+                                                (home / 'trace').read_bytes())[:24], flush=True)
+            try:
+                print('Queued event bytes:', len(os.read(fd, 512)), flush=True)
+            except BlockingIOError:
+                print('No pending event', flush=True)
             raise
         os.write(master, b'exit 0\r')
         deadline = time.monotonic() + 5

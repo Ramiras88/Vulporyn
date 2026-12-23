@@ -28,6 +28,7 @@ phase = "runner admission"
 
 def require(condition):
     if not condition:
+        print('Fixture assertion at', sys._getframe(1).f_lineno, flush=True)
         raise AssertionError
 
 
@@ -129,7 +130,17 @@ def monitor_session(root, client, control, profile, files):
     pane.monitor_session = monitor.register_darwin(pane)
     master = monitor.darwin_master(pane)
     require(master is not None and not (root / 'requests').exists())
-    worker = monitor.Collector(master)
+    class CheckedCollector(monitor.Collector):
+        def _darwin(self):
+            try:
+                super()._darwin()
+            except (OSError, ValueError) as exc:
+                tb = exc.__traceback__
+                while tb.tb_next:
+                    tb = tb.tb_next
+                print('Monitor stage:', tb.tb_lineno, type(exc).__name__, getattr(exc, 'errno', None), flush=True)
+                raise
+    worker = CheckedCollector(master)
     # One TCP accept is enforced externally. Also count attempted connections
     # and subprocesses, including failed attempts, inside the worker.
     events = []
