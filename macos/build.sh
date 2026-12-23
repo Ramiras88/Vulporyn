@@ -9,6 +9,22 @@ mkdir -p "$out"
 app="$out/Vulporyn.app"
 name="Vulporyn-0.1.2-preview-macos-$(uname -m)"
 export HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+if [[ $(uname -m) == x86_64 ]]; then
+  # Last known complete Intel bottle set. Only in this disposable runner.
+  export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_FROM_API=1
+  export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+  brew_repo=$(brew --repository)
+  core="$brew_repo/Library/Taps/homebrew/homebrew-core"
+  pin() {
+    local dir=$1 repo=$2 rev=$3
+    if [[ ! -d "$dir/.git" ]]; then git init "$dir"; fi
+    git -C "$dir" fetch --no-tags --depth=1 "https://github.com/Homebrew/$repo.git" "$rev"
+    git -C "$dir" checkout --detach "$rev"
+    test "$(git -C "$dir" rev-parse HEAD)" = "$rev"
+  }
+  pin "$brew_repo" brew 7b335b6267964663b5dfcefd09ec394747caab05
+  pin "$core" homebrew-core fbb6990e8a9d2d0409e14eb9d0c6d728ddf4b1ab
+fi
 brew install --force-bottle python@3.14 pygobject3 vte3 gobject-introspection
 "$(brew --prefix python@3.14)/bin/python3.14" -m venv --system-site-packages "$work/env"
 py="$work/env/bin/python"

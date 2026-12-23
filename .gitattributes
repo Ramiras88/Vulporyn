@@ -1,4 +1,5 @@
 linux/*.sh text eol=lf
+macos/*.sh text eol=lf
 linux/tui/* text eol=lf
 linux/desktop/* text eol=lf
 linux/desktop/jade.png binary
