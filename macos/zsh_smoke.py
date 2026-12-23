@@ -46,16 +46,6 @@ function fixture_state {
     return 0
 }
 precmd_functions+=(fixture_state)
-functions[fixture_begin]=$functions[__vp_begin]
-function __vp_begin {
-    print VP_BEGIN >&2
-    [[ $CONTEXT == start ]] && print VP_START >&2
-    [[ -o monitor ]] && print VP_MON >&2
-    [[ $ZSH_SUBSHELL == 0 && -z $BUFFER && -z ${__vp_fd-} ]] && print VP_CLEAR >&2
-    fixture_begin
-    [[ -n ${__vp_fd-} ]] && print VP_ARMED >&2
-    return 0
-}
 if [[ $ZDOTDIR == "$HOME/config" && $fixture_env == 1 && -o login && -z ${VULPORYN_ZDOTDIR+x} ]]; then
     print -r -- LOGIN > "$FIXTURE_EVENTS"
 fi
@@ -109,7 +99,7 @@ def run(home):
                 if not block:
                     break
                 data.extend(block)
-            markers = re.findall(rb'VP_(?:OPT_(?:monitor|zle|xtrace|allexport)|EPOCH|FD|INIT|SYSTEM|BEGIN|START|MON|CLEAR|ARMED)|'
+            markers = re.findall(rb'VP_(?:OPT_(?:monitor|zle|xtrace|allexport)|EPOCH|FD|INIT|SYSTEM)|'
                                  rb'parse error|command not found|bad file descriptor|no such file|'
                                  rb'unsupported option|not found|bad option|read-only variable|'
                                  rb'__vp_[a-z]+:[0-9]+|can.t load module|function definition file not found', data)
@@ -159,7 +149,7 @@ def exercise(pane, master):
                         return pane.events.prompt
                     assert line == label.encode() + b'\n', 'unexpected event awaiting ' + label
                     return
-        raise AssertionError('timeout awaiting ' + label)
+        raise AssertionError(f'timeout awaiting {label}, received {len(line)} bytes')
 
     def consumed():
         deadline = time.monotonic() + 3

@@ -130,8 +130,8 @@ else
 fi
 function __vp_emit {
     local fd
-    [[ -p @events@ ]] && sysopen -w -o cloexec,nonblock -u fd @events@ || return 1
-    builtin print -r -- "$1" >&$fd
+    [[ -p @events@ ]] && sysopen -w -o cloexec,nonblock,nofollow -u fd @events@ || return 1
+    syswrite -o "$fd" "$1"$'\n'
     local result=$?
     exec {fd}>&-
     return $result
@@ -152,7 +152,7 @@ function __vp_begin {
        -z ${__vp_fd-} && -p @requests@ ]] || return 0
     emulate -L zsh
     typeset -g __vp_fd
-    sysopen -r -o cloexec,nonblock -u __vp_fd @requests@ 2>/dev/null || return 0
+    sysopen -r -o cloexec,nonblock,nofollow -u __vp_fd @requests@ 2>/dev/null || return 0
     (( ++__vp_epoch ))
     zle -F -w "$__vp_fd" __vp_apply && __vp_emit "R $__vp_epoch" 2>/dev/null || __vp_end
     return 0
