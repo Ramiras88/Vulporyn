@@ -36,7 +36,6 @@ from vp_core import (  # noqa: E402
 if sys.platform == 'darwin':
     import vp_darwin
     vp_darwin.setup()
-    VERSION = '0.1.2'
 
 
 def parent_executable():
@@ -344,6 +343,9 @@ class Pane:
             "TERM_PROGRAM_VERSION=" + VERSION,
             "PWD=" + self.start,
         ]
+        if sys.platform == 'darwin' and not self.endpoint:
+            from vp_manual import zsh_settings
+            settings.extend(zsh_settings(self))
         if self.endpoint and self.app.portable:
             settings.append("SSH_AUTH_SOCK=")
         if self.automatic:
@@ -392,6 +394,9 @@ class Pane:
             if not self.ready():
                 return True
             self.established = True
+            if sys.platform == 'darwin':
+                from vp_monitor import register_darwin
+                self.monitor_session = register_darwin(self)
             if self.automatic and not page.locked:
                 self.term.set_input_enabled(True)
             if self.catalog_saved:
@@ -507,7 +512,7 @@ class Pane:
         # is open. OpenSSH restores local TTY modes on primary channel close,
         # before the process exits or the control socket disappears. Only veto
         # a stale route here; foreground PID and socket pins are still required.
-        if sys.platform != 'linux':
+        if sys.platform not in ('linux', 'darwin'):
             return False
         import termios
         try:
@@ -521,7 +526,10 @@ class Pane:
         from vp_sessions import identity
 
         if sys.platform == 'darwin':
-            return None  # Linux peer verification requires procfs and SO_PEERCRED.
+            from vp_monitor import darwin_master
+            registered = darwin_master(self)
+            if not registered:
+                return None
         ws = self.app.ws
         page = ws.owner(self)
         if (self.app.closed or not page or page.locked or not self.live or self.ended
@@ -532,6 +540,8 @@ class Pane:
             if not key or not endpoint:
                 return None
             pin = identity(key)
+            if sys.platform == 'darwin' and registered.route != (key, pin, self.pid):
+                return None
             fd = self.term.get_pty().get_fd()
             group = os.tcgetpgrp(fd)
             if group <= 0 or (self.endpoint and group != self.pid) or not self.monitor_interactive(fd):
@@ -555,6 +565,8 @@ class Pane:
         return None
 
     def history_eligible(self):
+        if sys.platform == 'darwin':
+            return False  # The macOS monitor channel only implements metrics.
         # A manual invocation can load arbitrary configuration (including
         # HostName/User and host-key policy). Don't guess from an alias or
         # borrow another pane's master. Managed SSH pins -F none and checks keys.
@@ -1245,8 +1257,7 @@ class Desktop:
         self.new()
         self.window.show_all()
         self.activate()
-        if sys.platform != 'darwin':
-            self.schedule_updates(True)
+        self.schedule_updates(True)
 
     def schedule_updates(self, enabled, delay=8):
         if self.update_timer:
@@ -2184,15 +2195,19 @@ class Desktop:
                 item.connect('toggled', guarded(lambda it=item, v=value: it.get_active() and self.change_hints(**{name: v})))
 
         master = check('Включить подсказки', self.suggestions, self.toggle_suggestions)
-        master.set_tooltip_text(self.keys.hint('Bash: → принять · SSH: черновик · список:', 'suggest'))
+        mac = sys.platform == 'darwin'
+        caption = 'Zsh: → принять · список:' if mac else 'Bash: → принять · SSH: черновик · список:'
+        master.set_tooltip_text(self.keys.hint(caption, 'suggest'))
         menu.append(Gtk.SeparatorMenuItem())
         check('Популярные команды', opts.popular, lambda it: self.change_hints(popular=it.get_active()))
-        server = check('История сервера', opts.history, lambda it: self.change_hints(history=it.get_active()))
-        server.set_tooltip_text('Только SSH. Разрешение запрашивается для каждого черновика.')
+        if not mac:
+            server = check('История сервера', opts.history, lambda it: self.change_hints(history=it.get_active()))
+            server.set_tooltip_text('Только SSH. Разрешение запрашивается для каждого черновика.')
         check('Кнопка с числом вариантов', opts.count, lambda it: self.change_hints(count=it.get_active()))
         menu.append(Gtk.SeparatorMenuItem())
-        radio('history_first', opts.history_first, [(True, 'Сначала история'), (False, 'Сначала популярные')])
-        menu.append(Gtk.SeparatorMenuItem())
+        if not mac:
+            radio('history_first', opts.history_first, [(True, 'Сначала история'), (False, 'Сначала популярные')])
+            menu.append(Gtk.SeparatorMenuItem())
         radio('minimum', opts.minimum, [(n, f'От {n} символов') for n in (2, 3, 4)])
         if page:
             menu.append(Gtk.SeparatorMenuItem())
@@ -2203,7 +2218,7 @@ class Desktop:
 
             check('Отключить в этой вкладке', page.hints_muted, mute_tab)
             ref = profile_id(pane)
-            if ref:
+            if ref and not mac:
                 def mute_profile(item):
                     if profile_id(pane) == ref:
                         ids = self.hints.muted
@@ -2281,9 +2296,6 @@ class Desktop:
             ("", None),
             (hint("Закрыть вкладку", "close_tab"), lambda: self.close_page(page)),
         ]
-        if sys.platform == 'darwin':
-            items = [(title, fn) for title, fn in items
-                     if fn not in (self.portable_menu, self.open_updates)]
         if self.suggestions and pane and pane.suggest:
             mute = Gtk.CheckMenuItem.new_with_label("Без подсказок в этой области")
             mute.set_active(pane.suggest.muted)
@@ -2666,8 +2678,14 @@ def check_installation():
         from vp_updates_ui import Updates  # noqa: F401
         from vp_updates import tls_context
         from http.client import HTTPSConnection  # noqa: F401
-        if sys.platform != 'darwin' and not tls_context().cert_store_stats()['x509_ca']:
+        if not tls_context().cert_store_stats()['x509_ca']:
             raise ValueError('Нет сертификатов HTTPS')
+        if sys.platform == 'darwin':
+            from vp_updates import package
+            sample, secret = os.urandom(32), os.urandom(16).hex()
+            if unseal(seal(sample, secret), secret) != sample:
+                raise ValueError('Не удалось проверить переносное хранилище')
+            print('macOS: TLS, AES-GCM,', package())
 
         if os.name == "posix":
             from termios import tcgetattr  # noqa: F401
@@ -2716,8 +2734,6 @@ def main():
     GLib.set_application_name("Vulporyn")
     portable = None
     if sys.argv[1:] == ['--portable-open']:
-        if sys.platform == 'darwin':
-            sys.exit('Переносной режим недоступен в предварительной версии для macOS.')
         from vp_portable_ui import open_folder
 
         init_style()

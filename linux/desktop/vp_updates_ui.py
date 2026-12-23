@@ -351,6 +351,9 @@ class Updates:
             text += 'SHA-256 и подпись Ed25519 проверены.'
         else:
             text += 'При загрузке проверяются SHA-256 и опубликованная подпись Ed25519.'
+        if self.kind in updates.MAC.values():
+            text += (' DMG для ' + ('Apple Silicon' if self.kind == updates.MAC['arm64'] else 'Intel')
+                     + '. Установка вручную. Подпись Vulporyn не заменяет проверку Apple.')
         self.info.set_text(text + (' Только ручная проверка.' if self.app.portable else ''))
         self.saved.set_text(str(self.path) if self.path else '')
         self.saved.set_visible(bool(self.path))

@@ -52,7 +52,15 @@ def main():
         try:
             first = app.ws.focus
             wait(lambda: app.window.get_mapped() and ready(first), 'first frame')
-            assert first.program == '/bin/zsh' and app.update_timer is None
+            assert first.program == '/bin/zsh' and app.updates is None
+            assert first.suggest and not app.suggestions
+            wait(lambda: first.events.prompt, 'ZLE prompt in the application')
+            import vp_updates
+            assert not vp_updates.Settings(app.flags_path.with_name('updates.v1')).read().auto
+            app.open_updates()
+            assert app.updates.kind == vp_updates.package() and not app.updates.busy
+            assert not app.updates.install.get_visible() and not app.updates.options.pre
+            app.updates.close()
             print('VP_MAC_QUARTZ', app.window.get_size(), app.bar.get_allocated_height(), flush=True)
             first.term.feed_child(b'print VP_LEFT_$((7*9))\r')
             wait(lambda: 'VP_LEFT_63' in output(first), 'Zsh output')

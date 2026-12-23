@@ -37,6 +37,31 @@ def cwd(pid):
     raise OSError('No cwd')
 
 
+def crypto_path():
+    """Never search PATH, cwd, or a development override in an installed app."""
+    if getattr(sys, 'frozen', False):
+        frameworks = Path(sys.executable).resolve(strict=True).parents[1] / 'Frameworks'
+        lib = frameworks / 'libcrypto.3.dylib'
+        if frameworks.is_symlink() or lib.is_symlink():
+            raise OSError('Unexpected crypto library link')
+    else:
+        lib = Path(os.environ.get('VP_BUILD_CRYPTO', ''))
+    if not lib.is_absolute() or lib.name != 'libcrypto.3.dylib' or not lib.is_file():
+        raise OSError('Missing OpenSSL 3 runtime')
+    return str(lib)
+
+
+def quarantine(fd):
+    """Mark a network download before writing; never clear existing metadata."""
+    import time
+    mark = c.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True).fsetxattr
+    mark.argtypes = [c.c_int, c.c_char_p, c.c_void_p, c.c_size_t, c.c_uint32, c.c_int]
+    mark.restype = c.c_int
+    value = f'0081;{int(time.time()):08x};Vulporyn;'.encode('ascii')
+    if mark(fd, b'com.apple.quarantine', value, len(value), 0, 0):
+        raise OSError(c.get_errno(), 'Cannot mark the download')
+
+
 def setup():
     if getattr(sys, 'frozen', False):
         # Finder starts GUI apps in /. Never make that the initial shell cwd.

@@ -1,4 +1,4 @@
-"""Local Bash integration. No prompt scraping, command history or SSH config parsing."""
+"""Local shell integration. No prompt scraping, command history or SSH config parsing."""
 
 import os
 import re
@@ -80,6 +80,117 @@ def command_hooks(directory):
 @binding@
 fi
 '''.replace("@binding@", binding(directory)).replace("@fifo@", shlex.quote(str(Path(directory) / "events")))
+
+
+def zsh_settings(pane):
+    """Install the optional editor channel only in the system login Zsh."""
+    if (sys.platform != 'darwin' or pane.endpoint or pane.program != '/bin/zsh'
+            or 'VULPORYN_ZDOTDIR' in os.environ):
+        return []
+    from vp_suggest import CATALOGUE, ZleSuggestions
+
+    if not CATALOGUE:
+        return []
+    pane.start_events()
+    if pane.event_fd is None:
+        return []
+    root = pane.control_dir
+    settings = ['ZDOTDIR=' + str(root)]
+    if 'ZDOTDIR' in os.environ:
+        settings.append('VULPORYN_ZDOTDIR=' + os.environ['ZDOTDIR'])
+    bootstrap = root / '.zshenv'
+    created = False
+    try:
+        with bootstrap.open('x', encoding='utf8', newline='\n') as rc:
+            created = True
+            rc.write(zle_hooks(root, CATALOGUE))
+        pane.suggest = ZleSuggestions(pane)
+    except (OSError, ValueError):
+        pane.stop_events()
+        if created:
+            try:
+                bootstrap.unlink()
+            except OSError:
+                pass
+        return []
+    return settings
+
+
+def zle_hooks(root, catalogue):
+    # ZDOTDIR is redirected only for this bootstrap. Zsh itself continues
+    # loading the usual login/interactive files, including changes to ZDOTDIR.
+    # Define functions before user aliases, register after startup. Only fixed,
+    # validated dictionary commands are embedded; never source a request.
+    choices = '\n'.join(f"        {i}) cmd='{cmd}' ;;" for i, (cmd, _) in enumerate(catalogue))
+    return r'''if (( ${+VULPORYN_ZDOTDIR} )); then
+    export ZDOTDIR="$VULPORYN_ZDOTDIR"
+    unset VULPORYN_ZDOTDIR
+else
+    unset ZDOTDIR
+fi
+function __vp_emit {
+    local fd
+    [[ -p @events@ ]] && sysopen -w -o cloexec,nonblock -u fd @events@ || return 1
+    builtin print -r -- "$1" >&$fd
+    local result=$?
+    exec {fd}>&-
+    return $result
+}
+function __vp_end {
+    emulate -L zsh
+    if [[ -n ${__vp_fd-} ]]; then
+        zle -F "$__vp_fd" 2>/dev/null
+        exec {__vp_fd}<&-
+        unset __vp_fd
+        __vp_emit X 2>/dev/null
+    fi
+    return 0
+}
+function __vp_begin {
+    [[ ! -o xtrace && ! -o allexport && -o monitor && $ZSH_SUBSHELL == 0 &&
+       $CONTEXT == start && -z $BUFFER &&
+       -z ${__vp_fd-} && -p @requests@ ]] || return 0
+    emulate -L zsh
+    typeset -g __vp_fd
+    sysopen -r -o cloexec,nonblock -u __vp_fd @requests@ 2>/dev/null || return 0
+    (( ++__vp_epoch ))
+    zle -F -w "$__vp_fd" __vp_apply && __vp_emit "R $__vp_epoch" 2>/dev/null || __vp_end
+    return 0
+}
+function __vp_apply {
+    [[ ! -o xtrace && ! -o allexport ]] || { __vp_end; return 0; }
+    emulate -L zsh
+    local packet id cmd
+    sysread -i "$__vp_fd" -s 64 packet 2>/dev/null || { __vp_end; return 0; }
+    [[ $CONTEXT == start && $CURSOR == ${#BUFFER} && $CURSOR -ge 2 ]] || return 0
+    id=${packet#* }
+    id=${id%% *}
+    case "$id" in
+@choices@
+        *) return 0 ;;
+    esac
+    [[ $packet == "$__vp_epoch $id $CURSOR"$'\n' && $CURSOR -lt ${#cmd} &&
+       $BUFFER == "${cmd[1,CURSOR]}" ]] || return 0
+    BUFFER=$cmd
+    CURSOR=${#cmd}
+    zle -R
+}
+function __vp_install {
+    precmd_functions=(${precmd_functions:#__vp_install})
+    [[ -o zle && ! -o xtrace && ! -o allexport && -t 0 && -t 1 ]] || return 0
+    emulate -L zsh
+    typeset -gi __vp_epoch=1000000
+    autoload -Uz add-zle-hook-widget
+    zmodload zsh/system && zle -N __vp_apply &&
+        add-zle-hook-widget line-finish __vp_end && add-zle-hook-widget line-init __vp_begin
+    return 0
+}
+if [[ -r ${ZDOTDIR-$HOME}/.zshenv ]]; then
+    builtin source "${ZDOTDIR-$HOME}/.zshenv"
+fi
+precmd_functions+=(__vp_install)
+'''.replace('@choices@', choices).replace('@events@', shlex.quote(str(root / 'events'))).replace(
+        '@requests@', shlex.quote(str(root / 'suggest')))
 
 
 def shell_args(program, directory, *, events=False):

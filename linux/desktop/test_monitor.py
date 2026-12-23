@@ -84,7 +84,7 @@ class Transport(unittest.TestCase):
                 child.stdin.fileno.return_value = 81
                 child.stdout.fileno.return_value = 82
                 child.poll.return_value = 1
-                with patch.object(mod, 'identity', return_value=pin), patch.object(os, 'set_blocking'), \
+                with patch.object(mod, 'identity', return_value=pin), patch.object(os, 'set_blocking', create=True), \
                         patch.object(os, 'read') as read, patch.object(os, 'write', return_value=2) as write, \
                         patch.object(mod.selectors, 'DefaultSelector') as selector, \
                         patch.object(mod.time, 'monotonic', side_effect=[0, 0, 7] if reply is None else None,
@@ -101,6 +101,7 @@ class Transport(unittest.TestCase):
                         read.assert_not_called()
                     self.assertEqual(c.result(), (0, mod.parse(FIRST)) if accepted else None)
 
+    @patch('sys.platform', 'linux')  # Exercises the O_PATH transport, not Darwin MUX.
     def test_cancel_during_open_does_not_launch(self):
         import vp_monitor as mod
         c = mod.Collector(('/path', (1, 2, 3), 77))

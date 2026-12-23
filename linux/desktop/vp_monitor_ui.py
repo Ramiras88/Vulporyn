@@ -1,9 +1,10 @@
 """On-demand GTK monitor. The panel and the strip share one channel and history."""
+import sys
 import time
 
 from vp_files import notice
 from vp_gtk import Gdk, GLib, Gtk, button, label, pack, style
-from vp_monitor import Collector, History
+from vp_monitor import Collector, History, darwin_master
 
 VERTICAL = Gtk.Orientation.VERTICAL
 HORIZONTAL = Gtk.Orientation.HORIZONTAL
@@ -158,7 +159,10 @@ class Monitor:
         self.details = self.paused = False
         self.interval, self.due = 5, 0
         self.history = History()
-        self.worker = Collector(route[:3])
+        master = darwin_master(pane) if sys.platform == 'darwin' else None
+        if master and (master.route != route[:3] or master.profile != route[-1]):
+            master = None
+        self.worker = Collector(master if sys.platform == 'darwin' else route[:3])
         self.size, self.idle = (0, 0), None
         self.panel = pack(pane.content, style(Gtk.Box(orientation=VERTICAL), 'monitor'))
         head = pack(self.panel, style(Gtk.Box(spacing=2), 'monitor-head'))

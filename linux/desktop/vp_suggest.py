@@ -1,4 +1,4 @@
-"""Local Bash suggestions. Never keep typed text, only catalogue indices and length."""
+"""Local shell suggestions. Never keep typed text, only catalogue indices and length."""
 from __future__ import annotations
 
 import os
@@ -373,8 +373,6 @@ class Suggestions:
         return False
 
     def accept(self):
-        from vp_fix import editor_fd
-
         if not self.shown():
             self.reset()
             return
@@ -390,11 +388,15 @@ class Suggestions:
                 os.read(self.fd, 4096)
             except BlockingIOError:
                 pass
-            fd = editor_fd(p)
-            if fd is not None and os.write(self.fd, packet) == len(packet):
-                os.write(fd, b'\x1b' + _CSI.encode('ascii'))
+            self.send(packet)
         except (OSError, ValueError):
             pass
+
+    def send(self, packet):
+        from vp_fix import editor_fd
+        fd = editor_fd(self.pane)
+        if fd is not None and os.write(self.fd, packet) == len(packet):
+            os.write(fd, b'\x1b' + _CSI.encode('ascii'))
 
     def draw(self, term, cr):
         self.badge_box = None
@@ -498,3 +500,33 @@ class Suggestions:
             thumb = max(10, track * rows // len(matches))
             rect(size - 5, 4 + (track - thumb) * first // (len(matches) - rows),
                  3, thumb, (.36, .44, .54))
+
+
+class ZleSuggestions(Suggestions):
+    """The ZLE widget watches the FIFO itself. Never send a key to the PTY."""
+
+    def active(self):
+        import select
+
+        if not super().active():
+            return False
+        p = self.pane
+        pty = p.term.get_pty()
+        try:
+            # Veto a foreground change or a queued line-finish even before
+            # GLib dispatches it. Neither check can arm a prompt by itself.
+            return bool(pty and os.tcgetpgrp(pty.get_fd()) == p.pid
+                        and not select.select([p.event_fd], [], [], 0)[0])
+        except (OSError, ValueError):
+            return False
+
+    def close(self):
+        super().close()
+        try:
+            (self.pane.control_dir / '.zshenv').unlink()
+        except OSError:
+            pass
+
+    def send(self, packet):
+        if self.active():
+            os.write(self.fd, packet)

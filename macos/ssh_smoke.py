@@ -1,11 +1,12 @@
 """GitHub-hosted macOS only: python3 -I -B -S macos/ssh_smoke.py
 
-Exercise the desktop managed master and SFTP backend, not a PTY or GTK.
+Exercise the managed master, monitor transport and SFTP, not a PTY or GTK.
 The disposable runner UID is the only OS principal; no accounts are created.
 """
 
 import os
 import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -15,6 +16,7 @@ import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 
 
 LOOPBACK = "127.0.0.1"
@@ -44,12 +46,28 @@ def interrupt(signum, frame):
 
 
 def configure(root, user):
+    from vp_monitor_probe import PROBE
+
     for key in ("host", "client"):
         subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "",
                         "-C", "vp-fixture", "-f", str(root / key)],
                        check=True, timeout=10, **QUIET)
     (root / "authorized_keys").write_bytes(b'restrict,from="127.0.0.1" ' +
                                           (root / "client.pub").read_bytes())
+    # Never evaluate SSH_ORIGINAL_COMMAND. macOS has no Linux procfs: check
+    # the exact production request but answer with a fixed transport fixture.
+    (root / 'gate').write_text(f'''set -eu
+if [ "$SSH_ORIGINAL_COMMAND" = /usr/libexec/sftp-server ]; then
+    exec /usr/libexec/sftp-server -l QUIET -d {root}/remote
+fi
+[ "$SSH_ORIGINAL_COMMAND" = {shlex.quote(PROBE)} ] || exit 1
+printf M >> {root}/requests
+while IFS= read -r line; do
+    [ "$line" = 1 ] || exit 1
+    printf R >> {root}/requests
+    printf '%s\\n' 'VP1 100 - - - - - - - - -'
+done
+''', encoding='ascii')
     config = root / "sshd_config"
     config.write_text(f"""ListenAddress {LOOPBACK}
 HostKey {root}/host
@@ -69,8 +87,8 @@ UseDNS no
 LoginGraceTime 15
 LogLevel QUIET
 SetEnv HOME={root}/remote
-Subsystem sftp internal-sftp -l QUIET
-ForceCommand internal-sftp -l QUIET -d {root}/remote
+Subsystem sftp /usr/libexec/sftp-server
+ForceCommand /bin/sh {root}/gate
 """, encoding="ascii")
     server = [SSHD, "-e", "-f", str(config)]
     subprocess.run(server + ["-t"], check=True, timeout=5, **QUIET)
@@ -100,6 +118,68 @@ def exercise(files, root):
     require(sftp.copy_files(files, path, sftp.Selection(rows), None, target,
                             cancel, progress.append) == 1)
     require(progress[-1] == len(data) and (target / name).read_bytes() == data)
+
+
+def monitor_session(root, client, control, profile, files):
+    import vp_monitor as monitor
+
+    pane = SimpleNamespace(endpoint=profile, remote=files, socket=control, pid=client.pid,
+                           app=SimpleNamespace(closed=False, portable=False), live=True,
+                           ended=False, established=True, catalog_saved=True, manual=None, mux=None, tmux=False)
+    pane.monitor_session = monitor.register_darwin(pane)
+    master = monitor.darwin_master(pane)
+    require(master is not None and not (root / 'requests').exists())
+    worker = monitor.Collector(master)
+    # One TCP accept is enforced externally. Also count attempted connections
+    # and subprocesses, including failed attempts, inside the worker.
+    events = []
+
+    def audit(event, args):
+        if event in ('socket.connect', 'subprocess.Popen') and threading.current_thread() is worker:
+            events.append(event == 'socket.connect' and args[0].family == socket.AF_UNIX
+                          and os.fsdecode(args[1]) == control)
+
+    sys.addaudithook(audit)
+    require(worker.request(0))
+    worker.start()
+    try:
+        for index in range(2):
+            if index:
+                require(worker.request(0))
+            deadline = time.monotonic() + 7
+            while (reply := worker.result()) is None:
+                require(not worker.stop.is_set() and time.monotonic() < deadline)
+                time.sleep(.025)
+            require(reply == (0, monitor.parse(b'VP1 100 - - - - - - - - -\n')))
+    finally:
+        worker.close()
+        worker.join(timeout=3)
+    require(not worker.is_alive() and client.poll() is None and events == [True])
+    require((root / 'requests').read_bytes() == b'MRR')
+    return master
+
+
+def reject_stale(root, master):
+    from vp_monitor import Collector
+
+    # A different listener at the same path must not even get a connection.
+    with socket.socket(socket.AF_UNIX) as replacement:
+        replacement.bind(master.route[0])
+        replacement.listen(1)
+        replacement.setblocking(False)
+        worker = Collector(master)
+        require(worker.request(0))
+        worker.run()
+        require(worker.stop.is_set() and worker.result() is None)
+        try:
+            conn, _ = replacement.accept()
+        except BlockingIOError:
+            pass
+        else:
+            conn.close()
+            raise AssertionError
+    os.unlink(master.route[0])
+    require((root / 'requests').read_bytes() == b'MRR')
 
 
 def smoke(root, user):
@@ -155,12 +235,17 @@ def smoke(root, user):
             time.sleep(0.05)
         else:
             raise TimeoutError
+        phase = "registered monitor, one mux channel"
+        require(listener.fileno() == -1)
+        session = monitor_session(root, client, control, profile, files)
         exercise(files, root)
         phase = "managed master shutdown"
         subprocess.run(mux + ["exit", LOOPBACK], check=True, timeout=3, **QUIET)
         client.wait(timeout=5)
         daemon.wait(timeout=5)
         require(not os.path.lexists(control))
+        phase = "stale monitor registration"
+        reject_stale(root, session)
 
 
 def main():
@@ -203,4 +288,4 @@ if __name__ == "__main__":
     except Exception as error:
         # Never include subprocess output, arguments, paths or environment.
         raise SystemExit(f"VP_MACOS_SSH_FAIL: {phase} ({type(error).__name__})") from None
-    print("VP_MACOS_SSH_PASS: managed master, SFTP upload/list/download, cleanup")
+    print("VP_MACOS_SSH_PASS: one TCP connection, monitor fixture, SFTP upload/list/download, stale rejected, cleanup")

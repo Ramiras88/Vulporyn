@@ -3,6 +3,7 @@ import ctypes as c
 import hashlib
 import hmac
 import os
+import sys
 from functools import lru_cache
 
 _LIMIT = 8 * 1024 * 1024
@@ -22,13 +23,22 @@ def encrypted(blob: bytes) -> bool:
 def _evp():
     # Use the same libcrypto ABI as Python where possible; no shell lookup or
     # probing the selected portable directory. A missing provider fails closed.
-    import _hashlib
-    lib = c.CDLL(_hashlib.__file__) if os.name == 'posix' else None
-    if lib is None:  # Windows-hosted interoperability tests, not the native client.
-        import sys
-        lib = c.CDLL(os.path.join(sys.base_prefix, 'DLLs', 'libcrypto-3-x64.dll'))
-    if not hasattr(lib, 'EVP_aes_256_gcm'):
-        lib = c.CDLL('libcrypto.so.3')
+    if sys.platform == 'darwin':
+        from vp_darwin import crypto_path
+        lib = c.CDLL(crypto_path())
+    elif os.name == 'nt':  # Windows-hosted interoperability tests only.
+        dlls = os.path.join(sys.base_prefix, 'DLLs')
+        if not os.path.isabs(dlls):
+            raise OSError('Missing Python DLL directory')
+        path = os.path.join(dlls, 'libcrypto-3-x64.dll')
+        if not os.path.isfile(path):
+            path = os.path.join(dlls, 'libcrypto-3.dll')
+        lib = c.CDLL(path)
+    else:
+        import _hashlib
+        lib = c.CDLL(_hashlib.__file__)
+        if not hasattr(lib, 'EVP_aes_256_gcm'):
+            lib = c.CDLL('libcrypto.so.3')
     ptr, num = c.c_void_p, c.c_int
     for name, result, args in (
         ('EVP_CIPHER_CTX_new', ptr, []), ('EVP_CIPHER_CTX_free', None, [ptr]),

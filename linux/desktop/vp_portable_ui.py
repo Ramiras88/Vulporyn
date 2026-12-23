@@ -6,7 +6,7 @@ from pathlib import Path
 from vp_core import DEFAULT_KEYS, SSHBook, Shortcuts, _read_book
 from vp_gtk import Gdk, Gio, GLib, Gtk, SHIFT, alert, pack, style
 from vp_manager import VERTICAL, control
-from vp_portable import EDITORS, FILTERS, LOGS, OCCUPIED, attach, create, export, protected
+from vp_portable import EDITORS, FILTERS, LOGS, OCCUPIED, _validate_folder, attach, create, export, protected
 
 HERE = Path(__file__).resolve().parent
 WARNING = 'Без шифрования адреса и логины видны без пароля.'
@@ -16,6 +16,12 @@ BAD_SOURCE = 'Не удалось прочитать выбранные наст
 
 def spawn(window):
     try:
+        if getattr(sys, 'frozen', False) and sys.platform == 'darwin':
+            # Start an independent bundle instance, not a Python worker. Only
+            # the fixed mode switch crosses the boundary; never invoke a shell.
+            launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE)
+            launcher.setenv('PYINSTALLER_RESET_ENVIRONMENT', '1', True)
+            return launcher.spawnv([sys.executable, '--portable-open'])
         if sys.flags.no_site and (HERE / 'bootstrap.py').is_file():
             # AppImage needs its own preloaded GI/VTE libraries. Do not change
             # this process's environment or pass paths/passwords to the child.
@@ -56,8 +62,8 @@ def _location(box, window, opening, selected=None):
             if chooser.run() == Gtk.ResponseType.OK and chooser.get_filename():
                 path = Path(chooser.get_filename())
                 try:
-                    info = path.lstat()
-                except OSError:
+                    info = _validate_folder(path) if sys.platform == 'darwin' else path.lstat()
+                except (OSError, ValueError):
                     alert(window, 'Папка недоступна. Выберите её заново.')
                     return
                 entry.set_text(str(path))

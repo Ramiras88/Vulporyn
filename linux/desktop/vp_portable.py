@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import sys
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -136,7 +137,30 @@ CHANGED = 'Папка недоступна или изменена. Открой
 OCCUPIED = 'Папка не пуста. Выберите другую папку.'
 
 
+@dataclass(frozen=True)
+class _DarwinPin:
+    mount: tuple
+    st_dev: int
+    st_ino: int
+
+
+@contextmanager
+def _darwin_folder(folder, expected=None):
+    from vp_export import darwin_directory
+
+    with darwin_directory(str(folder)) as (fd, mount):
+        info = os.fstat(fd)
+        pin = _DarwinPin(mount, info.st_dev, info.st_ino)
+        if expected is not None and (not os.path.samestat(info, expected)
+                                     or getattr(expected, 'mount', mount) != mount):
+            raise ValueError(CHANGED)
+        yield fd, pin
+
+
 def _validate_folder(folder, expected=None):
+    if sys.platform == 'darwin':
+        with _darwin_folder(folder, expected) as (_, pin):
+            return pin
     if not folder.is_absolute() or folder.resolve(strict=True) != folder:
         raise ValueError(CHANGED)
     info = folder.lstat()
@@ -149,6 +173,14 @@ def _validate_folder(folder, expected=None):
 def _locked(folder, expected=None):
     # Pin all I/O to the opened directory, even if a mount is detached or
     # replaced mid-save. Release between operations so USB media can unmount.
+    if sys.platform == 'darwin':
+        import fcntl
+
+        with _darwin_folder(folder, expected) as (fd, pin):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield None, pin, fd
+            _validate_folder(folder, pin)
+        return
     info = _validate_folder(folder, expected)
     if os.name == 'nt':  # Offline format/storage tests on the Windows development host.
         yield folder, info, None
@@ -164,6 +196,36 @@ def _locked(folder, expected=None):
         _validate_folder(folder, info)
     finally:
         os.close(fd)
+
+
+def _darwin_snapshot(directory, pin, name=FILENAME):
+    from vp_export import darwin_mount
+
+    def identity(info):
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_dev != pin.st_dev
+                or not 0 < info.st_size <= LIMIT + 64):
+            raise ValueError(INVALID)
+        return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size
+
+    before = identity(os.lstat(name, dir_fd=directory))
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        if darwin_mount(fd) != pin.mount or identity(os.fstat(fd)) != before:
+            raise ValueError(CHANGED)
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            blob = stream.read(before[-1] + 1)
+        if (len(blob) != before[-1] or identity(os.fstat(fd)) != before
+                or identity(os.lstat(name, dir_fd=directory)) != before):
+            raise ValueError(CHANGED)
+        return (*before[:3], blob)
+    finally:
+        os.close(fd)
+
+
+def _current(root, info, directory):
+    if sys.platform == 'darwin':
+        return _darwin_snapshot(directory, info)
+    return _snapshot(root / FILENAME)
 
 
 def _snapshot(path):
@@ -199,8 +261,64 @@ def _empty(root, ignore=None):
             raise ValueError(OCCUPIED)
 
 
+def _darwin_write(folder, directory, pin, blob, before):
+    # No /proc or pathname-based temporary files: all names, including
+    # cleanup after a failed publish, are relative to the locked APFS fd.
+    from vp_export import darwin_mount
+
+    if before is None:
+        _empty(directory)
+    elif _darwin_snapshot(directory, pin) != before:
+        raise ValueError(CHANGED)
+    name = '.vp-' + os.urandom(16).hex()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(name, flags, 0o600, dir_fd=directory)
+    own = None
+    try:
+        own = os.fstat(fd)
+        if not stat.S_ISREG(own.st_mode) or own.st_nlink != 1 or darwin_mount(fd) != pin.mount:
+            raise ValueError(CHANGED)
+        with os.fdopen(fd, 'wb', closefd=False) as out:
+            out.write(blob)
+            out.flush()
+            os.fsync(fd)
+        staged = _darwin_snapshot(directory, pin, name)
+        if staged[:2] != (own.st_dev, own.st_ino) or staged[-1] != blob:
+            raise ValueError(CHANGED)
+        _validate_folder(folder, pin)
+        if before is None:
+            _empty(directory, name)
+        elif _darwin_snapshot(directory, pin) != before:
+            raise ValueError(CHANGED)
+        if not os.path.samestat(own, os.lstat(name, dir_fd=directory)):
+            raise ValueError(CHANGED)
+        if before is None:
+            os.link(name, FILENAME, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+            if not os.path.samestat(own, os.lstat(name, dir_fd=directory)):
+                raise ValueError(CHANGED)
+            os.unlink(name, dir_fd=directory)
+        else:
+            os.replace(name, FILENAME, src_dir_fd=directory, dst_dir_fd=directory)
+        own = None
+        os.fsync(directory)
+        after = _darwin_snapshot(directory, pin)
+        if after[:2] != staged[:2] or after[-1] != blob:
+            raise ValueError(CHANGED)
+        return after
+    finally:
+        try:
+            if own is not None and os.path.samestat(own, os.lstat(name, dir_fd=directory)):
+                os.unlink(name, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(fd)
+
+
 def _write(folder, blob, expected=None, before=None):
     with _locked(folder, expected) as (root, info, directory):
+        if sys.platform == 'darwin':
+            return _darwin_write(folder, directory, info, blob, before)
         path = root / FILENAME
         if before is None:
             _empty(root)
@@ -252,9 +370,17 @@ def create(folder, state, password, *, selected=None):
     blob = seal(encode(state), password)
     if existing is None:
         # A new leaf only. Never recreate missing parents or a selected mount.
-        _validate_folder(folder.parent, parent)
-        folder.mkdir(mode=0o700)
-        existing = _validate_folder(folder)
+        if sys.platform == 'darwin':
+            with _darwin_folder(folder.parent, parent) as (fd, _):
+                os.mkdir(folder.name, 0o700, dir_fd=fd)
+                leaf = os.lstat(folder.name, dir_fd=fd)
+                existing = _validate_folder(folder, leaf)
+                if existing.mount != parent.mount:
+                    raise ValueError(CHANGED)
+        else:
+            _validate_folder(folder.parent, parent)
+            folder.mkdir(mode=0o700)
+            existing = _validate_folder(folder)
         _validate_folder(folder.parent, parent)
     _write(folder, blob, existing)
 
@@ -262,16 +388,16 @@ def create(folder, state, password, *, selected=None):
 def protected(folder):
     from vp_portable_crypto import encrypted
 
-    with _locked(Path(folder)) as (root, _, _fd):
-        return encrypted(_snapshot(root / FILENAME)[-1])
+    with _locked(Path(folder)) as opened:
+        return encrypted(_current(*opened)[-1])
 
 
 def attach(folder, password):
     from vp_portable_crypto import unseal
 
     folder = Path(folder)
-    with _locked(folder) as (root, info, _fd):
-        before = _snapshot(root / FILENAME)
+    with _locked(folder) as (root, info, directory):
+        before = _current(root, info, directory)
         state = decode(unseal(before[-1], password))
         return Session(folder, info, before, state, password)
 

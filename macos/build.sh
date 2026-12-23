@@ -7,7 +7,8 @@ work=$(mktemp -d "$RUNNER_TEMP/vulp-build.XXXXXX")
 out="$root/dist"
 mkdir -p "$out"
 app="$out/Vulporyn.app"
-name="Vulporyn-0.1.2-preview-macos-$(uname -m)"
+version=0.1.2-beta.1
+name="Vulporyn-$version-macos-$(uname -m)"
 export HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_INSTALL_CLEANUP=1
 if [[ $(uname -m) == x86_64 ]]; then
   # Last known complete Intel bottle set. Only in this disposable runner.
@@ -49,6 +50,11 @@ py="$work/env/bin/python"
 export GI_TYPELIB_PATH="$(brew --prefix)/lib/girepository-1.0"
 export XDG_DATA_DIRS="$(brew --prefix)/share:/usr/share"
 export LANG=en_US.UTF-8
+export VP_BUILD_CRYPTO="$(brew --prefix openssl@3)/lib/libcrypto.3.dylib"
+test -s "$VP_BUILD_CRYPTO"
+"$py" -IB macos/portable_smoke.py
+"$py" -IB macos/zsh_smoke.py
+"$py" -IB macos/test_updates_mac.py
 "$py" -IB linux/desktop/vulporyn.py --check
 "$py" -IBu macos/gui_smoke.py
 icons="$work/jade.iconset"
@@ -61,14 +67,16 @@ iconutil -c icns "$icons" -o "$work/jade.icns"
 "$py" -Im PyInstaller --windowed --onedir --name Vulporyn --osx-bundle-identifier com.ramiras88.vulporyn \
   --icon "$work/jade.icns" --additional-hooks-dir macos --hidden-import gi.repository.Vte \
   --add-binary "$(brew --prefix vte3)/lib/libvte-2.91.0.dylib:." \
+  --add-binary "$VP_BUILD_CRYPTO:." \
   --add-data linux/desktop/jade.png:. --add-data linux/desktop/jade.css:. \
   --add-data linux/desktop/suggestions.tsv:. --add-data LICENSE:. \
   --workpath "$work/build" --distpath "$out" linux/desktop/vulporyn.py
+test -s "$app/Contents/Frameworks/libcrypto.3.dylib"
 test -s "$app/Contents/Frameworks/libvte-2.91.0.dylib"
 test -s "$app/Contents/Resources/gi_typelibs/Vte-2.91.typelib"
 otool -L "$app/Contents/Frameworks/libvte-2.91.0.dylib"
-plutil -replace CFBundleShortVersionString -string 0.1.2 "$app/Contents/Info.plist"
-plutil -replace CFBundleVersion -string 0.1.2 "$app/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string "${version%%-*}" "$app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "${version%%-*}b${version##*.}" "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 mkdir "$work/image"
@@ -85,7 +93,7 @@ codesign --verify --deep --strict "$work/Installed Copy.app"
 mkdir "$work/home"
 cd "$work/home"
 export HOME=$PWD SHELL=/bin/zsh ZDOTDIR=$PWD
-unset GI_TYPELIB_PATH XDG_DATA_DIRS PYTHONPATH
+unset GI_TYPELIB_PATH XDG_DATA_DIRS PYTHONPATH VP_BUILD_CRYPTO
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 "$exe" --check
 printf '%s\n' '[[ -t 0 && -n $ZSH_VERSION && $TERM_PROGRAM == Vulporyn ]] && print -r -- "$TERM_PROGRAM_VERSION" > "$HOME/ready"' 'exit' > .zshrc
@@ -97,7 +105,7 @@ for ((i=0;i<150;i++)); do
 done
 if kill -0 "$pid" 2>/dev/null; then kill "$pid"; exit 1; fi
 wait "$pid"
-[[ $(<ready) == 0.1.2 ]]
+[[ $(<ready) == "$version" ]]
 cd "$out"
 shasum -a 256 "$name.dmg" | tee "$name.sha256"
 printf 'VP_MAC_DMG_PASS: copied app, Zsh PTY and clean exit\n'

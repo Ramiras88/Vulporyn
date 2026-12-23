@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import stat
+import sys
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -16,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 VERSION = "0.1.1"
+if sys.platform == 'darwin':
+    VERSION = '0.1.2-beta.1'
 AUTH = {"auto": "Автоматически", "password": "Пароль", "key": "SSH-ключ", "agent": "SSH-агент"}
 
 

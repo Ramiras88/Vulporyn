@@ -18,7 +18,7 @@ DESCRIPTION = 'Vulporyn release signing v1'
 NO_UI = 1  # CRYPTPROTECT_UI_FORBIDDEN; never CRYPTPROTECT_LOCAL_MACHINE
 N = r'(?:0|[1-9][0-9]{0,8})'
 ASSET = re.compile(rf'Vulporyn-({N}\.{N}\.{N}(?:-(?:alpha|beta|rc)\.{N})?)-'
-                   r'(?:win64-Lite\.zip|amd64\.deb|x86_64\.AppImage|linux-desktop\.tar\.gz)')
+                   r'(?:win64-Lite\.zip|amd64\.deb|x86_64\.AppImage|linux-desktop\.tar\.gz|macos-(?:arm64|x86_64)\.dmg)')
 LIMIT = 256 * 1024**2
 
 
@@ -28,7 +28,8 @@ def message(name, size, digest):
         raise ValueError('Unexpected asset, size or digest')
     v = m[1]
     channel = 'prerelease' if '-' in v else 'stable'
-    return f'Vulporyn-Update-v1\n{channel}\nv{v}\n{name}\n{size}\n{digest}\n'.encode('ascii')
+    tag = ('macos-v' if name.endswith('.dmg') and '-' in v else 'v') + v
+    return f'Vulporyn-Update-v1\n{channel}\n{tag}\n{name}\n{size}\n{digest}\n'.encode('ascii')
 
 
 def regular(path, limit):

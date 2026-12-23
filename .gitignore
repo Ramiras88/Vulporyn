@@ -27,6 +27,12 @@
 !/macos/
 /macos/*
 !/macos/test_desktop.py
+!/macos/test_updates_mac.py
+!/macos/test_monitor.py
+!/macos/test_portable.py
+!/macos/test_zsh.py
+!/macos/portable_smoke.py
+!/macos/zsh_smoke.py
 !/macos/test_files.py
 !/macos/files_smoke.py
 !/macos/ssh_smoke.py
