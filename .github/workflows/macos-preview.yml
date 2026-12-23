@@ -9,11 +9,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: macos-26
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
+        # Opt into one architecture while diagnosing a platform-specific issue.
+        include: >-
+          ${{ fromJSON(
+            contains(github.event.head_commit.message, '[intel-only]') &&
+              '[{"runner":"macos-15-intel","arch":"x86_64"}]' ||
+            contains(github.event.head_commit.message, '[arm-only]') &&
+              '[{"runner":"macos-26","arch":"arm64"}]' ||
+            '[{"runner":"macos-26","arch":"arm64"},{"runner":"macos-15-intel","arch":"x86_64"}]'
+          ) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:

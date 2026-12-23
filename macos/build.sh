@@ -36,7 +36,7 @@ if [[ $(uname -m) == x86_64 ]]; then
     printf '%s  %s\n' 4f593577ae6fd8b39823ee31614b4680c231294120e57ebcdb1ec2541ec44b85 "$bottle" | shasum -a 256 -c -
     tar -xzf "$bottle" -C "$work" simdutf/9.0.0/lib
     lib="$work/simdutf/9.0.0/lib/libsimdutf.34.dylib"
-    lipo -verify_arch x86_64 "$lib"
+    lipo "$lib" -verify_arch x86_64
     test ! -L "$abi"
     cp -nL "$lib" "$abi"
     cmp "$lib" "$abi"
