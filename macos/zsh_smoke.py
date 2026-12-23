@@ -80,7 +80,8 @@ def run(home):
                TERM='xterm-256color', LC_ALL='C')
     events = root / 'events'
     os.mkfifo(events, 0o600)
-    fd = os.open(events, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
+    import vp_darwin
+    fd, keeper = vp_darwin.event_pipe(events)
     pane = SimpleNamespace(control_dir=root, program='/bin/zsh', endpoint=None,
                            term=Mock(), event_fd=fd, events=vp_manual.CommandEvents(),
                            start_events=lambda: None, stop_events=lambda: None, suggest=None)
@@ -149,6 +150,7 @@ def run(home):
             os.close(master)
         if pane.suggest:
             pane.suggest.close()
+        os.close(keeper)
         os.close(fd)
         events.unlink()
     assert not list(root.iterdir())
@@ -174,8 +176,11 @@ def exercise(pane, master):
         raise AssertionError(f'timeout awaiting {label}, received {len(line)} bytes')
 
     def consumed():
+        import fcntl
+        import struct
+        import termios
         deadline = time.monotonic() + 3
-        while select.select([s.fd], [], [], 0)[0]:
+        while struct.unpack('i', fcntl.ioctl(s.fd, termios.FIONREAD, bytes(4)))[0]:
             assert time.monotonic() < deadline, 'ZLE did not consume the request'
             time.sleep(.01)
 

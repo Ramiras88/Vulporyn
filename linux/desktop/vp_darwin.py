@@ -37,6 +37,19 @@ def cwd(pid):
     raise OSError('No cwd')
 
 
+def event_pipe(path):
+    # Keep a writer open to prevent EOF between ZLE callbacks. Darwin may
+    # report no readable bytes for a duplex FIFO even when read() succeeds.
+    flags = os.O_NONBLOCK | os.O_NOFOLLOW
+    reader = os.open(path, os.O_RDONLY | flags)
+    try:
+        writer = os.open(path, os.O_WRONLY | flags)
+    except OSError:
+        os.close(reader)
+        raise
+    return reader, writer
+
+
 def crypto_path():
     """Never search PATH, cwd, or a development override in an installed app."""
     if getattr(sys, 'frozen', False):

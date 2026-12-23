@@ -201,7 +201,7 @@ from vp_manual import CommandEvents, ManualTarget, inspect_foreground, shell_arg
 
 class Pane:
     metrics = None
-    event_fd = event_watch = ssh_check = None
+    event_fd = event_keeper = event_watch = ssh_check = None
     suggest = None
     retry_card = retry_source = master_watch = None
     automatic = established = False
@@ -414,7 +414,10 @@ class Pane:
         path = self.control_dir / "events"
         try:
             os.mkfifo(path, 0o600)
-            self.event_fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
+            if sys.platform == 'darwin':
+                self.event_fd, self.event_keeper = vp_darwin.event_pipe(path)
+            else:
+                self.event_fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW)
             self.events = CommandEvents()
             self.event_watch = GLib.io_add_watch(
                 self.event_fd, GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_ERR | GLib.IO_HUP,
@@ -477,6 +480,9 @@ class Pane:
             if source:
                 GLib.source_remove(source)
         self.event_watch = self.ssh_check = None
+        if self.event_keeper is not None:
+            os.close(self.event_keeper)
+            self.event_keeper = None
         if self.event_fd is not None:
             os.close(self.event_fd)
             self.event_fd = None
