@@ -32,6 +32,9 @@
 !/macos/ssh_smoke.py
 !/macos/gui_smoke.py
 !/macos/hook-gi.repository.Vte.py
+!/macos/pre_safe_import_module/
+/macos/pre_safe_import_module/*
+!/macos/pre_safe_import_module/hook-gi.repository.Vte.py
 !/macos/build.sh
 !/macos/README.md
 !/linux/desktop/vp_drop.py

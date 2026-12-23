@@ -60,9 +60,13 @@ done
 iconutil -c icns "$icons" -o "$work/jade.icns"
 "$py" -Im PyInstaller --windowed --onedir --name Vulporyn --osx-bundle-identifier com.ramiras88.vulporyn \
   --icon "$work/jade.icns" --additional-hooks-dir macos --hidden-import gi.repository.Vte \
+  --add-binary "$(brew --prefix vte3)/lib/libvte-2.91.0.dylib:." \
   --add-data linux/desktop/jade.png:. --add-data linux/desktop/jade.css:. \
   --add-data linux/desktop/suggestions.tsv:. --add-data LICENSE:. \
   --workpath "$work/build" --distpath "$out" linux/desktop/vulporyn.py
+test -s "$app/Contents/Frameworks/libvte-2.91.0.dylib"
+test -s "$app/Contents/Resources/gi_typelibs/Vte-2.91.typelib"
+otool -L "$app/Contents/Frameworks/libvte-2.91.0.dylib"
 plutil -replace CFBundleShortVersionString -string 0.1.2 "$app/Contents/Info.plist"
 plutil -replace CFBundleVersion -string 0.1.2 "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
