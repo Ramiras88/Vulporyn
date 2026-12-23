@@ -2,6 +2,7 @@
 # Build only on a fresh macOS runner, from the checkout root.
 set -euo pipefail
 [[ $(uname -s) == Darwin && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+python3 -IB macos/zsh_smoke.py
 root=$PWD
 work=$(mktemp -d "$RUNNER_TEMP/vulp-build.XXXXXX")
 out="$root/dist"
@@ -54,7 +55,6 @@ export VP_BUILD_CRYPTO="$(brew --prefix openssl@3)/lib/libcrypto.3.dylib"
 test -s "$VP_BUILD_CRYPTO"
 "$py" -IB macos/portable_smoke.py
 "$py" -IB macos/test_updates_mac.py
-"$py" -IB macos/zsh_smoke.py
 "$py" -IB linux/desktop/vulporyn.py --check
 "$py" -IBu macos/gui_smoke.py
 icons="$work/jade.iconset"
