@@ -34,33 +34,6 @@ function fixture_probe {
 }
 zle -N fixture_probe
 bindkey '^]' fixture_probe
-function fixture_state {
-    local flag
-    for flag in monitor zle xtrace allexport; do
-        [[ -o $flag ]] && print -r -- "VP_OPT_$flag" >&2
-    done
-    (( ${+__vp_epoch} )) && print VP_EPOCH >&2
-    [[ -n ${__vp_fd-} ]] && print VP_FD >&2
-    zle -l | grep -q '^zle-line-init$' && print VP_INIT >&2
-    zmodload -e zsh/system && print VP_SYSTEM >&2
-    return 0
-}
-precmd_functions+=(fixture_state)
-functions[fixture_emit]=$functions[__vp_emit]
-function __vp_emit {
-    print VP_EMIT >> "$HOME/trace"
-    fixture_emit "$@"
-    local rc=$?
-    print "VP_SENT_$rc" >> "$HOME/trace"
-    return $rc
-}
-functions[fixture_start]=$functions[__vp_begin]
-function __vp_begin {
-    print VP_BEGIN >> "$HOME/trace"
-    fixture_start
-    [[ -n ${__vp_fd-} ]] && print VP_ARMED >> "$HOME/trace"
-    return 0
-}
 if [[ $ZDOTDIR == "$HOME/config" && $fixture_env == 1 && -o login && -z ${VULPORYN_ZDOTDIR+x} ]]; then
     print -r -- LOGIN > "$FIXTURE_EVENTS"
 fi
@@ -101,33 +74,7 @@ def run(home):
                 os._exit(127)
         pane.pid = child
         pane.term.get_pty.return_value.get_fd.return_value = master
-        try:
-            exercise(pane, master)
-        except AssertionError:
-            # Only fixed markers, never raw terminal contents or input.
-            import re
-            data = bytearray()
-            while len(data) < 32768 and select.select([master], [], [], .1)[0]:
-                try:
-                    block = os.read(master, 2048)
-                except OSError:
-                    break
-                if not block:
-                    break
-                data.extend(block)
-            markers = re.findall(rb'VP_(?:OPT_(?:monitor|zle|xtrace|allexport)|EPOCH|FD|INIT|SYSTEM)|'
-                                 rb'parse error|command not found|bad file descriptor|no such file|'
-                                 rb'unsupported option|not found|bad option|read-only variable|'
-                                 rb'__vp_[a-z]+:[0-9]+|can.t load module|function definition file not found', data)
-            print('ZLE markers:', markers[:25], flush=True)
-            if (home / 'trace').exists():
-                print('ZLE calls:', re.findall(rb'VP_(?:EMIT|SENT_\d+|BEGIN|ARMED)',
-                                                (home / 'trace').read_bytes())[:24], flush=True)
-            try:
-                print('Queued event bytes:', len(os.read(fd, 512)), flush=True)
-            except BlockingIOError:
-                print('No pending event', flush=True)
-            raise
+        exercise(pane, master)
         os.write(master, b'exit 0\r')
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -136,7 +83,11 @@ def run(home):
                 child = None
                 assert status == 0
                 break
-            time.sleep(.02)
+            if select.select([master], [], [], .02)[0]:
+                try:
+                    os.read(master, 4096)
+                except OSError:
+                    time.sleep(.01)  # PTY closed; still reap the child.
         assert child is None, 'login did not exit'
         assert all(path.read_text('utf8') == data for path, data in files.items())
     finally:
@@ -164,8 +115,16 @@ def exercise(pane, master):
         line = bytearray()
         deadline = time.monotonic() + 5
         while len(line) < 64 and time.monotonic() < deadline:
-            if select.select([fd], [], [], .1)[0]:
+            # Like VTE, drain output while Zsh switches terminal modes. ZLE
+            # may wait for the PTY output queue before starting the editor.
+            readable = select.select([fd, master], [], [], .1)[0]
+            if master in readable:
+                assert os.read(master, 4096), 'PTY closed before ' + label
+            try:
                 line.extend(os.read(fd, 1))
+            except BlockingIOError:
+                continue
+            else:
                 if line.endswith(b'\n'):
                     if label == 'READY':
                         pane.events.feed(bytes(line))
@@ -182,7 +141,8 @@ def exercise(pane, master):
         deadline = time.monotonic() + 3
         while struct.unpack('i', fcntl.ioctl(s.fd, termios.FIONREAD, bytes(4)))[0]:
             assert time.monotonic() < deadline, 'ZLE did not consume the request'
-            time.sleep(.01)
+            if select.select([master], [], [], .01)[0]:
+                assert os.read(master, 4096), 'PTY closed with pending request'
 
     def probe(label, keys=b''):
         os.write(master, keys + b'\x1d')

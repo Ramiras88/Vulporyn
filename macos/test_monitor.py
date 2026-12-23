@@ -29,14 +29,15 @@ class ManagedMonitor(unittest.TestCase):
                                     app=SimpleNamespace(portable=False, closed=False), pid=71,
                                     socket=self.path, remote=profile.commands(self.path)[1])
 
-    def peer(self, pid=71, uid=501):
+    def peer(self, pid=71, uid=501, extension=b''):
         self.enterContext(patch.object(monitor.socket, 'AF_UNIX', 1, create=True))
         self.enterContext(patch.object(monitor.socket, 'SCM_RIGHTS', 1, create=True))
         peer = self.factory.return_value.__enter__.return_value
         peer.getsockopt.side_effect = lambda level, opt, *args: (
             struct.pack('=II', 0, uid) if opt == 1 else pid)
         peer.sendmsg.return_value = 1
-        reply = bytearray(struct.pack('!7I', 8, 1, 4, 12, 0x80000006, 0, 3))
+        reply = bytearray(struct.pack('!3I', 8 + len(extension), 1, 4) + extension
+                          + struct.pack('!4I', 12, 0x80000006, 0, 3))
 
         def fragment(size):
             part = reply[:min(3, size)]
@@ -64,6 +65,21 @@ class ManagedMonitor(unittest.TestCase):
                          call(struct.pack('!I', len(packet)) + packet)])
         self.assertEqual(peer.sendmsg.call_count, 3)
         self.spawn.assert_not_called()
+
+    def test_openssh_info_extension(self):
+        info = struct.pack('!I4sI1s', 4, b'info', 1, b'0')
+        for extra in (info, info[:-1], info[:8]):
+            peer = self.peer(extension=extra)
+            peer.reset_mock()
+            worker = monitor.Collector(monitor.register_darwin(self.pane))
+            worker.request(0)
+            with patch.object(worker, '_exchange') as exchange:
+                worker.run()
+                if extra == info:
+                    exchange.assert_called_once()
+                else:
+                    peer.sendall.assert_not_called()
+                    peer.sendmsg.assert_not_called()
 
     def test_no_raw_route_no_unrequested_channel(self):
         master = monitor.register_darwin(self.pane)

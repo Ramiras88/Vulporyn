@@ -266,7 +266,10 @@ class Collector(threading.Thread):
             peer.connect(path)
             # Wait for the accepted peer to speak before reading LOCAL_PEERPID.
             hello = struct.pack('!II', 1, 4)
-            if _mux_reply(peer, self.stop, deadline) != hello:
+            # OpenSSH also advertises its optional info extension in v4.
+            # No extension is requested or used by the metrics channel.
+            info = struct.pack('!I4sI1s', 4, b'info', 1, b'0')
+            if _mux_reply(peer, self.stop, deadline) not in (hello, hello + info):
                 raise ValueError
             # Darwin SOL_LOCAL: LOCAL_PEERPID, LOCAL_PEERCRED (xucred v0 prefix).
             if (peer.getsockopt(0, 2) != pid or peer.getsockopt(0, 1, 128)[:8] != struct.pack('=II', 0, os.getuid())
