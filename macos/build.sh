@@ -2,7 +2,11 @@
 # Build only on a fresh macOS runner, from the checkout root.
 set -euo pipefail
 [[ $(uname -s) == Darwin && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
-python3 -IB macos/zsh_smoke.py
+if [[ ${VP_DMG_ONLY:-false} == true ]]; then
+  printf 'VP_MAC_DMG_ONLY: packaging and installed copy only\n'
+else
+  python3 -IB macos/zsh_smoke.py
+fi
 root=$PWD
 work=$(mktemp -d "$RUNNER_TEMP/vulp-build.XXXXXX")
 out="$root/dist"
@@ -53,10 +57,12 @@ export XDG_DATA_DIRS="$(brew --prefix)/share:/usr/share"
 export LANG=en_US.UTF-8
 export VP_BUILD_CRYPTO="$(brew --prefix openssl@3)/lib/libcrypto.3.dylib"
 test -s "$VP_BUILD_CRYPTO"
-"$py" -IB macos/portable_smoke.py
-"$py" -IB macos/test_updates_mac.py
-"$py" -IB linux/desktop/vulporyn.py --check
-"$py" -IBu macos/gui_smoke.py
+if [[ ${VP_DMG_ONLY:-false} != true ]]; then
+  "$py" -IB macos/portable_smoke.py
+  "$py" -IB macos/test_updates_mac.py
+  "$py" -IB linux/desktop/vulporyn.py --check
+  "$py" -IBu macos/gui_smoke.py
+fi
 icons="$work/jade.iconset"
 mkdir "$icons"
 for size in 16 32 128 256 512; do
@@ -74,6 +80,7 @@ iconutil -c icns "$icons" -o "$work/jade.icns"
   --workpath "$work/build" --distpath "$out" linux/desktop/vulporyn.py
 test -s "$app/Contents/Frameworks/libcrypto.3.dylib"
 test -s "$app/Contents/Frameworks/cairo/"_cairo*.so
+test -s "$app/Contents/Frameworks/gi/"_gi_cairo*.so
 test -s "$app/Contents/Frameworks/libvte-2.91.0.dylib"
 test -s "$app/Contents/Resources/gi_typelibs/Vte-2.91.typelib"
 otool -L "$app/Contents/Frameworks/libvte-2.91.0.dylib"
@@ -112,6 +119,7 @@ if grep -Eq 'Traceback|[[:alpha:]]+Error:|foreign struct converter|Failed to exe
   exit 1
 fi
 [[ $(<ready) == "$version" ]]
+printf 'VP_MAC_CAIRO_PASS: bundled bindings, no GUI startup exception\n'
 cd "$out"
 shasum -a 256 "$name.dmg" | tee "$name.sha256"
 printf 'VP_MAC_DMG_PASS: copied app, Zsh PTY and clean exit\n'

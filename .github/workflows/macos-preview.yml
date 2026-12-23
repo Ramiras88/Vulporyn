@@ -20,19 +20,22 @@ jobs:
           ) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    env:
+      VP_DMG_ONLY: ${{ contains(github.event.head_commit.message, '[dmg-only]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Check target architecture
+        run: test "$(uname -m)" = "${{ matrix.arch }}"
       - name: Native APFS
-        run: |
-          test "$(uname -m)" = "${{ matrix.arch }}"
-          python3 -IB macos/files_smoke.py
+        if: ${{ env.VP_DMG_ONLY != 'true' }}
+        run: python3 -IB macos/files_smoke.py
       - name: OpenSSH and SFTP loopback
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && env.VP_DMG_ONLY != 'true' }}
         run: python3 -IBS macos/ssh_smoke.py
-      - name: Quartz, Zsh, packaging and installed app
-        if: ${{ !cancelled() }}
+      - name: Package DMG and check installed app
+        if: ${{ !cancelled() && (success() || env.VP_DMG_ONLY != 'true') }}
         run: bash macos/build.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
