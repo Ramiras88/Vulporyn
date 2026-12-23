@@ -1,7 +1,13 @@
 #!/bin/bash
 # Build only on a fresh macOS runner, from the checkout root.
 set -euo pipefail
-[[ $(uname -s) == Darwin && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+[[ $(uname -s) == Darwin ]]
+if [[ ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
+  # Alternative disposable runner: only the dedicated arm64 DMG workflow.
+  [[ ${CI:-} == true && -n ${CM_BUILD_ID:-} && ${CM_BUILD_DIR:-} == "$PWD" ]]
+  [[ ${CM_BRANCH:-} == ci/codemagic-macos && ${VP_DMG_ONLY:-} == true && $(uname -m) == arm64 ]]
+  RUNNER_TEMP=${TMPDIR:-/tmp}
+fi
 if [[ ${VP_DMG_ONLY:-false} == true ]]; then
   printf 'VP_MAC_DMG_ONLY: packaging and installed copy only\n'
 else
