@@ -19,20 +19,6 @@ RC = r'''unset HISTFILE
 SAVEHIST=0
 bindkey -e
 function git { __vp_emit EXECUTED; }
-function sysread {
-    builtin sysread "$@" || return 1
-    print READ >> "$HOME/trace"
-    [[ $packet == "$__vp_epoch $FIXTURE_INDEX 5"$'\n' ]] && print PACKET >> "$HOME/trace"
-    return 0
-}
-functions[fixture_action]=$functions[__vp_apply]
-function __vp_apply {
-    [[ $CONTEXT == start ]] && print START >> "$HOME/trace"
-    [[ $BUFFER == 'git s' && $CURSOR == 5 ]] && print MATCH >> "$HOME/trace"
-    fixture_action "$@"
-    [[ $BUFFER == 'git status' ]] && print DONE >> "$HOME/trace"
-    return 0
-}
 function fixture_probe {
     if [[ $BUFFER == 'git s' && $CURSOR == 5 ]]; then
         __vp_emit PREFIX
@@ -64,7 +50,6 @@ def run(home):
     for path, data in files.items():
         path.write_text(data, 'utf8')
     env = dict(HOME=str(home), ZDOTDIR=str(config), PATH='/usr/bin:/bin', FIXTURE_EVENTS=str(root / 'events'),
-               FIXTURE_INDEX=str(next(i for i, row in enumerate(vp_suggest.CATALOGUE) if row[0] == 'git status')),
                TERM='xterm-256color', LC_ALL='C')
     events = root / 'events'
     os.mkfifo(events, 0o600)
@@ -89,13 +74,7 @@ def run(home):
                 os._exit(127)
         pane.pid = child
         pane.term.get_pty.return_value.get_fd.return_value = master
-        try:
-            exercise(pane, master)
-        except AssertionError:
-            if (home / 'trace').exists():
-                print('Widget checks:', [k for k in ('START', 'MATCH', 'READ', 'PACKET', 'DONE')
-                                         if k in (home / 'trace').read_text().splitlines()], flush=True)
-            raise
+        exercise(pane, master)
         os.write(master, b'exit 0\r')
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -132,7 +111,7 @@ def exercise(pane, master):
     fd, s = pane.event_fd, pane.suggest
     index = next(i for i, row in enumerate(vp_suggest.CATALOGUE) if row[0] == 'git status')
 
-    def expect(label):
+    def expect(label, *, pending=False):
         line = bytearray()
         deadline = time.monotonic() + 5
         while len(line) < 64 and time.monotonic() < deadline:
@@ -152,10 +131,12 @@ def exercise(pane, master):
                         assert pane.events.prompt, 'no primary ZLE epoch'
                         return pane.events.prompt
                     if line != label.encode() + b'\n':
+                        if pending and line == b'PREFIX\n':
+                            return False
                         allowed = ('PREFIX', 'FAIL', 'EXECUTED', 'X', 'MIDDLE', 'UNCHANGED', 'INSERTED')
                         marker = next((k for k in allowed if line == k.encode() + b'\n'), 'other')
                         raise AssertionError(f'expected {label}, got {marker}')
-                    return
+                    return True
         raise AssertionError(f'timeout awaiting {label}, received {len(line)} bytes')
 
     def consumed():
@@ -183,7 +164,15 @@ def exercise(pane, master):
         assert s.active(), 'foreground mismatch'
         s.accept()
     consumed()
-    probe('INSERTED')  # No Return and no command dispatch.
+    # A FIFO read is not proof of a completed editor callback. Observe the
+    # resulting buffer without resubmitting the request or sending Enter.
+    deadline = time.monotonic() + 3
+    while True:
+        os.write(master, b'\x1d')
+        if expect('INSERTED', pending=True):
+            break
+        assert time.monotonic() < deadline, 'ZLE did not insert the selected suffix'
+        time.sleep(.02)
     os.write(master, b'\x15\r')
     expect('X')
     next_epoch = expect('READY')

@@ -66,12 +66,14 @@ done
 iconutil -c icns "$icons" -o "$work/jade.icns"
 "$py" -Im PyInstaller --windowed --onedir --name Vulporyn --osx-bundle-identifier com.ramiras88.vulporyn \
   --icon "$work/jade.icns" --additional-hooks-dir macos --hidden-import gi.repository.Vte \
+  --hidden-import cairo --hidden-import cairo._cairo --hidden-import gi._gi_cairo \
   --add-binary "$(brew --prefix vte3)/lib/libvte-2.91.0.dylib:." \
   --add-binary "$VP_BUILD_CRYPTO:." \
   --add-data linux/desktop/jade.png:. --add-data linux/desktop/jade.css:. \
   --add-data linux/desktop/suggestions.tsv:. --add-data LICENSE:. \
   --workpath "$work/build" --distpath "$out" linux/desktop/vulporyn.py
 test -s "$app/Contents/Frameworks/libcrypto.3.dylib"
+test -s "$app/Contents/Frameworks/cairo/"_cairo*.so
 test -s "$app/Contents/Frameworks/libvte-2.91.0.dylib"
 test -s "$app/Contents/Resources/gi_typelibs/Vte-2.91.typelib"
 otool -L "$app/Contents/Frameworks/libvte-2.91.0.dylib"
@@ -97,7 +99,7 @@ unset GI_TYPELIB_PATH XDG_DATA_DIRS PYTHONPATH VP_BUILD_CRYPTO
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 "$exe" --check
 printf '%s\n' '[[ -t 0 && -n $ZSH_VERSION && $TERM_PROGRAM == Vulporyn ]] && print -r -- "$TERM_PROGRAM_VERSION" > "$HOME/ready"' 'exit' > .zshrc
-"$exe" &
+"$exe" 2>"$work/gui.stderr" &
 pid=$!
 for ((i=0;i<150;i++)); do
   if ! kill -0 "$pid" 2>/dev/null; then break; fi
@@ -105,6 +107,10 @@ for ((i=0;i<150;i++)); do
 done
 if kill -0 "$pid" 2>/dev/null; then kill "$pid"; exit 1; fi
 wait "$pid"
+if grep -Eq 'Traceback|[[:alpha:]]+Error:|foreign struct converter|Failed to execute script' "$work/gui.stderr"; then
+  printf 'Installed copy raised an exception during GUI startup\n' >&2
+  exit 1
+fi
 [[ $(<ready) == "$version" ]]
 cd "$out"
 shasum -a 256 "$name.dmg" | tee "$name.sha256"
