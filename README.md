@@ -1,8 +1,8 @@
 # <img src="branding/Vulporyn-Jade.png" width="42" align="absmiddle" alt=""> Vulporyn
 
-Бесплатный терминал для Windows и Linux. Откройте локальную оболочку и SSH-сеансы в соседних вкладках, сравните конфигурации на двух серверах и проверьте нагрузку, не переключаясь между программами.
+Бесплатный терминал для Windows, Linux и macOS (бета). Откройте локальную оболочку и SSH-сеансы в соседних вкладках, сравните конфигурации на двух серверах и проверьте нагрузку, не переключаясь между программами.
 
-[Скачать для Windows и Linux](https://github.com/Ramiras88/Vulporyn/releases/tag/v0.1.1) · [Руководство и горячие клавиши](FEATURES.md)
+[Скачать для Windows и Linux](https://github.com/Ramiras88/Vulporyn/releases/tag/v0.1.1) · [Скачать для macOS (бета)](https://github.com/Ramiras88/Vulporyn/releases/tag/macos-v0.1.2-beta.1) · [Руководство и горячие клавиши](FEATURES.md)
 
 ![Linux Mint: вкладки Bash и двух SSH-сеансов, под терминалом открыто сравнение с локальным файлом](branding/Vulporyn-terminal.png)
 
@@ -59,6 +59,12 @@ Get-FileHash .\Vulporyn-0.1.1-win64-Lite.zip -Algorithm SHA256
 Для работы в консоли или внутри SSH-сеанса нужны Bash 4.4+, GNU coreutils и findutils. Распакуйте архив и выполните `bash vulporyn.sh --demo` в его папке. TUI копирует файлы на машине, где запущена. Это отдельный инструмент, без графических панелей Desktop.
 
 </details>
+
+## Скачать для macOS · 0.1.2-beta.1
+
+[**Apple Silicon (M-серия) · DMG**](https://github.com/Ramiras88/Vulporyn/releases/download/macos-v0.1.2-beta.1/Vulporyn-0.1.2-beta.1-macos-arm64.dmg) · [**Intel · DMG**](https://github.com/Ramiras88/Vulporyn/releases/download/macos-v0.1.2-beta.1/Vulporyn-0.1.2-beta.1-macos-x86_64.dmg) · [SHA-256](https://github.com/Ramiras88/Vulporyn/releases/download/macos-v0.1.2-beta.1/Vulporyn-0.1.2-beta.1-macos-SHA256SUMS.txt) · [Установка и ограничения](https://github.com/Ramiras88/Vulporyn/releases/tag/macos-v0.1.2-beta.1)
+
+Это тестовая версия без Apple Developer ID и нотариального заверения Apple. macOS может заблокировать первый запуск. Не отключайте Gatekeeper.
 
 ## Сравнение файлов по SFTP
 
